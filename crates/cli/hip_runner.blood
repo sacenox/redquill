@@ -8,6 +8,8 @@ priv struct RunnerArgs {
     max_ctx: u32
     dump_logits_path: Option<str>
     bench_tg: u32
+    bench_pp: u32
+    seq_prefill: bool
     weight_mode: redquill_hip_ffi.runtime.WeightMode
 }
 
@@ -55,6 +57,8 @@ priv fn parse_args(args: [str]) -> Option<RunnerArgs> {
     let max_ctx: u32 = 4096
     let dump_logits_path: Option<str> = .None
     let bench_tg: u32 = 0
+    let bench_pp: u32 = 0
+    let seq_prefill = false
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
 
     let i: u64 = 4
@@ -85,6 +89,16 @@ priv fn parse_args(args: [str]) -> Option<RunnerArgs> {
             if v > std.u32.MAX.to_u64() { return .None }
             bench_tg = v.to_u32()
             i += 2
+        } else if flag == "--bench-pp" {
+            if i + 1 >= args.len() { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let .Some(v) = parsed else { return .None }
+            if v > std.u32.MAX.to_u64() { return .None }
+            bench_pp = v.to_u32()
+            i += 2
+        } else if flag == "--seq-prefill" {
+            seq_prefill = true
+            i += 1
         } else if flag == "--weight-mode" {
             if i + 1 >= args.len() { return .None }
             let .Some(wm) = parse_weight_mode(args[i + 1]) else { return .None }
@@ -103,6 +117,8 @@ priv fn parse_args(args: [str]) -> Option<RunnerArgs> {
         max_ctx
         dump_logits_path
         bench_tg
+        bench_pp
+        seq_prefill
         weight_mode
     })
 }
@@ -200,29 +216,42 @@ priv fn run_eval(cfg_args: RunnerArgs) -> u8 needs {
     let last_logits: Vec<f32> = Vec.filled(n_vocab, 0.0)
 
     let prefill_timer = std.time.Timer.start()
-    for i in 0..n_prompt {
-        let is_last = i + 1 == n_prompt
-        if !is_last {
-            let res = try engine.prefill_token(cfg_args.token_ids[i])
-            match move res {
-                .Ok(_) => {}
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("error: HIP prefill failed at token $i: ${err.describe()}")
-                    engine.close()
-                    let _ = close_gguf(move gguf, cfg_args.model_path)
-                    return 1
+    let next_id: u32 = if cfg_args.seq_prefill || n_prompt == 1 {
+        for i in 0..n_prompt {
+            let is_last = i + 1 == n_prompt
+            if !is_last {
+                let res = try engine.prefill_token(cfg_args.token_ids[i])
+                match move res {
+                    .Ok(_) => {}
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: HIP prefill failed at token $i: ${err.describe()}")
+                        engine.close()
+                        let _ = close_gguf(move gguf, cfg_args.model_path)
+                        return 1
+                    }
                 }
             }
         }
-    }
-    let first_next_res = try engine.step_logits(cfg_args.token_ids[n_prompt - 1], mut last_logits.slice_mut(0, n_vocab))
-    let next_id = match move first_next_res {
-        .Ok(id) => id
-        .Err(err) => {
-            std.sys.Stdio.eprintln("error: HIP forward failed at last prompt token: ${err.describe()}")
-            engine.close()
-            let _ = close_gguf(move gguf, cfg_args.model_path)
-            return 1
+        let first_next_res = try engine.step_logits(cfg_args.token_ids[n_prompt - 1], mut last_logits.slice_mut(0, n_vocab))
+        match move first_next_res {
+            .Ok(id) => id
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP forward failed at last prompt token: ${err.describe()}")
+                engine.close()
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+    } else {
+        let batch_res = try engine.prefill_batch_logits(cfg_args.token_ids.view_of(), mut last_logits.slice_mut(0, n_vocab))
+        match move batch_res {
+            .Ok(id) => id
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP batched prefill failed: ${err.describe()}")
+                engine.close()
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
         }
     }
     let prefill_ms = prefill_timer.elapsed_ms()
@@ -322,6 +351,87 @@ priv fn run_eval(cfg_args: RunnerArgs) -> u8 needs {
         }
     }
 
+    let pp_runs_ms: Vec<u64> = []
+    let pp_runs_tps: Vec<f64> = []
+    let pp_mean_ms: f64 = 0.0
+    let pp_std_ms: f64 = 0.0
+    let pp_mean_tps: f64 = 0.0
+    let pp_std_tps: f64 = 0.0
+    if cfg_args.bench_pp > 0 {
+        let pp_n = cfg_args.bench_pp.to_u64()
+        let pp_ids: Vec<u32> = Vec.with_capacity(pp_n)
+        let lcg: u64 = 42
+        for i in 0..pp_n {
+            if n_prompt >= pp_n {
+                pp_ids.push(cfg_args.token_ids[i])
+            } else {
+                lcg = (lcg * 1103515245 + 12345) % 2147483647
+                pp_ids.push((lcg % n_vocab).to_u32())
+            }
+        }
+        let w_reset = try engine.reset()
+        match move w_reset {
+            .Ok(_) => {}
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: bench-pp warmup reset failed: ${err.describe()}")
+                engine.close()
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+        let w_run = try engine.prefill_batch_argmax(pp_ids.view_of())
+        match move w_run {
+            .Ok(_) => {}
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: bench-pp warmup failed: ${err.describe()}")
+                engine.close()
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+        for r in 0..3 {
+            let r_reset = try engine.reset()
+            match move r_reset {
+                .Ok(_) => {}
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: bench-pp reset failed at run $r: ${err.describe()}")
+                    engine.close()
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            let p_timer = std.time.Timer.start()
+            let p_res = try engine.prefill_batch_argmax(pp_ids.view_of())
+            match move p_res {
+                .Ok(_) => {}
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: bench-pp failed at run $r: ${err.describe()}")
+                    engine.close()
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            let dt = p_timer.elapsed_ms()
+            pp_runs_ms.push(dt)
+            let tps = if dt > 0 { (pp_n.to_f64() * 1000.0) / dt.to_f64() } else { 0.0 }
+            pp_runs_tps.push(tps)
+            pp_mean_ms += dt.to_f64()
+            pp_mean_tps += tps
+        }
+        pp_mean_ms = pp_mean_ms / 3.0
+        pp_mean_tps = pp_mean_tps / 3.0
+        let var_ms: f64 = 0.0
+        let var_tps: f64 = 0.0
+        for r in 0..3 {
+            let dm = pp_runs_ms[r].to_f64() - pp_mean_ms
+            let dt = pp_runs_tps[r] - pp_mean_tps
+            var_ms += dm * dm
+            var_tps += dt * dt
+        }
+        pp_std_ms = std.f64.sqrt(var_ms / 3.0)
+        pp_std_tps = std.f64.sqrt(var_tps / 3.0)
+    }
+
     let stats = engine.stats
     engine.close()
     if !close_gguf(move gguf, cfg_args.model_path) {
@@ -329,7 +439,7 @@ priv fn run_eval(cfg_args: RunnerArgs) -> u8 needs {
     }
 
     let out = std.bytes.Bytes.new()
-    out.push_str("backend: hip | storage=${stats.storage_kind.name()} | load_ms=$load_ms | kv_mib=${format_mib(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | gpu_free_mib=${format_mib(stats.gpu_free_bytes)} | gpu_total_mib=${format_mib(stats.gpu_total_bytes)}\n")
+    out.push_str("backend: hip | storage=${stats.storage_kind.name()} | load_ms=$load_ms | kv_mib=${format_mib(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | prefill_mib=${format_mib(stats.prefill_bytes)} | gpu_free_mib=${format_mib(stats.gpu_free_bytes)} | gpu_total_mib=${format_mib(stats.gpu_total_bytes)}\n")
     out.push_str("prompt_tokens: $n_prompt | prefill_ms=$prefill_ms | decode_steps=${cfg_args.steps} | decode_ms=$decode_ms\n")
     out.push_str("top10:\n")
     for i in 0..top10.len() {
@@ -352,6 +462,9 @@ priv fn run_eval(cfg_args: RunnerArgs) -> u8 needs {
     if cfg_args.bench_tg > 0 {
         out.push_str("bench_tg: tokens=${cfg_args.bench_tg} | total_ms=$bench_ms | ms_per_tok=$bench_ms_per_tok | tok_per_s=$bench_tok_s\n")
     }
+    if cfg_args.bench_pp > 0 {
+        out.push_str("bench_pp: tokens=${cfg_args.bench_pp} | runs_ms=${pp_runs_ms[0]},${pp_runs_ms[1]},${pp_runs_ms[2]} | mean_ms=$pp_mean_ms | std_ms=$pp_std_ms | mean_tok_per_s=$pp_mean_tps | std_tok_per_s=$pp_std_tps\n")
+    }
 
     let text = out.to_str() catch {
         std.Malformed { .. } => {
@@ -369,7 +482,7 @@ priv fn run_eval(cfg_args: RunnerArgs) -> u8 needs {
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: redquill-hip eval-ids <model.gguf> <hsaco_path> <id1,id2,...> [--steps N] [--max-ctx N] [--dump-logits PATH] [--bench-tg N] [--weight-mode auto|mapped|copy]")
+    std.sys.Stdio.eprintln("usage: redquill-hip eval-ids <model.gguf> <hsaco_path> <id1,id2,...> [--steps N] [--max-ctx N] [--dump-logits PATH] [--bench-tg N] [--bench-pp N] [--seq-prefill] [--weight-mode auto|mapped|copy]")
     2
 }
 
