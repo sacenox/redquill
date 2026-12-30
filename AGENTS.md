@@ -11,10 +11,18 @@ redquill implements a dedicated inference engine in the Blood programming langua
 - `docs/architecture.md`: System architecture, Inkling 2 Mini dataflow, oracle baseline, and milestones M0–M4.
 - `crates/core/` (`redquill_core`, pure Blood, `caps: []`):
   - `dtype.blood` + `dtype_tests.blood`: Supported GGML dtypes (`F32`, `Q8_0`, `BF16`, `NVFP4`) and checked block byte-size math.
-  - `gguf.blood` + `gguf_tests.blood`: Zero-copy `std.ReadMap` GGUF v3 parser, `Inkling2Config` validator, and tensor bounds checks.
+  - `gguf.blood` + `gguf_tests.blood`: Zero-copy `std.ReadMap` GGUF v3 parser, `Inkling2Config` validator, and tensor bounds/lookup checks.
+  - `gguf_vocab.blood`: GGUF v3 tokenizer vocabulary and BPE merge section scanner.
+  - `unicode_class.blood`: Unicode character classification tables for GPT-4o / Inkling 2 pre-tokenization.
+  - `tokenizer.blood` + `tokenizer_tests.blood`: Byte-level BPE tokenizer (`200,058` vocab, `424,413` merges, special token handling, encode/decode).
+  - `dequant.blood` + `dequant_tests.blood`: `F32`, `BF16`, `Q8_0`, and `NVFP4` row dequantization and parallel `gemv` / `gemv_add`.
+  - `ops.blood` + `ops_tests.blood`: RMSNorm, per-head L2-clip, static/dynamic short-conv, Block AttnRes mix, loop controllers, SiTU, MoE router, GQA with relative bias and sinks, and logit softcap.
+  - `state.blood` + `state_tests.blood`: 48-slot KV cache (40 SWA + 8 Full) and 48-slot short-conv state.
+  - `model.blood`: `Inkling2Weights` loader and 24-layer / 48-visit looped CPU `forward_token`.
+  - `sampler.blood` + `sampler_tests.blood`: Greedy argmax and top-k logit selection.
   - `backend.blood` + `backend_tests.blood`: Swappable `Backend` service and pure-Blood `CpuBackend` reference stub.
 - `crates/hip_ffi/` (`redquill_hip_ffi`): Thin FFI boundary (`hip_backend.blood`, `c/hip_probe.c`) loading `libamdhip64.so` via `dlopen` to implement `Backend` for `gfx1150`.
-- `crates/cli/` (`redquill`, entry `redquill.main`): CLI binary providing `inspect <path.gguf>` and `probe`.
+- `crates/cli/` (`redquill`, entry `redquill.main`): CLI binary (`main.blood`) providing `inspect`, `probe`, `tokenize`, `eval-ids`, and `run`.
 
 Run commands with Blood `v0.0.28` on `PATH` (`export PATH="$HOME/.blood/bin:$PATH"`):
 
@@ -24,6 +32,9 @@ Run commands with Blood `v0.0.28` on `PATH` (`export PATH="$HOME/.blood/bin:$PAT
 - Release build: `BLOOD_CPU=native blood build --release --lto thin redquill.main -o redquill`
 - Inspect weights: `./redquill inspect /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf`
 - Probe GPU: `./redquill probe`
+- Tokenize text: `./redquill tokenize /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf "Hello"`
+- Evaluate token IDs: `./redquill eval-ids /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf 32269 --steps 16`
+- Run inference: `./redquill run /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf "Hello" --steps 16`
 
 ## Source of truth
 
