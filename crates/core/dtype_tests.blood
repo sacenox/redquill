@@ -1,0 +1,46 @@
+namespace redquill_core.dtype
+
+test "ggml ids map to the four Inkling 2 Mini dtypes" {
+    assert TensorDtype.from_ggml_id(0)? == .F32
+    assert TensorDtype.from_ggml_id(8)? == .Q8_0
+    assert TensorDtype.from_ggml_id(30)? == .Bf16
+    assert TensorDtype.from_ggml_id(40)? == .Nvfp4
+    assert TensorDtype.F32.ggml_id() == 0
+    assert TensorDtype.Q8_0.ggml_id() == 8
+    assert TensorDtype.Bf16.ggml_id() == 30
+    assert TensorDtype.Nvfp4.ggml_id() == 40
+    let bad = try TensorDtype.from_ggml_id(12)
+    assert bad.is_err()
+}
+
+test "byte sizes match F32, BF16, Q8_0, and NVFP4 block layouts" {
+    let d1: [u64; 1] = [2304]
+    assert TensorDtype.F32.byte_size(d1)? == 9216
+    assert TensorDtype.Bf16.byte_size(d1)? == 4608
+
+    let embd: [u64; 2] = [2304, 201024]
+    assert TensorDtype.Q8_0.byte_size(embd)? == 492_106_752
+
+    let gate_up: [u64; 3] = [2304, 2304, 128]
+    assert TensorDtype.Nvfp4.byte_size(gate_up)? == 382_205_952
+
+    let down: [u64; 3] = [1152, 2304, 128]
+    assert TensorDtype.Nvfp4.byte_size(down)? == 191_102_976
+}
+
+test "byte_size rejects invalid shapes, unaligned inner dims, and overflow" {
+    let empty: Vec<u64> = []
+    assert (try TensorDtype.F32.byte_size(empty)).is_err()
+
+    let zero_dim: [u64; 2] = [64, 0]
+    assert (try TensorDtype.Nvfp4.byte_size(zero_dim)).is_err()
+
+    let bad_q8: [u64; 2] = [30, 4]
+    assert (try TensorDtype.Q8_0.byte_size(bad_q8)).is_err()
+
+    let bad_nvfp4: [u64; 2] = [32, 4]
+    assert (try TensorDtype.Nvfp4.byte_size(bad_nvfp4)).is_err()
+
+    let huge: [u64; 2] = [64, std.u64.MAX]
+    assert (try TensorDtype.Nvfp4.byte_size(huge)).is_err()
+}

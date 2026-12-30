@@ -1,0 +1,12 @@
+namespace redquill_core.backend
+
+test "CpuBackend reports CPU kind and host reference device" {
+    provide { CpuBackend } {
+        assert Backend.kind() == .Cpu
+        let report = Backend.probe()?
+        assert report.kind == .Cpu
+        assert report.devices.len() == 1
+        assert report.devices[0].name == "CPU reference"
+        assert report.devices[0].warp_size == 1
+    }
+}

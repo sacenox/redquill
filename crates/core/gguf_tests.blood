@@ -1,0 +1,219 @@
+namespace redquill_core.gguf
+
+priv fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn push_kv_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(8)
+    push_gguf_str(mut b, v)
+}
+
+priv fn push_kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(4)
+    b.push_u32_le(v)
+}
+
+priv fn push_kv_f32(mut b: std.bytes.Bytes, k: str, v: f32) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(6)
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn push_kv_bool(mut b: std.bytes.Bytes, k: str, v: bool) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(7)
+    b.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn push_kv_i32_array(mut b: std.bytes.Bytes, k: str, n: u64, v: i32) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(5)
+    b.push_u64_le(n)
+    for _ in 0..n {
+        b.push_u32_le(v.to_u32())
+    }
+}
+
+priv fn push_kv_bool_array(mut b: std.bytes.Bytes, k: str, vals: [bool]) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(7)
+    b.push_u64_le(vals.len())
+    for i in 0..vals.len() {
+        b.push_byte(if vals[i] { 1 } else { 0 })
+    }
+}
+
+priv fn push_kv_str_array(mut b: std.bytes.Bytes, k: str, vals: [str]) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(8)
+    b.push_u64_le(vals.len())
+    for i in 0..vals.len() {
+        push_gguf_str(mut b, vals[i])
+    }
+}
+
+priv fn push_tensor(mut b: std.bytes.Bytes, name: str, dims: [u64], dtype_id: u32, offset: u64) {
+    push_gguf_str(mut b, name)
+    b.push_u32_le(dims.len().to_u32())
+    for i in 0..dims.len() {
+        b.push_u64_le(dims[i])
+    }
+    b.push_u32_le(dtype_id)
+    b.push_u64_le(offset)
+}
+
+priv fn pad_to_32(mut b: std.bytes.Bytes) {
+    let rem = b.len() % 32
+    if rem != 0 {
+        for _ in 0..(32 - rem) {
+            b.push_byte(0)
+        }
+    }
+}
+
+priv fn build_synthetic_gguf(arch: str, rope_dim: u32, dtype_override: u32, truncate_data: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(4)
+    b.push_u64_le(39)
+
+    push_kv_str(mut b, "general.architecture", arch)
+    push_kv_str(mut b, "general.name", "Inkling-2-Mini-Test")
+    push_kv_u32(mut b, "inkling2_loop.block_count", 24)
+    push_kv_u32(mut b, "inkling2_loop.context_length", 1048576)
+    push_kv_u32(mut b, "inkling2_loop.embedding_length", 2304)
+    push_kv_u32(mut b, "inkling2_loop.feed_forward_length", 1152)
+    push_kv_u32(mut b, "inkling2_loop.expert_feed_forward_length", 1152)
+    push_kv_u32(mut b, "inkling2_loop.vocab_size", 201024)
+    push_kv_u32(mut b, "inkling2_loop.vocab_size_unpadded", 200058)
+    push_kv_i32_array(mut b, "inkling2_loop.attention.head_count", 24, 24)
+    push_kv_i32_array(mut b, "inkling2_loop.attention.head_count_kv", 24, 8)
+    push_kv_u32(mut b, "inkling2_loop.attention.key_length", 128)
+    push_kv_u32(mut b, "inkling2_loop.attention.value_length", 128)
+    push_kv_u32(mut b, "inkling2_loop.attention.key_length_swa", 128)
+    push_kv_u32(mut b, "inkling2_loop.attention.value_length_swa", 128)
+    push_kv_u32(mut b, "inkling2_loop.rope.dimension_count", rope_dim)
+    push_kv_f32(mut b, "inkling2_loop.attention.layer_norm_rms_epsilon", 0.000001)
+    push_kv_u32(mut b, "inkling2_loop.expert_count", 128)
+    push_kv_u32(mut b, "inkling2_loop.expert_used_count", 8)
+    push_kv_f32(mut b, "inkling2_loop.expert_weights_scale", 8.0)
+    push_kv_u32(mut b, "inkling2_loop.loop.count", 3)
+    push_kv_u32(mut b, "inkling2_loop.loop.start", 6)
+    push_kv_u32(mut b, "inkling2_loop.loop.end", 18)
+    push_kv_u32(mut b, "inkling2_loop.loop.gate_rank", 64)
+    push_kv_bool(mut b, "inkling2_loop.loop.varying", false)
+    push_kv_u32(mut b, "inkling2_loop.attention.sliding_window", 1024)
+    let swa: [bool; 24] = [
+        true, true, true, true, true, false,
+        true, true, true, true, true, false,
+        true, true, true, true, true, false,
+        true, true, true, true, true, false,
+    ]
+    push_kv_bool_array(mut b, "inkling2_loop.attention.sliding_window_pattern", swa)
+    push_kv_u32(mut b, "inkling2_loop.shortconv.l_cache", 4)
+    push_kv_f32(mut b, "inkling2_loop.activation.situ_beta", 4.0)
+    push_kv_f32(mut b, "inkling2_loop.activation.situ_linear_beta", 25.0)
+    push_kv_u32(mut b, "inkling2_loop.attn_res.block_size", 6)
+    push_kv_f32(mut b, "inkling2_loop.final_logit_softcapping", 30.0)
+    push_kv_u32(mut b, "inkling2_loop.attention.relative_length", 16)
+    push_kv_u32(mut b, "inkling2_loop.attention.relative_extent", 1024)
+    push_kv_f32(mut b, "inkling2_loop.attention.qk_clip", 22.627417)
+    push_kv_f32(mut b, "inkling2_loop.attention.relative_clip", 8.0)
+    push_kv_u32(mut b, "inkling2_loop.attention.log_scale_floor", 8192)
+    push_kv_f32(mut b, "inkling2_loop.attention.log_scale_alpha", 0.1)
+    let toks: [str; 2] = ["<|endoftext|>", "hello"]
+    push_kv_str_array(mut b, "tokenizer.ggml.tokens", toks)
+
+    let d_f32: [u64; 1] = [8]
+    let d_q8: [u64; 1] = [32]
+    let d_bf16: [u64; 2] = [16, 2]
+    let d_nvfp4: [u64; 2] = [64, 2]
+
+    push_tensor(mut b, "t_f32", d_f32, 0, 0)
+    push_tensor(mut b, "t_q8", d_q8, 8, 32)
+    push_tensor(mut b, "t_bf16", d_bf16, 30, 96)
+    push_tensor(mut b, "t_nvfp4", d_nvfp4, dtype_override, 160)
+
+    pad_to_32(mut b)
+
+    let payload_len: u64 = if truncate_data { 200 } else { 256 }
+    for i in 0..payload_len {
+        b.push_byte((i % 251).to_u8())
+    }
+    b
+}
+
+test "parses valid synthetic Inkling 2 Mini GGUF and slices mapped tensors" {
+    let raw = build_synthetic_gguf("inkling2_loop", 0, 40, false)
+    let map = std.ReadMap.from_bytes(move raw)
+    let gguf = MappedGguf.from_map(move map)?
+
+    assert gguf.parsed.version == 3
+    assert gguf.parsed.alignment == 32
+    assert gguf.parsed.config.architecture == "inkling2_loop"
+    assert gguf.parsed.config.block_count == 24
+    assert gguf.parsed.config.effective_visits == 48
+    assert gguf.parsed.config.swa_layer_count == 20
+    assert gguf.parsed.config.full_layer_count == 4
+    assert gguf.parsed.config.swa_visit_count == 40
+    assert gguf.parsed.config.full_visit_count == 8
+    assert gguf.parsed.config.head_count == 24
+    assert gguf.parsed.config.head_count_kv == 8
+    assert gguf.parsed.config.expert_count == 128
+    assert gguf.parsed.config.expert_used_count == 8
+    assert gguf.parsed.dtype_counts.f32 == 1
+    assert gguf.parsed.dtype_counts.q8_0 == 1
+    assert gguf.parsed.dtype_counts.bf16 == 1
+    assert gguf.parsed.dtype_counts.nvfp4 == 1
+    assert gguf.parsed.total_weight_bytes == 32 + 34 + 64 + 72
+
+    let slice_len: u64 = 0
+    let first_byte: u8 = 0
+    match (try gguf.tensor_bytes(3)) {
+        .Ok(b) => {
+            slice_len = b.len()
+            first_byte = b[0]
+        }
+        .Err(e) => {
+            gguf.close()?
+            fail e
+        }
+    }
+    gguf.close()?
+    assert slice_len == 72
+    assert first_byte == 160
+}
+
+test "rejects bad magic and wrong version" {
+    let bad_magic: [u8; 8] = b"NOPE\x03\x00\x00\x00"
+    assert (try parse_bytes(bad_magic)).is_err()
+
+    let bad_ver = std.bytes.Bytes.new()
+    bad_ver.push_bytes(b"GGUF")
+    bad_ver.push_u32_le(2)
+    bad_ver.push_u64_le(0)
+    bad_ver.push_u64_le(0)
+    assert (try parse_bytes(bad_ver)).is_err()
+}
+
+test "rejects non-inkling2 architecture, non-zero RoPE, unsupported dtype, and truncated payload" {
+    let wrong_arch = build_synthetic_gguf("llama", 0, 40, false)
+    assert (try parse_bytes(wrong_arch)).is_err()
+
+    let bad_rope = build_synthetic_gguf("inkling2_loop", 64, 40, false)
+    assert (try parse_bytes(bad_rope)).is_err()
+
+    let bad_dtype = build_synthetic_gguf("inkling2_loop", 0, 12, false)
+    assert (try parse_bytes(bad_dtype)).is_err()
+
+    let truncated = build_synthetic_gguf("inkling2_loop", 0, 40, true)
+    assert (try parse_bytes(truncated)).is_err()
+}

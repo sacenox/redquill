@@ -1,0 +1,98 @@
+namespace redquill_core.dtype
+
+@derive(Copy, Eq, Show)
+pub enum TensorDtype {
+    F32
+    Q8_0
+    Bf16
+    Nvfp4
+}
+
+@derive(Copy, Eq)
+pub struct UnsupportedDtype {
+    pub raw_id: u32
+}
+
+@derive(Copy, Eq)
+pub enum ShapeError {
+    EmptyShape
+    ZeroDim { dim_index: u64 }
+    UnalignedInnerDim { inner_dim: u64, block_elements: u64, dtype: TensorDtype }
+    ByteSizeOverflow
+}
+
+pub fn TensorDtype.from_ggml_id(id: u32) -> TensorDtype fails { UnsupportedDtype } {
+    match id {
+        0 => .F32
+        8 => .Q8_0
+        30 => .Bf16
+        40 => .Nvfp4
+        _ => fail UnsupportedDtype { raw_id: id }
+    }
+}
+
+pub fn TensorDtype.ggml_id(d: TensorDtype) -> u32 {
+    match d {
+        .F32 => 0
+        .Q8_0 => 8
+        .Bf16 => 30
+        .Nvfp4 => 40
+    }
+}
+
+pub fn TensorDtype.block_elements(d: TensorDtype) -> u64 {
+    match d {
+        .F32 => 1
+        .Q8_0 => 32
+        .Bf16 => 1
+        .Nvfp4 => 64
+    }
+}
+
+pub fn TensorDtype.block_bytes(d: TensorDtype) -> u64 {
+    match d {
+        .F32 => 4
+        .Q8_0 => 34
+        .Bf16 => 2
+        .Nvfp4 => 36
+    }
+}
+
+pub fn TensorDtype.name(d: TensorDtype) -> str {
+    match d {
+        .F32 => "F32"
+        .Q8_0 => "Q8_0"
+        .Bf16 => "BF16"
+        .Nvfp4 => "NVFP4"
+    }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { ShapeError } {
+    if b > 0 && a > std.u64.MAX / b {
+        fail ShapeError.ByteSizeOverflow
+    }
+    a * b
+}
+
+pub fn TensorDtype.byte_size(d: TensorDtype, dims: [u64]) -> u64 fails { ShapeError } {
+    if dims.len() == 0 {
+        fail ShapeError.EmptyShape
+    }
+    for i in 0..dims.len() {
+        if dims[i] == 0 {
+            fail ShapeError.ZeroDim { dim_index: i }
+        }
+    }
+    let bs = d.block_elements()
+    let inner = dims[0]
+    if inner % bs != 0 {
+        fail ShapeError.UnalignedInnerDim { inner_dim: inner, block_elements: bs, dtype: d }
+    }
+    let blocks_per_row = inner / bs
+    let row_bytes = checked_mul_u64(blocks_per_row, d.block_bytes())?
+    let rows: u64 = 1
+    for i in 1..dims.len() {
+        rows = checked_mul_u64(rows, dims[i])?
+    }
+    checked_mul_u64(row_bytes, rows)?
+}

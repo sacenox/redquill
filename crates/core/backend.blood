@@ -1,0 +1,64 @@
+namespace redquill_core.backend
+
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Cpu
+    Hip
+}
+
+pub fn BackendKind.name(k: BackendKind) -> str {
+    match k {
+        .Cpu => "cpu"
+        .Hip => "hip"
+    }
+}
+
+pub struct DeviceInfo {
+    pub index: u32
+    pub name: str
+    pub arch: str
+    pub total_mem_bytes: u64
+    pub free_mem_bytes: u64
+    pub compute_units: u32
+    pub warp_size: u32
+    pub integrated: bool
+    pub driver_version: i32
+    pub runtime_version: i32
+}
+
+pub struct ProbeReport {
+    pub kind: BackendKind
+    pub devices: Vec<DeviceInfo>
+}
+
+pub enum BackendError {
+    Unavailable { reason: str }
+    RuntimeFailure { code: i32, message: str }
+}
+
+pub service Backend {
+    fn kind() -> BackendKind
+    fn probe() -> ProbeReport fails { BackendError }
+}
+
+pub layer CpuBackend: Backend {
+    fn kind() -> BackendKind { .Cpu }
+
+    fn probe() -> ProbeReport fails { BackendError } {
+        let dev = DeviceInfo {
+            index: 0
+            name: "CPU reference"
+            arch: "host"
+            total_mem_bytes: 0
+            free_mem_bytes: 0
+            compute_units: 0
+            warp_size: 1
+            integrated: false
+            driver_version: 0
+            runtime_version: 0
+        }
+        let devices: Vec<DeviceInfo> = []
+        devices.push(move dev)
+        ProbeReport { kind: .Cpu, devices }
+    }
+}
