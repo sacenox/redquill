@@ -8,9 +8,40 @@ Package {
         symbols: [
             "rq_hip_probe_count"
             "rq_hip_probe_device"
+            "rq_hip_ctx_create"
+            "rq_hip_ctx_destroy"
+            "rq_hip_mem_info"
+            "rq_hip_err_str"
+            "rq_hip_malloc"
+            "rq_hip_free"
+            "rq_hip_memset_zero"
+            "rq_hip_weights_register"
+            "rq_hip_weights_unregister"
+            "rq_hip_weights_upload"
+            "rq_hip_memcpy_h2d_bytes"
+            "rq_hip_memcpy_d2h_u32"
+            "rq_hip_memcpy_d2h_f32"
+            "rq_hip_stream_sync"
+            "rq_hip_launch_copy_f32"
+            "rq_hip_launch_embed_norm_q8_0"
+            "rq_hip_launch_rmsnorm_weighted"
+            "rq_hip_launch_rmsnorm_weighted_3"
+            "rq_hip_launch_rmsnorm_pair_concat"
+            "rq_hip_launch_attn_res_mix"
+            "rq_hip_launch_loop_ctrl_apply"
+            "rq_hip_launch_loop_ctrl_3"
+            "rq_hip_launch_gemv"
+            "rq_hip_launch_gemv_q8_0_postconv"
+            "rq_hip_launch_gemv_q8_0_qkvgr_bf16"
+            "rq_hip_launch_qk_conv_clip_vnorm_kv_store"
+            "rq_hip_launch_relbias_sink_attn_gate"
+            "rq_hip_launch_moe_select_top8"
+            "rq_hip_launch_moe_gate_up_situ"
+            "rq_hip_launch_moe_down_accum"
+            "rq_hip_launch_softcap_argmax"
         ]
         linux: Link {
-            c_sources: ["c/hip_probe.c"]
+            c_sources: ["c/hip_probe.c", "c/hip_runtime.c"]
         }
     }
 }
