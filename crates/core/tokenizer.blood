@@ -869,6 +869,16 @@ priv fn append_decoded_token_bytes(t: Tokenizer, id: u32, mut out: std.bytes.Byt
     }
 }
 
+pub fn Tokenizer.append_token_bytes(t: Tokenizer, id: u32, mut out: std.bytes.Bytes) -> bool fails { TokenizerError } {
+    let idx = id.to_u64()
+    if idx >= t.tokens.len() {
+        fail TokenizerError.InvalidTokenId { id, vocab_size: t.tokens.len() }
+    }
+    let is_special = t.token_types[idx].is_special()
+    append_decoded_token_bytes(t, id, mut out)?
+    is_special
+}
+
 pub fn Tokenizer.decode_token(t: Tokenizer, id: u32) -> str fails { TokenizerError } {
     let out = std.bytes.Bytes.with_capacity(16)
     append_decoded_token_bytes(t, id, mut out)?

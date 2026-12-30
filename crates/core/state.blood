@@ -125,3 +125,26 @@ pub fn InferenceState.new(cfg: redquill_core.gguf.Inkling2Config, max_ctx: u32) 
         sliding_window: cfg.sliding_window
     }
 }
+
+pub fn InferenceState.reset(mut s: InferenceState) {
+    s.pos = 0
+    for i in 0..s.kv_slots.len() {
+        for j in 0..s.kv_slots[i].valid.len() {
+            s.kv_slots[i].valid[j] = false
+        }
+    }
+    for i in 0..s.conv_slots.len() {
+        for j in 0..s.conv_slots[i].k_state.len() {
+            s.conv_slots[i].k_state[j] = 0.0
+        }
+        for j in 0..s.conv_slots[i].v_state.len() {
+            s.conv_slots[i].v_state[j] = 0.0
+        }
+        for j in 0..s.conv_slots[i].attn_post_state.len() {
+            s.conv_slots[i].attn_post_state[j] = 0.0
+        }
+        for j in 0..s.conv_slots[i].ffn_post_state.len() {
+            s.conv_slots[i].ffn_post_state[j] = 0.0
+        }
+    }
+}

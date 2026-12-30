@@ -1,0 +1,215 @@
+namespace redquill_core.chat
+
+test "ReasoningEffort parses named levels and numeric bounds" {
+    let e_none = ReasoningEffort.from_str("none")?
+    assert e_none.as_str() == "0"
+    assert e_none.as_f64() == 0.0
+
+    assert ReasoningEffort.from_str("minimal")?.as_str() == "0.1"
+    assert ReasoningEffort.from_str("low")?.as_str() == "0.2"
+    assert ReasoningEffort.from_str("medium")?.as_str() == "0.7"
+    assert ReasoningEffort.from_str("high")?.as_str() == "0.9"
+    assert ReasoningEffort.from_str("xhigh")?.as_str() == "0.99"
+    assert ReasoningEffort.from_str(" max ")?.as_str() == "0.99"
+
+    assert ReasoningEffort.from_f64(0.0)?.as_str() == "0"
+    assert ReasoningEffort.from_f64(0.5)?.as_str() == "0.5"
+    assert ReasoningEffort.from_f64(0.99)?.as_str() == "0.99"
+
+    assert (try ReasoningEffort.from_str("ultra")).is_err()
+    assert (try ReasoningEffort.from_f64(-0.01)).is_err()
+    assert (try ReasoningEffort.from_f64(1.0)).is_err()
+    assert (try ReasoningEffort.from_f64(std.f64.NAN)).is_err()
+}
+
+test "render_prompt matches tokenize.json and chat_template.jinja cases" {
+    let msgs1: Vec<ChatMessage> = [ChatMessage.text(.User, "Hello")]
+    let no_effort = RenderOptions {
+        reasoning_effort: .None
+        emit_effort: false
+        add_generation_prompt: true
+    }
+    let p1 = render_prompt(msgs1.view_of(), [], no_effort)?
+    assert p1 == "<|message_user|><|content_text|>Hello<|end_message|><|message_model|>"
+
+    let with_default_effort = RenderOptions.chat_default()
+    let p2 = render_prompt(msgs1.view_of(), [], with_default_effort)?
+    assert p2 == "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|><|message_model|>"
+
+    let with_none_effort = RenderOptions {
+        reasoning_effort: .Some(ReasoningEffort.from_str("none")?)
+        emit_effort: true
+        add_generation_prompt: false
+    }
+    let p3 = render_prompt(msgs1.view_of(), [], with_none_effort)?
+    assert p3 == "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hello<|end_message|>"
+
+    let msgs_sys: Vec<ChatMessage> = [
+        ChatMessage.text(.System, "Be concise."),
+        ChatMessage.text(.User, "Hi"),
+    ]
+    let p_sys = render_prompt(msgs_sys.view_of(), [], with_default_effort)?
+    assert p_sys == "<|message_system|><|content_text|>Be concise.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|>"
+}
+
+test "render_prompt formats tools, assistant reasoning, tool_calls, and tool results" {
+    let tools: Vec<ToolDef> = [
+        ToolDef {
+            kind: "function"
+            name: "get_weather"
+            description: "Fetch weather"
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"unit\":{\"type\":\"string\"},\"city\":{\"type\":\"string\"}}}"
+        },
+    ]
+
+    let assistant_msg = ChatMessage {
+        role: .Assistant
+        name: .None
+        content: .Some("")
+        parts: []
+        reasoning_content: .Some("Need weather.")
+        tool_calls: [
+            ToolCall {
+                id: "call_1"
+                name: "get_weather"
+                arguments_json: "{\"unit\": \"C\", \"city\": \"Boston\"}"
+            },
+        ]
+        tool_call_id: .None
+    }
+
+    let tool_msg = ChatMessage {
+        role: .Tool
+        name: .None
+        content: .Some("{\"temp\":12}")
+        parts: []
+        reasoning_content: .None
+        tool_calls: []
+        tool_call_id: .Some("call_1")
+    }
+
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage.text(.User, "Weather in Boston?"),
+        assistant_msg,
+        tool_msg,
+    ]
+    let opts = RenderOptions {
+        reasoning_effort: .Some(ReasoningEffort.from_str("low")?)
+        emit_effort: true
+        add_generation_prompt: true
+    }
+    let rendered = render_prompt(msgs.view_of(), tools.view_of(), opts)?
+    let expected = "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Fetch weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Weather in Boston?<|end_message|><|message_model|><|content_thinking|>Need weather.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Boston\",\"unit\":\"C\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>{\"temp\":12}<|end_message|><|message_model|>"
+    assert rendered == expected
+}
+
+priv fn feed_str(mut p: OutputParser, id: u32, text: str, is_special: bool, mut deltas: Vec<OutputDelta>) -> bool {
+    let bs = std.bytes.of_str(text)
+    p.push_token(id, bs.view_of(), is_special, mut deltas)
+}
+
+test "OutputParser splits thinking, text, and stops on EOS" {
+    let p = OutputParser.new([])
+    let deltas: Vec<OutputDelta> = []
+
+    assert !feed_str(mut p, ID_CONTENT_THINKING, TOK_CONTENT_THINKING, true, mut deltas)
+    assert !feed_str(mut p, 10, "Step ", false, mut deltas)
+    assert !feed_str(mut p, 11, "1.", false, mut deltas)
+    assert !feed_str(mut p, ID_END_MESSAGE, TOK_END_MESSAGE, true, mut deltas)
+    assert !feed_str(mut p, ID_MESSAGE_MODEL, TOK_MESSAGE_MODEL, true, mut deltas)
+    assert !feed_str(mut p, ID_CONTENT_TEXT, TOK_CONTENT_TEXT, true, mut deltas)
+    assert !feed_str(mut p, 12, "Answer: ", false, mut deltas)
+    assert !feed_str(mut p, 13, "42", false, mut deltas)
+    assert !feed_str(mut p, ID_END_MESSAGE, TOK_END_MESSAGE, true, mut deltas)
+    assert feed_str(mut p, ID_EOS_END_SAMPLING, TOK_CONTENT_MODEL_END_SAMPLING, true, mut deltas)
+    assert p.stopped_eos
+    assert !p.stopped_user
+    assert !p.has_tool_calls()
+
+    let reasoning = std.bytes.Bytes.new()
+    let content = std.bytes.Bytes.new()
+    for i in 0..deltas.len() {
+        match deltas[i] {
+            .Reasoning { text } => reasoning.push_str(text)
+            .Content { text } => content.push_str(text)
+            .ToolCall { .. } => assert false
+        }
+    }
+    assert reasoning.into_str_lossy() == "Step 1."
+    assert content.into_str_lossy() == "Answer: 42"
+}
+
+test "OutputParser parses multiple tool calls with and without name prefix" {
+    let p = OutputParser.new([])
+    let deltas: Vec<OutputDelta> = []
+
+    assert !feed_str(mut p, ID_MESSAGE_MODEL, TOK_MESSAGE_MODEL, true, mut deltas)
+    assert !feed_str(mut p, ID_CONTENT_THINKING, TOK_CONTENT_THINKING, true, mut deltas)
+    assert !feed_str(mut p, 20, "Calling tools", false, mut deltas)
+    assert !feed_str(mut p, ID_END_MESSAGE, TOK_END_MESSAGE, true, mut deltas)
+
+    assert !feed_str(mut p, ID_MESSAGE_MODEL, TOK_MESSAGE_MODEL, true, mut deltas)
+    assert !feed_str(mut p, 21, "get_", false, mut deltas)
+    assert !feed_str(mut p, 22, "weather", false, mut deltas)
+    assert !feed_str(mut p, ID_CONTENT_INVOKE_TOOL_JSON, TOK_CONTENT_INVOKE_TOOL_JSON, true, mut deltas)
+    assert !feed_str(mut p, 23, "{\"name\":\"get_weather\",\"args\":{\"city\":\"NYC\"}}", false, mut deltas)
+    assert !feed_str(mut p, ID_END_MESSAGE, TOK_END_MESSAGE, true, mut deltas)
+
+    assert !feed_str(mut p, ID_MESSAGE_MODEL, TOK_MESSAGE_MODEL, true, mut deltas)
+    assert !feed_str(mut p, ID_CONTENT_INVOKE_TOOL_JSON, TOK_CONTENT_INVOKE_TOOL_JSON, true, mut deltas)
+    assert !feed_str(mut p, 24, "{\"name\":\"get_time\",\"args\":{\"tz\":\"UTC\"}}", false, mut deltas)
+    assert !feed_str(mut p, ID_END_MESSAGE, TOK_END_MESSAGE, true, mut deltas)
+    assert feed_str(mut p, ID_EOS_END_SAMPLING, TOK_CONTENT_MODEL_END_SAMPLING, true, mut deltas)
+
+    assert p.has_tool_calls()
+    let calls: Vec<ToolCall> = []
+    for i in 0..deltas.len() {
+        if deltas[i] is .ToolCall { call, .. } {
+            calls.push(call.clone())
+        }
+    }
+    assert calls.len() == 2
+    assert calls[0].id == "call_0"
+    assert calls[0].name == "get_weather"
+    assert calls[0].arguments_json == "{\"city\":\"NYC\"}"
+    assert calls[1].id == "call_1"
+    assert calls[1].name == "get_time"
+    assert calls[1].arguments_json == "{\"tz\":\"UTC\"}"
+}
+
+test "OutputParser enforces multi-token stop strings and split UTF-8 bytes" {
+    let p = OutputParser.new(["END"])
+    let deltas: Vec<OutputDelta> = []
+
+    assert !feed_str(mut p, ID_CONTENT_TEXT, TOK_CONTENT_TEXT, true, mut deltas)
+    let emoji_hi: [u8; 2] = [0xF0, 0x9F]
+    let emoji_lo: [u8; 2] = [0x98, 0x80]
+    assert !p.push_token(30, emoji_hi, false, mut deltas)
+    assert !p.push_token(31, emoji_lo, false, mut deltas)
+    assert !feed_str(mut p, 32, " ok EN", false, mut deltas)
+    assert feed_str(mut p, 33, "D tail", false, mut deltas)
+    assert p.stopped_user
+    assert !p.stopped_eos
+
+    let out = std.bytes.Bytes.new()
+    for i in 0..deltas.len() {
+        if deltas[i] is .Content { text } {
+            out.push_str(text)
+        }
+    }
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes([0xF0, 0x9F, 0x98, 0x80])
+    expected.push_str(" ok ")
+    assert out.into_str_lossy() == expected.into_str_lossy()
+}
+
+test "TextStopFilter trims stop sequence across chunks" {
+    let f = TextStopFilter.new(["\n\n", "STOP"])
+    let acc = std.bytes.Bytes.new()
+    acc.push_str(f.push_bytes(std.bytes.of_str("Hello ST").view_of()))
+    assert !f.stopped
+    acc.push_str(f.push_bytes(std.bytes.of_str("OP world").view_of()))
+    assert f.stopped
+    acc.push_str(f.finish())
+    assert acc.into_str_lossy() == "Hello "
+}

@@ -1,0 +1,928 @@
+namespace redquill_core.chat
+
+pub const TOK_MESSAGE_USER: str = "<|message_user|>"
+pub const TOK_MESSAGE_MODEL: str = "<|message_model|>"
+pub const TOK_MESSAGE_SYSTEM: str = "<|message_system|>"
+pub const TOK_MESSAGE_TOOL: str = "<|message_tool|>"
+pub const TOK_CONTENT_TEXT: str = "<|content_text|>"
+pub const TOK_CONTENT_IMAGE: str = "<|content_image|>"
+pub const TOK_CONTENT_MODEL_END_SAMPLING: str = "<|content_model_end_sampling|>"
+pub const TOK_CONTENT_THINKING: str = "<|content_thinking|>"
+pub const TOK_END_MESSAGE: str = "<|end_message|>"
+pub const TOK_CONTENT_TOOL_ERROR: str = "<|content_tool_error|>"
+pub const TOK_CONTENT_XML: str = "<|content_xml|>"
+pub const TOK_CONTENT_INVOKE_TOOL_JSON: str = "<|content_invoke_tool_json|>"
+pub const TOK_IMAGE_PLACEHOLDER: str = "<|unused_200054|>"
+
+pub const ID_MESSAGE_MODEL: u32 = 200001
+pub const ID_CONTENT_TEXT: u32 = 200004
+pub const ID_EOS_END_SAMPLING: u32 = 200006
+pub const ID_CONTENT_THINKING: u32 = 200008
+pub const ID_END_MESSAGE: u32 = 200010
+pub const ID_CONTENT_INVOKE_TOOL_JSON: u32 = 200049
+
+pub enum ChatError {
+    InvalidRole { role: str }
+    InvalidReasoningEffort { detail: str }
+    UnsupportedImageRole { role: str }
+    InvalidToolArguments { name: str, detail: str }
+    InvalidToolDefinition { name: str, detail: str }
+    AssistantNameMismatch { assistant_name: str, tool_name: str }
+}
+
+pub fn ChatError.describe(e: ChatError) -> str {
+    match e {
+        .InvalidRole { role } => "unknown message role '$role' (expected 'system', 'user', 'assistant', or 'tool')"
+        .InvalidReasoningEffort { detail } => "invalid reasoning_effort: $detail"
+        .UnsupportedImageRole { role } => "image content is only supported for user and tool messages, not '$role'"
+        .InvalidToolArguments { name, detail } => "invalid tool call arguments for '$name': $detail"
+        .InvalidToolDefinition { name, detail } => "invalid tool definition '$name': $detail"
+        .AssistantNameMismatch { assistant_name, tool_name } => "assistant name '$assistant_name' does not match tool call '$tool_name'"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ChatRole {
+    System
+    User
+    Assistant
+    Tool
+}
+
+pub fn ChatRole.from_str(raw: str) -> ChatRole fails { ChatError } {
+    match raw {
+        "system" => .System
+        "user" => .User
+        "assistant" => .Assistant
+        "tool" => .Tool
+        _ => fail ChatError.InvalidRole { role: raw.clone() }
+    }
+}
+
+pub fn ChatRole.name(r: ChatRole) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
+pub fn ChatRole.token(r: ChatRole) -> str {
+    match r {
+        .System => TOK_MESSAGE_SYSTEM
+        .User => TOK_MESSAGE_USER
+        .Assistant => TOK_MESSAGE_MODEL
+        .Tool => TOK_MESSAGE_TOOL
+    }
+}
+
+@derive(Eq)
+pub struct ReasoningEffort {
+    priv value: f64
+    priv label: str
+}
+
+priv fn format_effort_f64(v: f64) -> str {
+    if v == 0.0 {
+        return "0"
+    }
+    let raw = std.text.show(v)
+    if !raw.contains(".") || raw.contains("e") || raw.contains("E") {
+        return raw
+    }
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 48 {
+        end -= 1
+    }
+    if end > 0 && raw.byte(end - 1) == 46 {
+        end -= 1
+    }
+    if end == 0 {
+        "0"
+    } else if end == raw.len() {
+        raw
+    } else {
+        raw[0..end].clone()
+    }
+}
+
+pub fn ReasoningEffort.default_high() -> ReasoningEffort {
+    ReasoningEffort { value: 0.9, label: "0.9" }
+}
+
+pub fn ReasoningEffort.from_str(raw: str) -> ReasoningEffort fails { ChatError } {
+    let key = raw.trim()
+    match key {
+        "none" => ReasoningEffort { value: 0.0, label: "0" }
+        "minimal" => ReasoningEffort { value: 0.1, label: "0.1" }
+        "low" => ReasoningEffort { value: 0.2, label: "0.2" }
+        "medium" => ReasoningEffort { value: 0.7, label: "0.7" }
+        "high" => ReasoningEffort { value: 0.9, label: "0.9" }
+        "xhigh" | "max" => ReasoningEffort { value: 0.99, label: "0.99" }
+        _ => fail ChatError.InvalidReasoningEffort {
+            detail: "unknown level '$raw' (expected none, minimal, low, medium, high, xhigh, max, or number in [0.0, 0.99])"
+        }
+    }
+}
+
+pub fn ReasoningEffort.from_f64(v: f64) -> ReasoningEffort fails { ChatError } {
+    if !std.f64.is_finite(v) || v < 0.0 || v > 0.99 {
+        fail ChatError.InvalidReasoningEffort {
+            detail: "numeric value $v must be finite and in [0.0, 0.99]"
+        }
+    }
+    let clean = if v == 0.0 { 0.0 } else { v }
+    ReasoningEffort { value: clean, label: format_effort_f64(clean) }
+}
+
+pub fn ReasoningEffort.as_f64(e: ReasoningEffort) -> f64 {
+    e.value
+}
+
+pub fn ReasoningEffort.as_str(e: ReasoningEffort) -> str {
+    e.label.clone()
+}
+
+@derive(Eq)
+pub enum ContentPart {
+    Text { text: str }
+    Image
+}
+
+@derive(Eq)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments_json: str
+}
+
+@derive(Eq)
+pub struct ToolDef {
+    pub kind: str
+    pub name: str
+    pub description: str
+    pub parameters_json: str
+}
+
+pub struct ChatMessage {
+    pub role: ChatRole
+    pub name: Option<str>
+    pub content: Option<str>
+    pub parts: Vec<ContentPart>
+    pub reasoning_content: Option<str>
+    pub tool_calls: Vec<ToolCall>
+    pub tool_call_id: Option<str>
+}
+
+pub fn ChatMessage.text(role: ChatRole, content: str) -> ChatMessage {
+    ChatMessage {
+        role
+        name: .None
+        content: .Some(content.clone())
+        parts: []
+        reasoning_content: .None
+        tool_calls: []
+        tool_call_id: .None
+    }
+}
+
+pub struct RenderOptions {
+    pub reasoning_effort: Option<ReasoningEffort>
+    pub emit_effort: bool
+    pub add_generation_prompt: bool
+}
+
+pub fn RenderOptions.chat_default() -> RenderOptions {
+    RenderOptions {
+        reasoning_effort: .None
+        emit_effort: true
+        add_generation_prompt: true
+    }
+}
+
+priv fn compare_str_bytes(a: str, b: str) -> std.Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let lim = if la < lb { la } else { lb }
+    for i in 0..lim {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    if la < lb {
+        .Less
+    } else if la > lb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv struct CanonicalEntry {
+    key: str
+    val_json: str
+}
+
+priv fn canonicalize_cursor(c: std.json.Cursor, sort_keys: bool, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    match c.kind()? {
+        .Null | .Bool | .Number => {
+            out.push_bytes(c.raw()?)
+        }
+        .Str => {
+            let s = c.as_str()?
+            std.json.push_str(mut out, s)
+        }
+        .Array => {
+            out.push_byte('[')
+            let iter = c
+            let first = true
+            while iter.next_elem()? is .Some(elem) {
+                if !first {
+                    out.push_byte(',')
+                }
+                first = false
+                canonicalize_cursor(elem, sort_keys, mut out)?
+            }
+            out.push_byte(']')
+        }
+        .Object => {
+            let entries: Vec<CanonicalEntry> = []
+            let iter = c
+            while iter.next_field()? is .Some(f) {
+                let k = f.key_str()?
+                let vb = std.bytes.Bytes.new()
+                canonicalize_cursor(f.value, sort_keys, mut vb)?
+                let vs = vb.into_str_lossy()
+                entries.push(CanonicalEntry { key: move k, val_json: move vs })
+            }
+            if sort_keys {
+                entries.sort_by { a, b => compare_str_bytes(a.key, b.key) }
+            }
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                std.json.push_str(mut out, entries[i].key)
+                out.push_byte(':')
+                out.push_str(entries[i].val_json)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn canonicalize_json(raw: str, sort_keys: bool) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    canonicalize_cursor(c, sort_keys, mut out)?
+    let end_c = c
+    end_c.skip_value()?
+    if !end_c.at_end() {
+        fail std.json.Bad {
+            at: end_c.offset()
+            field: .None
+            expected: "end of JSON value"
+            found: .Other
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_thinking_effort(mut out: std.bytes.Bytes, opt: Option<ReasoningEffort>) {
+    let eff = match opt {
+        .Some(e) => e
+        .None => ReasoningEffort.default_high()
+    }
+    out.push_str(TOK_MESSAGE_SYSTEM)
+    out.push_str(TOK_CONTENT_TEXT)
+    out.push_str("Thinking effort level: ")
+    out.push_str(eff.as_str())
+    out.push_str(TOK_END_MESSAGE)
+}
+
+priv fn push_tools_declaration(mut out: std.bytes.Bytes, tools: [ToolDef]) fails { ChatError } {
+    if tools.len() == 0 {
+        return
+    }
+    out.push_str(TOK_MESSAGE_SYSTEM)
+    out.push_str("tool_declare")
+    out.push_str(TOK_CONTENT_XML)
+    out.push_byte('[')
+    for i in 0..tools.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let t = tools[i]
+        let kind = if t.kind.is_empty() { "function" } else { t.kind }
+        let params_raw = if t.parameters_json.trim().is_empty() { "{}" } else { t.parameters_json }
+        let params_canon = canonicalize_json(params_raw, true) catch {
+            err => fail ChatError.InvalidToolDefinition { name: t.name.clone(), detail: err.format() }
+        }
+        out.push_str("{\"description\":")
+        std.json.push_str(mut out, t.description)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, t.name)
+        out.push_str(",\"parameters\":")
+        out.push_str(params_canon)
+        out.push_str(",\"type\":")
+        std.json.push_str(mut out, kind)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_str(TOK_END_MESSAGE)
+}
+
+priv fn resolve_tool_name(messages: [ChatMessage], tool_call_id: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..messages.len() {
+        if messages[i].role == .Assistant {
+            for j in 0..messages[i].tool_calls.len() {
+                let tc = messages[i].tool_calls[j]
+                if tc.id == tool_call_id && !tc.name.is_empty() {
+                    found = .Some(tc.name.clone())
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn build_header(messages: [ChatMessage], msg: ChatMessage) -> str {
+    let h = std.bytes.Bytes.new()
+    h.push_str(msg.role.token())
+    if msg.role == .Tool {
+        if msg.name is .Some(n) && !n.is_empty() {
+            h.push_str(n)
+        } else if msg.tool_call_id is .Some(tid) && !tid.is_empty() {
+            if resolve_tool_name(messages, tid) is .Some(resolved) {
+                h.push_str(resolved)
+            }
+        }
+    } else if msg.role == .Assistant {
+        if msg.name is .Some(n) && !n.is_empty() {
+            h.push_str(n)
+        }
+    }
+    h.into_str_lossy()
+}
+
+priv fn canonicalize_tool_args(name: str, raw_args: str) -> str fails { ChatError } {
+    let trimmed = raw_args.trim()
+    let src = if trimmed.is_empty() { "{}" } else { trimmed }
+    let bytes = std.bytes.of_str(src)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = c.kind() catch {
+        err => fail ChatError.InvalidToolArguments { name: name.clone(), detail: err.format() }
+    }
+    if !(kind is .Object) {
+        fail ChatError.InvalidToolArguments { name: name.clone(), detail: "arguments must be a JSON object" }
+    }
+    let entries: Vec<CanonicalEntry> = []
+    let iter = c
+    while true {
+        let next = iter.next_field() catch {
+            err => fail ChatError.InvalidToolArguments { name: name.clone(), detail: err.format() }
+        }
+        let .Some(f) = next else { break }
+        let k = f.key_str() catch {
+            err => fail ChatError.InvalidToolArguments { name: name.clone(), detail: err.format() }
+        }
+        let vb = std.bytes.Bytes.new()
+        canonicalize_cursor(f.value, false, mut vb) catch {
+            err => fail ChatError.InvalidToolArguments { name: name.clone(), detail: err.format() }
+        }
+        entries.push(CanonicalEntry { key: move k, val_json: vb.into_str_lossy() })
+    }
+    entries.sort_by { a, b => compare_str_bytes(a.key, b.key) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, entries[i].key)
+        out.push_byte(':')
+        out.push_str(entries[i].val_json)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn render_prompt(
+    messages: [ChatMessage],
+    tools: [ToolDef],
+    options: RenderOptions,
+) -> str fails { ChatError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_tools_declaration(mut out, tools)?
+
+    let effort_emitted = !options.emit_effort
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        if !effort_emitted && msg.role != .System {
+            push_thinking_effort(mut out, options.reasoning_effort)
+            effort_emitted = true
+        }
+        let rtok = build_header(messages, msg)
+
+        let has_reasoning = if msg.reasoning_content is .Some(rc) { !rc.is_empty() } else { false }
+        if msg.role == .Assistant && has_reasoning {
+            if msg.reasoning_content is .Some(rc) {
+                out.push_str(rtok)
+                out.push_str(TOK_CONTENT_THINKING)
+                out.push_str(rc)
+                out.push_str(TOK_END_MESSAGE)
+            }
+        }
+
+        if msg.parts.len() > 0 {
+            for p_idx in 0..msg.parts.len() {
+                match msg.parts[p_idx] {
+                    .Text { text } => {
+                        out.push_str(rtok)
+                        out.push_str(TOK_CONTENT_TEXT)
+                        out.push_str(text)
+                        out.push_str(TOK_END_MESSAGE)
+                    }
+                    .Image => {
+                        if msg.role != .User && msg.role != .Tool {
+                            fail ChatError.UnsupportedImageRole { role: msg.role.name() }
+                        }
+                        out.push_str(rtok)
+                        out.push_str(TOK_CONTENT_IMAGE)
+                        out.push_str(TOK_IMAGE_PLACEHOLDER)
+                        out.push_str(TOK_END_MESSAGE)
+                    }
+                }
+            }
+        } else if msg.content is .Some(text) {
+            let skip_empty_assistant = msg.role == .Assistant && text.is_empty() && (!msg.tool_calls.is_empty() || has_reasoning)
+            if !skip_empty_assistant {
+                out.push_str(rtok)
+                out.push_str(TOK_CONTENT_TEXT)
+                out.push_str(text)
+                out.push_str(TOK_END_MESSAGE)
+            }
+        }
+
+        if msg.role == .Assistant && !msg.tool_calls.is_empty() {
+            for tc_idx in 0..msg.tool_calls.len() {
+                let tc = msg.tool_calls[tc_idx]
+                if msg.name is .Some(aname) && !aname.is_empty() && aname != tc.name {
+                    fail ChatError.AssistantNameMismatch {
+                        assistant_name: aname.clone()
+                        tool_name: tc.name.clone()
+                    }
+                }
+                let args_canon = canonicalize_tool_args(tc.name, tc.arguments_json)?
+                out.push_str(TOK_MESSAGE_MODEL)
+                out.push_str(tc.name)
+                out.push_str(TOK_CONTENT_INVOKE_TOOL_JSON)
+                out.push_str("{\"name\":")
+                std.json.push_str(mut out, tc.name)
+                out.push_str(",\"args\":")
+                out.push_str(args_canon)
+                out.push_byte('}')
+                out.push_str(TOK_END_MESSAGE)
+            }
+        }
+
+        if msg.role == .Assistant {
+            out.push_str(TOK_CONTENT_MODEL_END_SAMPLING)
+        }
+    }
+
+    if !effort_emitted {
+        push_thinking_effort(mut out, options.reasoning_effort)
+    }
+    if options.add_generation_prompt {
+        out.push_str(TOK_MESSAGE_MODEL)
+    }
+
+    out.into_str_lossy()
+}
+
+priv fn find_earliest_stop(haystack: [u8], stops: [str]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let hlen = haystack.len()
+    for s_idx in 0..stops.len() {
+        let stop = stops[s_idx]
+        let slen = stop.len()
+        if slen == 0 || slen > hlen {
+            continue
+        }
+        let limit = match best {
+            .Some(b) => if b < hlen - slen + 1 { b } else { hlen - slen + 1 }
+            .None => hlen - slen + 1
+        }
+        let first_byte = stop.byte(0)
+        for pos in 0..limit {
+            if haystack[pos] != first_byte {
+                continue
+            }
+            let matched = for k in 1..slen {
+                if haystack[pos + k] != stop.byte(k) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                best = .Some(pos)
+                break
+            }
+        }
+    }
+    best
+}
+
+priv fn drain_utf8_prefix(mut utf8_buf: std.bytes.Bytes) -> str {
+    if utf8_buf.is_empty() {
+        return ""
+    }
+    let safe = std.bytes.utf8_safe_prefix_len(utf8_buf.view_of(), utf8_buf.len())
+    if safe == 0 {
+        return ""
+    }
+    let chunk = std.bytes.Bytes.with_capacity(safe)
+    chunk.push_bytes(utf8_buf.view_range(0, safe))
+    utf8_buf.consume(safe)
+    chunk.into_str_lossy()
+}
+
+priv fn drain_utf8_all(mut utf8_buf: std.bytes.Bytes) -> str {
+    if utf8_buf.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(utf8_buf.len())
+    out.push_bytes(utf8_buf.view_of())
+    utf8_buf.clear()
+    out.into_str_lossy()
+}
+
+pub struct TextStopFilter {
+    priv utf8_buf: std.bytes.Bytes
+    priv holdback: std.bytes.Bytes
+    priv stops: Vec<str>
+    priv max_stop_len: u64
+    pub stopped: bool
+}
+
+pub fn TextStopFilter.new(move stops: Vec<str>) -> TextStopFilter {
+    let clean: Vec<str> = []
+    let max_len: u64 = 0
+    for i in 0..stops.len() {
+        if !stops[i].is_empty() {
+            if stops[i].len() > max_len {
+                max_len = stops[i].len()
+            }
+            clean.push(stops[i].clone())
+        }
+    }
+    TextStopFilter {
+        utf8_buf: std.bytes.Bytes.new()
+        holdback: std.bytes.Bytes.new()
+        stops: clean
+        max_stop_len: max_len
+        stopped: false
+    }
+}
+
+priv fn emit_holdback_ready(
+    mut holdback: std.bytes.Bytes,
+    stops: [str],
+    max_stop_len: u64,
+    flush_all: bool,
+    mut stopped: bool,
+) -> str {
+    if holdback.is_empty() {
+        return ""
+    }
+    if find_earliest_stop(holdback.view_of(), stops) is .Some(pos) {
+        let out = std.bytes.Bytes.with_capacity(pos)
+        if pos > 0 {
+            out.push_bytes(holdback.view_range(0, pos))
+        }
+        holdback.clear()
+        stopped = true
+        return out.into_str_lossy()
+    }
+    if flush_all || max_stop_len <= 1 {
+        let out = std.bytes.Bytes.with_capacity(holdback.len())
+        out.push_bytes(holdback.view_of())
+        holdback.clear()
+        return out.into_str_lossy()
+    }
+    let keep = max_stop_len - 1
+    if holdback.len() <= keep {
+        return ""
+    }
+    let want = holdback.len() - keep
+    let safe = std.bytes.utf8_safe_prefix_len(holdback.view_of(), want)
+    if safe == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(safe)
+    out.push_bytes(holdback.view_range(0, safe))
+    holdback.consume(safe)
+    out.into_str_lossy()
+}
+
+pub fn TextStopFilter.push_bytes(mut f: TextStopFilter, bytes: [u8]) -> str {
+    if f.stopped {
+        return ""
+    }
+    f.utf8_buf.push_bytes(bytes)
+    let ready = drain_utf8_prefix(mut f.utf8_buf)
+    if ready.is_empty() {
+        return ""
+    }
+    f.holdback.push_str(ready)
+    let hit = f.stopped
+    let out = emit_holdback_ready(mut f.holdback, f.stops.view_of(), f.max_stop_len, false, mut hit)
+    f.stopped = hit
+    out
+}
+
+pub fn TextStopFilter.finish(mut f: TextStopFilter) -> str {
+    if f.stopped {
+        return ""
+    }
+    let rem = drain_utf8_all(mut f.utf8_buf)
+    if !rem.is_empty() {
+        f.holdback.push_str(rem)
+    }
+    let hit = f.stopped
+    let out = emit_holdback_ready(mut f.holdback, f.stops.view_of(), f.max_stop_len, true, mut hit)
+    f.stopped = hit
+    out
+}
+
+@derive(Copy, Eq)
+pub enum ParseState {
+    ExpectHeader
+    InThinking
+    InText
+    InToolJson
+    Ended
+}
+
+@derive(Eq)
+pub enum OutputDelta {
+    Reasoning { text: str }
+    Content { text: str }
+    ToolCall { index: u32, call: ToolCall }
+}
+
+pub struct OutputParser {
+    priv state: ParseState
+    priv saw_content_tag: bool
+    priv header_buf: std.bytes.Bytes
+    priv tool_buf: std.bytes.Bytes
+    priv utf8_buf: std.bytes.Bytes
+    priv text_filter: TextStopFilter
+    priv tool_call_count: u32
+    pub stopped_eos: bool
+    pub stopped_user: bool
+}
+
+pub fn OutputParser.new(move stops: Vec<str>) -> OutputParser {
+    OutputParser {
+        state: .ExpectHeader
+        saw_content_tag: false
+        header_buf: std.bytes.Bytes.new()
+        tool_buf: std.bytes.Bytes.new()
+        utf8_buf: std.bytes.Bytes.new()
+        text_filter: TextStopFilter.new(move stops)
+        tool_call_count: 0
+        stopped_eos: false
+        stopped_user: false
+    }
+}
+
+priv fn parse_tool_payload(fallback_name: str, payload: [u8], call_index: u32) -> Option<ToolCall> {
+    let trimmed = std.bytes.trim_ascii(payload)
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !(kind is .Object) {
+        return .None
+    }
+    let name_opt = c.opt_str("name") catch {
+        std.json.Bad { .. } => .None
+    }
+    let name = match name_opt {
+        .Some(n) if !n.is_empty() => n
+        _ => fallback_name.trim().clone()
+    }
+    if name.is_empty() {
+        return .None
+    }
+    let args_field = c.get_field("args") catch {
+        std.json.Bad { .. } => .None
+    }
+    let args_json = match args_field {
+        .Some(ac) => {
+            let vb = std.bytes.Bytes.new()
+            let ok = try canonicalize_cursor(ac, false, mut vb)
+            match move ok {
+                .Ok(_) => vb.into_str_lossy()
+                .Err(_) => "{}"
+            }
+        }
+        .None => "{}"
+    }
+    .Some(ToolCall {
+        id: "call_$call_index"
+        name
+        arguments_json: args_json
+    })
+}
+
+priv fn flush_active_block(mut p: OutputParser, mut deltas: Vec<OutputDelta>) {
+    match p.state {
+        .InThinking => {
+            let rem = drain_utf8_all(mut p.utf8_buf)
+            if !rem.is_empty() {
+                deltas.push(.Reasoning { text: rem })
+            }
+        }
+        .InText => {
+            let rem = p.text_filter.finish()
+            if !rem.is_empty() {
+                deltas.push(.Content { text: rem })
+            }
+            if p.text_filter.stopped {
+                p.stopped_user = true
+                p.state = .Ended
+            }
+        }
+        .InToolJson => {
+            let fallback = p.header_buf.to_str() ?? ""
+            if parse_tool_payload(fallback, p.tool_buf.view_of(), p.tool_call_count) is .Some(tc) {
+                let idx = p.tool_call_count
+                p.tool_call_count += 1
+                deltas.push(.ToolCall { index: idx, call: tc })
+            }
+            p.tool_buf.clear()
+        }
+        .ExpectHeader | .Ended => {}
+    }
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    if bs.len() != s.len() {
+        return false
+    }
+    for i in 0..bs.len() {
+        if bs[i] != s.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn OutputParser.push_token(
+    mut p: OutputParser,
+    token_id: u32,
+    token_bytes: [u8],
+    is_special: bool,
+    mut deltas: Vec<OutputDelta>,
+) -> bool {
+    if p.state == .Ended {
+        return true
+    }
+
+    if token_id == ID_EOS_END_SAMPLING || (is_special && bytes_eq_str(token_bytes, TOK_CONTENT_MODEL_END_SAMPLING)) {
+        flush_active_block(mut p, mut deltas)
+        p.header_buf.clear()
+        p.state = .Ended
+        if !p.stopped_user {
+            p.stopped_eos = true
+        }
+        return true
+    }
+
+    if token_id == ID_MESSAGE_MODEL || (is_special && bytes_eq_str(token_bytes, TOK_MESSAGE_MODEL)) {
+        flush_active_block(mut p, mut deltas)
+        if p.state == .Ended {
+            return true
+        }
+        p.header_buf.clear()
+        p.state = .ExpectHeader
+        return false
+    }
+
+    if token_id == ID_CONTENT_THINKING || (is_special && bytes_eq_str(token_bytes, TOK_CONTENT_THINKING)) {
+        flush_active_block(mut p, mut deltas)
+        if p.state == .Ended {
+            return true
+        }
+        p.header_buf.clear()
+        p.utf8_buf.clear()
+        p.saw_content_tag = true
+        p.state = .InThinking
+        return false
+    }
+
+    if token_id == ID_CONTENT_TEXT || (is_special && bytes_eq_str(token_bytes, TOK_CONTENT_TEXT)) {
+        flush_active_block(mut p, mut deltas)
+        if p.state == .Ended {
+            return true
+        }
+        p.header_buf.clear()
+        p.saw_content_tag = true
+        p.state = .InText
+        return false
+    }
+
+    if token_id == ID_CONTENT_INVOKE_TOOL_JSON || (is_special && bytes_eq_str(token_bytes, TOK_CONTENT_INVOKE_TOOL_JSON)) {
+        p.tool_buf.clear()
+        p.saw_content_tag = true
+        p.state = .InToolJson
+        return false
+    }
+
+    if token_id == ID_END_MESSAGE || (is_special && bytes_eq_str(token_bytes, TOK_END_MESSAGE)) {
+        flush_active_block(mut p, mut deltas)
+        if p.state == .Ended {
+            return true
+        }
+        p.header_buf.clear()
+        p.state = .ExpectHeader
+        return false
+    }
+
+    match p.state {
+        .ExpectHeader => {
+            if !is_special {
+                p.header_buf.push_bytes(token_bytes)
+            }
+            false
+        }
+        .InThinking => {
+            p.utf8_buf.push_bytes(token_bytes)
+            let chunk = drain_utf8_prefix(mut p.utf8_buf)
+            if !chunk.is_empty() {
+                deltas.push(.Reasoning { text: chunk })
+            }
+            false
+        }
+        .InText => {
+            let chunk = p.text_filter.push_bytes(token_bytes)
+            if !chunk.is_empty() {
+                deltas.push(.Content { text: chunk })
+            }
+            if p.text_filter.stopped {
+                p.stopped_user = true
+                p.state = .Ended
+                return true
+            }
+            false
+        }
+        .InToolJson => {
+            p.tool_buf.push_bytes(token_bytes)
+            false
+        }
+        .Ended => true
+    }
+}
+
+pub fn OutputParser.finish(mut p: OutputParser, mut deltas: Vec<OutputDelta>) {
+    if p.state == .Ended {
+        return
+    }
+    flush_active_block(mut p, mut deltas)
+    if p.state == .ExpectHeader && !p.saw_content_tag && !p.header_buf.is_empty() {
+        let fallback = p.text_filter.push_bytes(p.header_buf.view_of())
+        let tail = p.text_filter.finish()
+        let out = std.bytes.Bytes.with_capacity(fallback.len() + tail.len())
+        out.push_str(fallback)
+        out.push_str(tail)
+        let text = out.into_str_lossy()
+        if !text.is_empty() {
+            deltas.push(.Content { text })
+        }
+        if p.text_filter.stopped {
+            p.stopped_user = true
+        }
+        p.header_buf.clear()
+    }
+    p.state = .Ended
+}
+
+pub fn OutputParser.has_tool_calls(p: OutputParser) -> bool {
+    p.tool_call_count > 0
+}
