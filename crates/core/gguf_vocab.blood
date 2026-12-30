@@ -1,0 +1,293 @@
+namespace redquill_core.gguf_vocab
+
+const GGUF_MAGIC: [u8; 4] = b"GGUF"
+const GGUF_VERSION_3: u32 = 3
+
+const KV_INT32: u32 = 5
+const KV_BOOL: u32 = 7
+const KV_STRING: u32 = 8
+const KV_ARRAY: u32 = 9
+
+const KEY_MODEL: [u8; 20] = b"tokenizer.ggml.model"
+const KEY_PRE: [u8; 18] = b"tokenizer.ggml.pre"
+const KEY_TOKENS: [u8; 21] = b"tokenizer.ggml.tokens"
+const KEY_MERGES: [u8; 21] = b"tokenizer.ggml.merges"
+const KEY_TOKEN_TYPE: [u8; 25] = b"tokenizer.ggml.token_type"
+const KEY_EOS_ID: [u8; 27] = b"tokenizer.ggml.eos_token_id"
+const KEY_EOT_ID: [u8; 27] = b"tokenizer.ggml.eot_token_id"
+const KEY_PAD_ID: [u8; 31] = b"tokenizer.ggml.padding_token_id"
+const KEY_ADD_BOS: [u8; 28] = b"tokenizer.ggml.add_bos_token"
+const KEY_ADD_EOS: [u8; 28] = b"tokenizer.ggml.add_eos_token"
+
+@derive(Copy, Eq)
+pub struct ArraySpan {
+    pub count: u64
+    pub data_offset: u64
+    pub data_end: u64
+}
+
+pub struct GgufVocabSection {
+    pub model: str
+    pub pre: str
+    pub tokens: ArraySpan
+    pub merges: ArraySpan
+    pub token_types: Option<ArraySpan>
+    pub eos_token_id: Option<u32>
+    pub eot_token_id: Option<u32>
+    pub padding_token_id: Option<u32>
+    pub add_bos_token: bool
+    pub add_eos_token: bool
+}
+
+pub enum VocabGgufError {
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    UnexpectedEof { at: u64, need: u64 }
+    InvalidUtf8 { at: u64 }
+    InvalidBool { at: u64, raw: u8 }
+    UnknownValueType { at: u64, raw: u32 }
+    MissingKey { key: str }
+    WrongKeyType { key: str, expected: str }
+    TokenTypeCountMismatch { token_count: u64, type_count: u64 }
+}
+
+pub fn VocabGgufError.describe(e: VocabGgufError) -> str {
+    match e {
+        .BadMagic => "invalid GGUF magic header"
+        .UnsupportedVersion { version } => "unsupported GGUF version $version (expected 3)"
+        .UnexpectedEof { at, need } => "unexpected end of GGUF at byte $at (needed $need bytes)"
+        .InvalidUtf8 { at } => "invalid UTF-8 string in GGUF at byte $at"
+        .InvalidBool { at, raw } => "invalid GGUF bool byte $raw at byte $at"
+        .UnknownValueType { at, raw } => "unknown GGUF value type $raw at byte $at"
+        .MissingKey { key } => "missing required GGUF tokenizer key '$key'"
+        .WrongKeyType { key, expected } => "GGUF tokenizer key '$key' has wrong type (expected $expected)"
+        .TokenTypeCountMismatch { token_count, type_count } => "tokenizer.ggml.token_type length $type_count does not match tokens length $token_count"
+    }
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { VocabGgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u8() else { fail VocabGgufError.UnexpectedEof { at, need: 1 } }
+    v
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { VocabGgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u32_le() else { fail VocabGgufError.UnexpectedEof { at, need: 4 } }
+    v
+}
+
+priv fn read_i32(mut r: std.bytes.Reader) -> i32 fails { VocabGgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i32_le() else { fail VocabGgufError.UnexpectedEof { at, need: 4 } }
+    v
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { VocabGgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u64_le() else { fail VocabGgufError.UnexpectedEof { at, need: 8 } }
+    v
+}
+
+priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { VocabGgufError } {
+    let at = r.pos()
+    let raw = read_u8(mut r)?
+    if raw == 0 { false }
+    else if raw == 1 { true }
+    else { fail VocabGgufError.InvalidBool { at, raw } }
+}
+
+priv fn read_str(mut r: std.bytes.Reader) -> str fails { VocabGgufError } {
+    let n = read_u64(mut r)?
+    let at = r.pos()
+    let .Some(slice) = r.take(n) else { fail VocabGgufError.UnexpectedEof { at, need: n } }
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail VocabGgufError.InvalidUtf8 { at }
+    }
+}
+
+priv fn scalar_fixed_width(vtype: u32) -> Option<u64> {
+    match vtype {
+        0 | 1 | 7 => .Some(1)
+        2 | 3 => .Some(2)
+        4 | 5 | 6 => .Some(4)
+        10 | 11 | 12 => .Some(8)
+        _ => .None
+    }
+}
+
+priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64) fails { VocabGgufError } {
+    if scalar_fixed_width(elem_type) is .Some(w) {
+        let at = r.pos()
+        if w > 0 && len > std.u64.MAX / w {
+            fail VocabGgufError.UnexpectedEof { at, need: std.u64.MAX }
+        }
+        let total = len * w
+        let .Some(_) = r.skip(total) else { fail VocabGgufError.UnexpectedEof { at, need: total } }
+        return
+    }
+    if elem_type == KV_STRING {
+        for _ in 0..len {
+            let n = read_u64(mut r)?
+            let at = r.pos()
+            let .Some(_) = r.skip(n) else { fail VocabGgufError.UnexpectedEof { at, need: n } }
+        }
+        return
+    }
+    if elem_type == KV_ARRAY {
+        for _ in 0..len {
+            skip_value(mut r, KV_ARRAY)?
+        }
+        return
+    }
+    fail VocabGgufError.UnknownValueType { at: r.pos(), raw: elem_type }
+}
+
+priv fn skip_value(mut r: std.bytes.Reader, vtype: u32) fails { VocabGgufError } {
+    if scalar_fixed_width(vtype) is .Some(w) {
+        let at = r.pos()
+        let .Some(_) = r.skip(w) else { fail VocabGgufError.UnexpectedEof { at, need: w } }
+        return
+    }
+    if vtype == KV_STRING {
+        let n = read_u64(mut r)?
+        let at = r.pos()
+        let .Some(_) = r.skip(n) else { fail VocabGgufError.UnexpectedEof { at, need: n } }
+        return
+    }
+    if vtype == KV_ARRAY {
+        let elem_type = read_u32(mut r)?
+        let len = read_u64(mut r)?
+        skip_array_elements(mut r, elem_type, len)?
+        return
+    }
+    fail VocabGgufError.UnknownValueType { at: r.pos(), raw: vtype }
+}
+
+priv fn read_u32_kv(mut r: std.bytes.Reader, vtype: u32, key: str) -> u32 fails { VocabGgufError } {
+    match vtype {
+        4 => read_u32(mut r)?
+        5 => {
+            let s = read_i32(mut r)?
+            if s < 0 {
+                fail VocabGgufError.WrongKeyType { key: key.clone(), expected: "non-negative integer" }
+            }
+            s.to_u32()
+        }
+        10 => {
+            let n = read_u64(mut r)?
+            if n > std.u32.MAX.to_u64() {
+                fail VocabGgufError.WrongKeyType { key: key.clone(), expected: "u32" }
+            }
+            n.to_u32()
+        }
+        _ => fail VocabGgufError.WrongKeyType { key: key.clone(), expected: "u32" }
+    }
+}
+
+priv fn read_array_span(mut r: std.bytes.Reader, vtype: u32, expected_elem: u32, key: str, expected_desc: str) -> ArraySpan fails { VocabGgufError } {
+    if vtype != KV_ARRAY {
+        fail VocabGgufError.WrongKeyType { key: key.clone(), expected: expected_desc.clone() }
+    }
+    let elem_type = read_u32(mut r)?
+    if elem_type != expected_elem {
+        fail VocabGgufError.WrongKeyType { key: key.clone(), expected: expected_desc.clone() }
+    }
+    let count = read_u64(mut r)?
+    let data_offset = r.pos()
+    skip_array_elements(mut r, elem_type, count)?
+    let data_end = r.pos()
+    ArraySpan { count, data_offset, data_end }
+}
+
+pub fn scan_vocab_section(bytes: [u8]) -> GgufVocabSection fails { VocabGgufError } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.take(4) else { fail VocabGgufError.UnexpectedEof { at: 0, need: 4 } }
+    if !magic.eq(GGUF_MAGIC) {
+        fail VocabGgufError.BadMagic
+    }
+    let version = read_u32(mut r)?
+    if version != GGUF_VERSION_3 {
+        fail VocabGgufError.UnsupportedVersion { version }
+    }
+    let _tensor_count = read_u64(mut r)?
+    let kv_count = read_u64(mut r)?
+
+    let model: Option<str> = .None
+    let pre: Option<str> = .None
+    let tokens: Option<ArraySpan> = .None
+    let merges: Option<ArraySpan> = .None
+    let token_types: Option<ArraySpan> = .None
+    let eos_token_id: Option<u32> = .None
+    let eot_token_id: Option<u32> = .None
+    let padding_token_id: Option<u32> = .None
+    let add_bos_token = false
+    let add_eos_token = false
+
+    for _ in 0..kv_count {
+        let key_len = read_u64(mut r)?
+        let key_at = r.pos()
+        let .Some(key_bytes) = r.take(key_len) else { fail VocabGgufError.UnexpectedEof { at: key_at, need: key_len } }
+        let vtype = read_u32(mut r)?
+
+        if key_bytes.eq(KEY_MODEL) {
+            if vtype != KV_STRING {
+                fail VocabGgufError.WrongKeyType { key: "tokenizer.ggml.model", expected: "string" }
+            }
+            model = .Some(read_str(mut r)?)
+        } else if key_bytes.eq(KEY_PRE) {
+            if vtype != KV_STRING {
+                fail VocabGgufError.WrongKeyType { key: "tokenizer.ggml.pre", expected: "string" }
+            }
+            pre = .Some(read_str(mut r)?)
+        } else if key_bytes.eq(KEY_TOKENS) {
+            tokens = .Some(read_array_span(mut r, vtype, KV_STRING, "tokenizer.ggml.tokens", "array<string>")?)
+        } else if key_bytes.eq(KEY_MERGES) {
+            merges = .Some(read_array_span(mut r, vtype, KV_STRING, "tokenizer.ggml.merges", "array<string>")?)
+        } else if key_bytes.eq(KEY_TOKEN_TYPE) {
+            token_types = .Some(read_array_span(mut r, vtype, KV_INT32, "tokenizer.ggml.token_type", "array<i32>")?)
+        } else if key_bytes.eq(KEY_EOS_ID) {
+            eos_token_id = .Some(read_u32_kv(mut r, vtype, "tokenizer.ggml.eos_token_id")?)
+        } else if key_bytes.eq(KEY_EOT_ID) {
+            eot_token_id = .Some(read_u32_kv(mut r, vtype, "tokenizer.ggml.eot_token_id")?)
+        } else if key_bytes.eq(KEY_PAD_ID) {
+            padding_token_id = .Some(read_u32_kv(mut r, vtype, "tokenizer.ggml.padding_token_id")?)
+        } else if key_bytes.eq(KEY_ADD_BOS) {
+            if vtype != KV_BOOL {
+                fail VocabGgufError.WrongKeyType { key: "tokenizer.ggml.add_bos_token", expected: "bool" }
+            }
+            add_bos_token = read_bool(mut r)?
+        } else if key_bytes.eq(KEY_ADD_EOS) {
+            if vtype != KV_BOOL {
+                fail VocabGgufError.WrongKeyType { key: "tokenizer.ggml.add_eos_token", expected: "bool" }
+            }
+            add_eos_token = read_bool(mut r)?
+        } else {
+            skip_value(mut r, vtype)?
+        }
+    }
+
+    let .Some(model_val) = model else { fail VocabGgufError.MissingKey { key: "tokenizer.ggml.model" } }
+    let .Some(pre_val) = pre else { fail VocabGgufError.MissingKey { key: "tokenizer.ggml.pre" } }
+    let .Some(tokens_span) = tokens else { fail VocabGgufError.MissingKey { key: "tokenizer.ggml.tokens" } }
+    let .Some(merges_span) = merges else { fail VocabGgufError.MissingKey { key: "tokenizer.ggml.merges" } }
+
+    if token_types is .Some(tt_span) {
+        if tt_span.count != tokens_span.count {
+            fail VocabGgufError.TokenTypeCountMismatch { token_count: tokens_span.count, type_count: tt_span.count }
+        }
+    }
+
+    GgufVocabSection {
+        model: model_val
+        pre: pre_val
+        tokens: tokens_span
+        merges: merges_span
+        token_types
+        eos_token_id
+        eot_token_id
+        padding_token_id
+        add_bos_token
+        add_eos_token
+    }
+}

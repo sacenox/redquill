@@ -1,0 +1,286 @@
+namespace redquill_core.tokenizer
+
+priv fn slice_spans(text: str, spans: Vec<(u64, u64)>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(spans.len())
+    for i in 0..spans.len() {
+        let (s, e) = spans[i]
+        out.push(text[s..e].clone())
+    }
+    out
+}
+
+priv fn base_gpt2_tokens() -> (Vec<str>, Vec<TokenType>) {
+    let tokens: Vec<str> = Vec.with_capacity(256)
+    let types: Vec<TokenType> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        let cp = byte_to_gpt2_cp(i.to_u8())
+        tokens.push(std.text.from_scalar(cp))
+        types.push(.Normal)
+    }
+    (tokens, types)
+}
+
+priv fn push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn push_kv_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(8)
+    push_gguf_str(mut b, v)
+}
+
+priv fn push_kv_u32(mut b: std.bytes.Bytes, k: str, v: u32) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(4)
+    b.push_u32_le(v)
+}
+
+priv fn push_kv_bool(mut b: std.bytes.Bytes, k: str, v: bool) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(7)
+    b.push_byte(if v { 1 } else { 0 })
+}
+
+priv fn push_kv_str_array(mut b: std.bytes.Bytes, k: str, vals: [str]) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(8)
+    b.push_u64_le(vals.len())
+    for i in 0..vals.len() {
+        push_gguf_str(mut b, vals[i])
+    }
+}
+
+priv fn push_kv_i32_array(mut b: std.bytes.Bytes, k: str, vals: [i32]) {
+    push_gguf_str(mut b, k)
+    b.push_u32_le(9)
+    b.push_u32_le(5)
+    b.push_u64_le(vals.len())
+    for i in 0..vals.len() {
+        b.push_u32_le(vals[i].to_u32())
+    }
+}
+
+priv fn build_synthetic_vocab_gguf(
+    model: str,
+    pre: str,
+    extra_tokens: [str],
+    extra_types: [i32],
+    merges: [str],
+) -> std.bytes.Bytes {
+    let (tokens, _) = base_gpt2_tokens()
+    let raw_types: Vec<i32> = Vec.with_capacity(256 + extra_tokens.len())
+    for _ in 0..256u64 {
+        raw_types.push(1)
+    }
+    for i in 0..extra_tokens.len() {
+        tokens.push(extra_tokens[i].clone())
+        raw_types.push(extra_types[i])
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(8)
+
+    push_kv_str(mut b, "tokenizer.ggml.model", model)
+    push_kv_str(mut b, "tokenizer.ggml.pre", pre)
+    push_kv_str_array(mut b, "tokenizer.ggml.tokens", tokens.view_of())
+    push_kv_i32_array(mut b, "tokenizer.ggml.token_type", raw_types.view_of())
+    push_kv_str_array(mut b, "tokenizer.ggml.merges", merges)
+    push_kv_u32(mut b, "tokenizer.ggml.eos_token_id", 256)
+    push_kv_bool(mut b, "tokenizer.ggml.add_bos_token", false)
+    push_kv_bool(mut b, "tokenizer.ggml.add_eos_token", false)
+    b
+}
+
+test "gpt2 byte to unicode mapping is a bijection over all 256 bytes" {
+    let seen: [bool; 324] = [false; 324]
+    for i in 0..256u64 {
+        let b = i.to_u8()
+        let cp = byte_to_gpt2_cp(b)
+        assert cp < 324
+        assert !seen[cp.to_u64()]
+        seen[cp.to_u64()] = true
+        let back = gpt2_cp_to_byte(cp)
+        assert back == .Some(b)
+    }
+    assert byte_to_gpt2_cp(32) == 0x120
+    assert byte_to_gpt2_cp(10) == 0x10A
+    assert byte_to_gpt2_cp(9) == 0x109
+    assert byte_to_gpt2_cp(33) == 0x21
+    assert byte_to_gpt2_cp(0x7E) == 0x7E
+    assert byte_to_gpt2_cp(0x7F) == 0x121
+    assert byte_to_gpt2_cp(0xAD) == 0x143
+    assert gpt2_cp_to_byte(32) == .None
+    assert gpt2_cp_to_byte(324) == .None
+}
+
+test "unicode_class classifies ASCII, scripts, marks, digits, and whitespace" {
+    assert redquill_core.unicode_class.classify(65) == .LetterUpper
+    assert redquill_core.unicode_class.classify(97) == .LetterLower
+    assert redquill_core.unicode_class.classify(48) == .Number
+    assert redquill_core.unicode_class.classify(32) == .Whitespace
+    assert redquill_core.unicode_class.classify(10) == .Whitespace
+    assert redquill_core.unicode_class.classify(33) == .Other
+    assert redquill_core.unicode_class.classify(0x00C9) == .LetterUpper
+    assert redquill_core.unicode_class.classify(0x00E9) == .LetterLower
+    assert redquill_core.unicode_class.classify(0x01C5) == .LetterUpper
+    assert redquill_core.unicode_class.classify(0x0301) == .Mark
+    assert redquill_core.unicode_class.classify(0x4E2D) == .LetterOther
+    assert redquill_core.unicode_class.classify(0x0663) == .Number
+    assert redquill_core.unicode_class.classify(0x00A0) == .Whitespace
+    assert redquill_core.unicode_class.classify(0x3000) == .Whitespace
+    assert redquill_core.unicode_class.classify(0x1F680) == .Other
+}
+
+test "gpt4o pretokenizer splits case, contractions, digits, indentation, punctuation, and unicode" {
+    let s1 = "getHTTPResponse FooBar HTTP_Server ABcd EF"
+    let p1 = slice_spans(s1, pretokenize_gpt4o(s1))
+    assert p1 == ["get", "HTTPResponse", " Foo", "Bar", " HTTP", "_Server", " ABcd", " EF"]
+
+    let s2 = "don't I'VE we'll CAN'T it'ſ"
+    let p2 = slice_spans(s2, pretokenize_gpt4o(s2))
+    assert p2 == ["don't", " I'VE", " we'll", " CAN'T", " it'ſ"]
+
+    let s3 = "1234567 2.5x"
+    let p3 = slice_spans(s3, pretokenize_gpt4o(s3))
+    assert p3 == ["123", "456", "7", " ", "2", ".", "5", "x"]
+
+    let s4 = "{\n    let sum = a + b;\n    sum * scale // 2.5x\n}\n"
+    let p4 = slice_spans(s4, pretokenize_gpt4o(s4))
+    assert p4 == [
+        "{\n", "   ", " let", " sum", " =", " a", " +", " b", ";\n",
+        "   ", " sum", " *", " scale", " //", " ", "2", ".", "5", "x", "\n", "}\n",
+    ]
+
+    let s5 = "Café naïve 日本語 🚀"
+    let p5 = slice_spans(s5, pretokenize_gpt4o(s5))
+    assert p5 == ["Café", " naïve", " 日本語", " 🚀"]
+
+    let s6 = "!\n/a   "
+    let p6 = slice_spans(s6, pretokenize_gpt4o(s6))
+    assert p6 == ["!\n/", "a", "   "]
+}
+
+test "bpe applies lowest rank merges with leftmost tie breaking and round trips unicode" {
+    let (tokens, types) = base_gpt2_tokens()
+    tokens.push("ab")
+    types.push(.Normal)
+    tokens.push("bc")
+    types.push(.Normal)
+    tokens.push("abc")
+    types.push(.Normal)
+    tokens.push("Ġa")
+    types.push(.Normal)
+    tokens.push("Ġabc")
+    types.push(.Normal)
+    tokens.push("Ġbc")
+    types.push(.Normal)
+    tokens.push("aa")
+    types.push(.Normal)
+    tokens.push("aaa")
+    types.push(.Normal)
+
+    let merges: [str; 6] = [
+        "a b",
+        "a b",
+        "b c",
+        "ab c",
+        "Ġ a",
+        "a a",
+    ]
+    let tok = Tokenizer.from_parts(.Gpt4o, move tokens, move types, merges)?
+
+    let ids1 = tok.encode("abc", true)
+    assert ids1 == [258]
+    assert tok.decode(ids1.view_of())? == "abc"
+
+    let ids2 = tok.encode("aaaa", true)
+    assert ids2 == [262, 262]
+    assert tok.decode(ids2.view_of())? == "aaaa"
+
+    let ids3 = tok.encode("aaa", true)
+    assert ids3 == [262, 97]
+    assert tok.decode(ids3.view_of())? == "aaa"
+
+    let unicode_text = "Café 日本語 🚀\n\t"
+    let ids4 = tok.encode(unicode_text, true)
+    assert tok.decode(ids4.view_of())? == unicode_text
+}
+
+test "special tokens respect parse_special flag, longest match, and user_defined" {
+    let extra_tokens: [str; 5] = [
+        "he",
+        "llo",
+        "hello",
+        "<|msg|>",
+        "<|msg|><|ext|>",
+    ]
+    let extra_types: [i32; 5] = [1, 1, 1, 3, 3]
+    let merges: [str; 6] = [
+        "h e",
+        "l l",
+        "ll o",
+        "he llo",
+        "e l",
+        "l o",
+    ]
+    let raw = build_synthetic_vocab_gguf("gpt2", "inkling2", extra_tokens, extra_types, merges)
+    assert (try Tokenizer.from_gguf_bytes(raw.view_of())).is_err()
+
+    let extra_tokens2: [str; 6] = [
+        "he",
+        "ll",
+        "llo",
+        "hello",
+        "<|msg|>",
+        "<|msg|><|ext|>",
+    ]
+    let extra_types2: [i32; 6] = [1, 1, 1, 1, 3, 3]
+    let merges2: [str; 4] = [
+        "h e",
+        "l l",
+        "ll o",
+        "he llo",
+    ]
+    let raw2 = build_synthetic_vocab_gguf("gpt2", "inkling2", extra_tokens2, extra_types2, merges2)
+    let tok = Tokenizer.from_gguf_bytes(raw2.view_of())?
+
+    assert tok.vocab_size() == 262
+    assert tok.merge_count() == 4
+    assert tok.special_count() == 2
+    assert tok.eos_token_id == .Some(256)
+
+    let text = "<|msg|><|ext|>hello<|msg|>"
+    let ids_parsed = tok.encode(text, true)
+    assert ids_parsed == [261, 259, 260]
+    assert tok.decode(ids_parsed.view_of())? == text
+    assert tok.decode_token(261)? == "<|msg|><|ext|>"
+    assert tok.decode_token(259)? == "hello"
+
+    let ids_raw = tok.encode(text, false)
+    assert !ids_raw.contains(260)
+    assert !ids_raw.contains(261)
+    assert tok.decode(ids_raw.view_of())? == text
+}
+
+test "tokenizer rejects invalid gguf vocab metadata and invalid token ids" {
+    let empty_str: [str; 0] = []
+    let empty_i32: [i32; 0] = []
+
+    let bad_model = build_synthetic_vocab_gguf("llama", "inkling2", empty_str, empty_i32, empty_str)
+    assert (try Tokenizer.from_gguf_bytes(bad_model.view_of())).is_err()
+
+    let bad_pre = build_synthetic_vocab_gguf("gpt2", "unknown_pre", empty_str, empty_i32, empty_str)
+    assert (try Tokenizer.from_gguf_bytes(bad_pre.view_of())).is_err()
+
+    let ok_raw = build_synthetic_vocab_gguf("gpt2", "inkling2", empty_str, empty_i32, empty_str)
+    let tok = Tokenizer.from_gguf_bytes(ok_raw.view_of())?
+    assert (try tok.decode_token(999)).is_err()
+    assert (try tok.token_text(999)).is_err()
+    assert (try tok.token_type(999)).is_err()
+}

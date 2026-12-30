@@ -1,0 +1,169 @@
+namespace redquill.tokenizer_oracle
+
+@derive(std.Json)
+priv struct FixtureCase {
+    name: str
+    text: str
+    parse_special: bool
+    token_count: u64
+    token_ids: Vec<u32>
+    @std.Json(default: true)
+    token_ids_no_parse_special: Option<Vec<u32>>
+}
+
+@derive(std.Json)
+priv struct FixtureFile {
+    model: str
+    cases: Vec<FixtureCase>
+}
+
+priv fn load_tokenizer(model_path: str) -> redquill_core.tokenizer.Tokenizer needs { std.os.Libc, std.sys.Stdio } fails { std.NotFound } {
+    let map = std.os.mmap_ro(model_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap '$model_path' failed (${err.name()}: ${err.message()})")
+            fail std.NotFound {}
+        }
+    }
+    let tok_res = try redquill_core.tokenizer.Tokenizer.from_gguf_bytes(map.view_of())
+    map.close() catch {
+        err => {
+            std.sys.Stdio.eprintln("error: munmap failed (${err.name()}: ${err.message()})")
+            fail std.NotFound {}
+        }
+    }
+    match move tok_res {
+        .Ok(t) => t
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: load tokenizer failed: ${err.describe()}")
+            fail std.NotFound {}
+        }
+    }
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+priv fn run_verify(fixture_path: str, bench_iters: u64) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let raw_json = std.sys.Fs.read_text(fixture_path) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: read fixture '$fixture_path' failed ($path)")
+            return 1
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("error: fixture '$fixture_path' is invalid UTF-8 at byte $at")
+            return 1
+        }
+    }
+    let fixture = std.json.decode<FixtureFile>(raw_json) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: parse fixture JSON failed: ${err.format()}")
+            return 1
+        }
+    }
+
+    let tok = load_tokenizer(fixture.model) catch {
+        std.NotFound {} => return 1
+    }
+
+    if bench_iters > 0 {
+        let total_tokens: u64 = 0
+        for _ in 0..bench_iters {
+            for i in 0..fixture.cases.len() {
+                let c = fixture.cases[i]
+                let ids = tok.encode(c.text, c.parse_special)
+                total_tokens += ids.len()
+            }
+        }
+        return write_stdout("bench: iters=$bench_iters total_tokens=$total_tokens\n")
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("model: ${fixture.model}\n")
+    out.push_str("vocab: ${tok.vocab_size()} | merges: ${tok.merge_count()} | specials: ${tok.special_count()}\n")
+
+    let passed: u64 = 0
+    let total = fixture.cases.len()
+    for i in 0..total {
+        let c = fixture.cases[i]
+        let got = tok.encode(c.text, c.parse_special)
+        if got != c.token_ids {
+            std.sys.Stdio.eprintln("FAIL [${c.name}] parse_special=${c.parse_special}: got ${got.len()} tokens, want ${c.token_ids.len()}")
+            return 1
+        }
+        for j in 0..got.len() {
+            let _ = tok.decode_token(got[j]) catch {
+                err => {
+                    std.sys.Stdio.eprintln("FAIL [${c.name}] decode_token(${got[j]}) failed: ${err.describe()}")
+                    return 1
+                }
+            }
+        }
+        let decoded = tok.decode(got.view_of()) catch {
+            err => {
+                std.sys.Stdio.eprintln("FAIL [${c.name}] decode failed: ${err.describe()}")
+                return 1
+            }
+        }
+        if decoded != c.text {
+            std.sys.Stdio.eprintln("FAIL [${c.name}] decode round-trip mismatch")
+            return 1
+        }
+
+        let no_sp_status = if c.token_ids_no_parse_special is .Some(want_no_sp) {
+            let got_no_sp = tok.encode(c.text, false)
+            if got_no_sp != want_no_sp {
+                std.sys.Stdio.eprintln("FAIL [${c.name}] parse_special=false: got ${got_no_sp.len()} tokens, want ${want_no_sp.len()}")
+                return 1
+            }
+            let dec_no_sp = tok.decode(got_no_sp.view_of()) catch {
+                err => {
+                    std.sys.Stdio.eprintln("FAIL [${c.name}] no_parse_special decode failed: ${err.describe()}")
+                    return 1
+                }
+            }
+            if dec_no_sp != c.text {
+                std.sys.Stdio.eprintln("FAIL [${c.name}] no_parse_special decode round-trip mismatch")
+                return 1
+            }
+            " + no_parse_special=${got_no_sp.len()} exact"
+        } else {
+            ""
+        }
+
+        passed += 1
+        out.push_str("PASS [${c.name}]: ${got.len()} tokens exact$no_sp_status | round-trip ok\n")
+    }
+    out.push_str("verified: $passed/$total fixture cases exact match\n")
+
+    let text = out.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: UTF-8 formatting failure")
+            return 1
+        }
+    }
+    write_stdout(text)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() >= 1 && args[0] == "--bench" {
+            let iters = if args.len() >= 2 {
+                std.num.parse_u64(args[1]) catch {
+                    std.Malformed { .. } => 1000
+                    std.Overflow {} => 1000
+                }
+            } else {
+                1000
+            }
+            let fixture_path = if args.len() >= 3 { args[2] } else { "/home/sean/workbench/oracle/fixtures/tokenize.json" }
+            return run_verify(fixture_path, iters)
+        }
+        let fixture_path = if args.len() >= 1 { args[0] } else { "/home/sean/workbench/oracle/fixtures/tokenize.json" }
+        run_verify(fixture_path, 0)
+    }
+}
