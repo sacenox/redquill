@@ -1,0 +1,16 @@
+Package {
+    name: "redquill_hip_ffi"
+    caps: []
+    deps: [
+        Dep { name: "redquill_core", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "rq_hip_probe_count"
+            "rq_hip_probe_device"
+        ]
+        linux: Link {
+            c_sources: ["c/hip_probe.c"]
+        }
+    }
+}

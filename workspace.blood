@@ -1,0 +1,8 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "crates/core"
+        "crates/hip_ffi"
+        "crates/cli"
+    ]
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "redquill"
+    entry: "redquill.main"
+    caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "redquill_core", caps: [] }
+        Dep { name: "redquill_hip_ffi", caps: [], allow_ffi: true }
+    ]
+}
