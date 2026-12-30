@@ -31,6 +31,11 @@ pub fn WeightStorageKind.name(k: WeightStorageKind) -> str {
     }
 }
 
+pub enum HsacoImage {
+    Embedded
+    External { bytes: Vec<u8> }
+}
+
 pub enum HipError {
     Unavailable { reason: str }
     Runtime { code: i32, op: str, message: str }
@@ -545,12 +550,16 @@ pub fn alloc_dev(size: u64, op: str) -> u64 needs { HipRtRaw } fails { HipError 
     ptr
 }
 
-pub fn create_ctx(device_idx: i32, hsaco: [u8]) -> u64 needs { HipRtRaw } fails { HipError } {
+pub fn create_ctx(device_idx: i32, hsaco: HsacoImage) -> u64 needs { HipRtRaw } fails { HipError } {
     let handle: u64 = 0
     let status: i32 = 0
     let err_buf: [u8; 512] = [0; 512]
     let err_len: u32 = 0
-    let rc = HipRtRaw.ctx_create(device_idx, hsaco, mut handle, mut status, mut err_buf, mut err_len)
+    let empty: Vec<u8> = []
+    let rc = match hsaco {
+        .Embedded => HipRtRaw.ctx_create(device_idx, empty.view_of(), mut handle, mut status, mut err_buf, mut err_len)
+        .External { bytes } => HipRtRaw.ctx_create(device_idx, bytes.view_of(), mut handle, mut status, mut err_buf, mut err_len)
+    }
     if rc == RT_UNAVAILABLE {
         fail HipError.Unavailable { reason: decode_err_buf(err_buf, err_len) }
     }

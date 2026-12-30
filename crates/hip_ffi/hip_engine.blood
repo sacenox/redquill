@@ -185,13 +185,13 @@ priv fn validate_gpu_dtypes(weights: redquill_core.model.Inkling2Weights) fails 
 pub fn HipEngine.new(
     gguf: redquill_core.gguf.MappedGguf,
     move weights: redquill_core.model.Inkling2Weights,
-    hsaco_bytes: [u8],
+    hsaco: redquill_hip_ffi.runtime.HsacoImage,
     max_ctx: u32,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
 ) -> HipEngine needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     validate_gpu_dtypes(weights)?
     let cfg = gguf.parsed.config.clone()
-    let ctx = redquill_hip_ffi.runtime.create_ctx(0, hsaco_bytes)?
+    let ctx = redquill_hip_ffi.runtime.create_ctx(0, hsaco)?
 
     let weights_map = redquill_hip_ffi.runtime.map_weights(gguf.bytes(), weight_mode) catch {
         err => {

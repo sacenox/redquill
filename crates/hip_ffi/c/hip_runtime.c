@@ -4,6 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__has_include)
+#if __has_include("inkling2_hsaco.inc")
+#include "inkling2_hsaco.inc"
+#define RQ_HAS_EMBEDDED_HSACO 1
+#endif
+#endif
+#ifndef RQ_HAS_EMBEDDED_HSACO
+static const uint8_t g_embedded_hsaco[1] = {0};
+static const size_t g_embedded_hsaco_len = 0;
+#endif
+
 typedef void *rq_hip_stream_t;
 typedef void *rq_hip_module_t;
 typedef void *rq_hip_function_t;
@@ -240,8 +251,18 @@ int32_t rq_hip_ctx_create(
     if (rc != RQ_RT_OK) {
         return rc;
     }
-    if (hsaco == NULL || hsaco_len == 0) {
-        *out_err_len = rq_rt_copy_cstr(err_buf, err_cap, "empty HSACO kernel image");
+    const uint8_t *code_ptr = hsaco;
+    size_t code_len = hsaco_len;
+    if (code_len == 0) {
+        code_ptr = g_embedded_hsaco;
+        code_len = g_embedded_hsaco_len;
+    }
+    if (code_ptr == NULL || code_len == 0) {
+        *out_err_len = rq_rt_copy_cstr(
+            err_buf,
+            err_cap,
+            "no HSACO kernel image available; run ./scripts/build_kernels.sh before building or pass --hsaco PATH"
+        );
         return RQ_RT_ERROR;
     }
 
@@ -266,7 +287,7 @@ int32_t rq_hip_ctx_create(
         return RQ_RT_ERROR;
     }
 
-    st = g_api.module_load_data(&ctx->module, hsaco);
+    st = g_api.module_load_data(&ctx->module, code_ptr);
     if (st != 0) {
         *out_status = st;
         rq_rt_set_hip_err(st, err_buf, err_cap, out_err_len);
