@@ -1,0 +1,2086 @@
+namespace redquill.server
+
+priv const DEFAULT_HOST: str = "127.0.0.1"
+priv const DEFAULT_PORT: u16 = 8080
+priv const DEFAULT_SERVE_MAX_CTX: u32 = 8192
+priv const DEFAULT_CHAT_MAX_TOKENS: u32 = 512
+priv const DEFAULT_COMPLETION_MAX_TOKENS: u32 = 128
+priv const MAX_HEADER_BYTES: u64 = 65_536
+priv const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
+priv const READ_CHUNK_BYTES: u64 = 16_384
+
+pub enum ServeArgError {
+    Usage
+    Message { text: str }
+}
+
+pub enum ServeBackend {
+    Hip {
+        weight_mode: redquill_hip_ffi.runtime.WeightMode
+        hsaco_path: Option<str>
+    }
+    Cpu
+}
+
+pub struct ServeArgs {
+    pub model_path: str
+    pub host: str
+    pub port: u16
+    pub max_ctx: u32
+    pub backend: ServeBackend
+}
+
+priv fn parse_u32_pos(raw: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(v) = parsed else { return .None }
+    if v == 0 || v > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn parse_port(raw: str) -> Option<u16> {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(v) = parsed else { return .None }
+    if v > 65535 {
+        return .None
+    }
+    .Some(v.to_u16())
+}
+
+priv fn parse_weight_mode(s: str) -> Option<redquill_hip_ffi.runtime.WeightMode> {
+    match s {
+        "auto" => .Some(.Auto)
+        "copy" => .Some(.Copy)
+        "mapped" => .Some(.Mapped)
+        _ => .None
+    }
+}
+
+pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
+    if args.len() < 2 {
+        fail ServeArgError.Usage
+    }
+    let model_path = args[1].clone()
+    let host = DEFAULT_HOST
+    let port: u16 = DEFAULT_PORT
+    let use_hip = true
+    let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
+    let has_weight_mode = false
+    let hsaco_path: Option<str> = .None
+    let max_ctx: u32 = DEFAULT_SERVE_MAX_CTX
+
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--host" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            host = args[i + 1].clone()
+            i += 2
+        } else if flag == "--port" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            let .Some(p) = parse_port(args[i + 1]) else {
+                fail ServeArgError.Message { text: "invalid --port '${args[i + 1]}' (expected 0..65535)" }
+            }
+            port = p
+            i += 2
+        } else if flag == "--backend" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            let val = args[i + 1]
+            if val == "hip" {
+                use_hip = true
+            } else if val == "cpu" {
+                use_hip = false
+            } else {
+                fail ServeArgError.Message { text: "invalid --backend '$val' (expected 'hip' or 'cpu')" }
+            }
+            i += 2
+        } else if flag == "--weight-mode" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            let .Some(wm) = parse_weight_mode(args[i + 1]) else {
+                fail ServeArgError.Message { text: "invalid --weight-mode '${args[i + 1]}' (expected 'auto', 'copy', or 'mapped')" }
+            }
+            weight_mode = wm
+            has_weight_mode = true
+            i += 2
+        } else if flag == "--max-ctx" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            let .Some(v) = parse_u32_pos(args[i + 1]) else {
+                fail ServeArgError.Message { text: "invalid --max-ctx '${args[i + 1]}' (expected positive integer)" }
+            }
+            max_ctx = v
+            i += 2
+        } else if flag == "--hsaco" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            hsaco_path = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail ServeArgError.Usage
+        }
+    }
+
+    let backend: ServeBackend = if use_hip {
+        .Hip { weight_mode, hsaco_path }
+    } else {
+        if has_weight_mode {
+            fail ServeArgError.Message { text: "--weight-mode requires --backend hip" }
+        }
+        if hsaco_path is .Some(_) {
+            fail ServeArgError.Message { text: "--hsaco requires --backend hip" }
+        }
+        .Cpu
+    }
+
+    ServeArgs {
+        model_path
+        host
+        port
+        max_ctx
+        backend
+    }
+}
+
+priv linear enum BackendState {
+    Hip {
+        engine: redquill_hip_ffi.engine.HipEngine
+        logits: Vec<f32>
+    }
+    Cpu {
+        weights: redquill_core.model.Inkling2Weights
+        state: redquill_core.state.InferenceState
+    }
+    Closed
+}
+
+priv linear struct ServeRuntime {
+    gguf: redquill_core.gguf.MappedGguf
+    tok: redquill_core.tokenizer.Tokenizer
+    backend: BackendState
+}
+
+priv fn ServeRuntime.model_name(rt: ServeRuntime) -> str {
+    rt.gguf.parsed.config.name.clone()
+}
+
+priv fn ServeRuntime.backend_name(rt: ServeRuntime) -> str {
+    match rt.backend {
+        .Hip { .. } => "hip"
+        .Cpu { .. } => "cpu"
+        .Closed => "closed"
+    }
+}
+
+priv fn ServeRuntime.max_ctx(rt: ServeRuntime) -> u32 {
+    match rt.backend {
+        .Hip { engine, .. } => engine.max_ctx
+        .Cpu { state, .. } => state.max_ctx
+        .Closed => 0
+    }
+}
+
+priv fn ServeRuntime.eos_id(rt: ServeRuntime) -> u32 {
+    rt.tok.eos_token_id ?? redquill_core.chat.ID_EOS_END_SAMPLING
+}
+
+priv fn ServeRuntime.encode(rt: ServeRuntime, text: str, parse_special: bool) -> Vec<u32> {
+    rt.tok.encode(text, parse_special)
+}
+
+priv fn ServeRuntime.append_token_bytes(
+    rt: ServeRuntime,
+    id: u32,
+    mut out: std.bytes.Bytes,
+) -> bool fails { redquill_core.tokenizer.TokenizerError } {
+    rt.tok.append_token_bytes(id, mut out)?
+}
+
+priv fn ServeRuntime.close(move rt: ServeRuntime, model_path: str) needs { std.sys.Stdio, redquill_hip_ffi.runtime.HipRtRaw } {
+    let ServeRuntime { gguf, backend, .. } = rt
+    match move backend {
+        .Hip { engine, .. } => engine.close()
+        .Cpu { .. } => {}
+        .Closed => {}
+    }
+    gguf.close() catch {
+        err => std.sys.Stdio.eprintln("error: munmap '$model_path' failed (${err.name()}: ${err.message()})")
+    }
+}
+
+priv enum InferError {
+    Engine { detail: str }
+    Tokenizer { detail: str }
+}
+
+priv fn ServeRuntime.reset_and_prefill(
+    mut rt: ServeRuntime,
+    prompt_ids: [u32],
+    sampler: redquill_core.sampler.SamplerConfig,
+    mut rng: redquill_core.sampler.SamplerRng,
+) -> u32 needs { std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
+    let b = std.mem.replace(mut rt.backend, .Closed)
+    match move b {
+        .Hip { engine, logits } => {
+            let res: Result<u32, InferError> = try {
+                engine.reset() catch {
+                    err => fail InferError.Engine { detail: err.describe() }
+                }
+                if sampler.is_greedy() {
+                    engine.prefill_batch_argmax(prompt_ids) catch {
+                        err => fail InferError.Engine { detail: err.describe() }
+                    }
+                } else {
+                    let n_vocab = logits.len()
+                    let _ = engine.prefill_batch_logits(prompt_ids, mut logits.slice_mut(0, n_vocab)) catch {
+                        err => fail InferError.Engine { detail: err.describe() }
+                    }
+                    redquill_core.sampler.sample_next_token(logits.view_of(), sampler, mut rng)
+                }
+            }
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            res?
+        }
+        .Cpu { weights, state } => {
+            let res: Result<u32, InferError> = try {
+                state.reset()
+                let n = prompt_ids.len()
+                let last_logits: Vec<f32> = []
+                for i in 0..n {
+                    let is_last = i + 1 == n
+                    let mode: redquill_core.model.ForwardMode = if is_last { .ComputeLogits } else { .PrefillOnly }
+                    let step = redquill_core.model.forward_token(rt.gguf, weights, prompt_ids[i], mode, false, mut state) catch {
+                        err => fail InferError.Engine { detail: err.describe() }
+                    }
+                    if is_last {
+                        last_logits = step.logits
+                    }
+                }
+                redquill_core.sampler.sample_next_token(last_logits.view_of(), sampler, mut rng)
+            }
+            let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            res?
+        }
+        .Closed => fail InferError.Engine { detail: "server runtime is closed" }
+    }
+}
+
+priv fn ServeRuntime.decode_next(
+    mut rt: ServeRuntime,
+    prev_tok: u32,
+    sampler: redquill_core.sampler.SamplerConfig,
+    mut rng: redquill_core.sampler.SamplerRng,
+) -> u32 needs { std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
+    let b = std.mem.replace(mut rt.backend, .Closed)
+    match move b {
+        .Hip { engine, logits } => {
+            let res: Result<u32, InferError> = try {
+                if sampler.is_greedy() {
+                    engine.step_argmax(prev_tok) catch {
+                        err => fail InferError.Engine { detail: err.describe() }
+                    }
+                } else {
+                    let n_vocab = logits.len()
+                    let _ = engine.step_logits(prev_tok, mut logits.slice_mut(0, n_vocab)) catch {
+                        err => fail InferError.Engine { detail: err.describe() }
+                    }
+                    redquill_core.sampler.sample_next_token(logits.view_of(), sampler, mut rng)
+                }
+            }
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            res?
+        }
+        .Cpu { weights, state } => {
+            let res: Result<u32, InferError> = try {
+                let step = redquill_core.model.forward_token(rt.gguf, weights, prev_tok, .ComputeLogits, false, mut state) catch {
+                    err => fail InferError.Engine { detail: err.describe() }
+                }
+                redquill_core.sampler.sample_next_token(step.logits.view_of(), sampler, mut rng)
+            }
+            let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            res?
+        }
+        .Closed => fail InferError.Engine { detail: "server runtime is closed" }
+    }
+}
+
+priv struct HttpRequest {
+    method: str
+    path: str
+    body: std.bytes.Bytes
+}
+
+priv enum HttpReadError {
+    Closed
+    BadRequest { message: str }
+    PayloadTooLarge
+    Io
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let n = buf.len()
+    if n >= 4 {
+        for i in 0..(n - 3) {
+            if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+                return .Some((i, i + 4))
+            }
+        }
+    }
+    if n >= 2 {
+        for i in 0..(n - 1) {
+            if buf[i] == 10 && buf[i + 1] == 10 {
+                return .Some((i, i + 2))
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_crlf(buf: [u8], start: u64) -> Option<u64> {
+    if buf.len() < start + 2 {
+        return .None
+    }
+    for i in start..(buf.len() - 1) {
+        if buf[i] == 13 && buf[i + 1] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(slice: [u8]) -> Option<u64> {
+    let trimmed = std.bytes.trim_ascii(slice)
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let end = trimmed.len()
+    for i in 0..trimmed.len() {
+        if trimmed[i] == 59 {
+            end = i
+            break
+        }
+    }
+    let digits = std.bytes.trim_ascii(trimmed[0..end])
+    if digits.len() == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits[i]
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 97 + 10).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 65 + 10).to_u64()
+        } else {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / 16 {
+            return .None
+        }
+        acc = acc * 16 + d
+    }
+    .Some(acc)
+}
+
+priv fn read_chunked_body(fd: std.os.Fd, mut raw: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net } fails { HttpReadError } {
+    let out = std.bytes.Bytes.new()
+    while true {
+        let line_end: u64 = 0
+        while true {
+            if find_crlf(raw.view_of(), 0) is .Some(pos) {
+                line_end = pos
+                break
+            }
+            if raw.len() > MAX_HEADER_BYTES {
+                fail HttpReadError.BadRequest { message: "chunk size line too long" }
+            }
+            let got = std.sys.Net.recv_upto(fd, mut raw, READ_CHUNK_BYTES) catch {
+                std.sys.IoError { .. } => fail HttpReadError.Io
+            }
+            if got == 0 {
+                fail HttpReadError.BadRequest { message: "unexpected EOF while reading chunk size" }
+            }
+        }
+        let .Some(chunk_len) = parse_hex_u64(raw.view_range(0, line_end)) else {
+            fail HttpReadError.BadRequest { message: "invalid hex chunk size" }
+        }
+        raw.consume(line_end + 2)
+        if chunk_len == 0 {
+            break
+        }
+        if out.len() + chunk_len > MAX_BODY_BYTES {
+            fail HttpReadError.PayloadTooLarge
+        }
+        let need = chunk_len + 2
+        while raw.len() < need {
+            let rem = need - raw.len()
+            let want = if rem < READ_CHUNK_BYTES { rem } else { READ_CHUNK_BYTES }
+            let got = std.sys.Net.recv_upto(fd, mut raw, want) catch {
+                std.sys.IoError { .. } => fail HttpReadError.Io
+            }
+            if got == 0 {
+                fail HttpReadError.BadRequest { message: "unexpected EOF in chunked body" }
+            }
+        }
+        out.push_bytes(raw.view_range(0, chunk_len))
+        raw.consume(need)
+    }
+    out
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { HttpReadError } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = 0
+    let body_start: u64 = 0
+
+    while true {
+        if find_header_end(raw.view_of()) is .Some((he, bs)) {
+            hdr_end = he
+            body_start = bs
+            break
+        }
+        if raw.len() >= MAX_HEADER_BYTES {
+            fail HttpReadError.BadRequest { message: "HTTP headers exceed 64 KiB limit" }
+        }
+        let got = std.sys.Net.recv_upto(fd, mut raw, READ_CHUNK_BYTES) catch {
+            std.sys.IoError { .. } => fail HttpReadError.Io
+        }
+        if got == 0 {
+            if raw.is_empty() {
+                fail HttpReadError.Closed
+            }
+            fail HttpReadError.BadRequest { message: "incomplete HTTP request headers" }
+        }
+    }
+
+    let hdr_str = raw.to_str_range(0, hdr_end) catch {
+        std.Malformed { .. } => fail HttpReadError.BadRequest { message: "HTTP headers are not valid UTF-8" }
+    }
+    let lines = hdr_str.split("\n")
+    if lines.is_empty() {
+        fail HttpReadError.BadRequest { message: "missing HTTP request line" }
+    }
+    let req_line = lines[0].trim()
+    let parts = req_line.split(" ")
+    if parts.len() < 2 {
+        fail HttpReadError.BadRequest { message: "malformed HTTP request line" }
+    }
+    let method = parts[0].clone()
+    let target = parts[1]
+    let path = match try target.find("?") {
+        .Ok(qpos) => target[0..qpos].clone()
+        .Err(_) => target.clone()
+    }
+
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    let expect_continue = false
+
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon = match try line.find(":") {
+            .Ok(pos) => pos
+            .Err(_) => continue
+        }
+        let key = line[0..colon].trim()
+        let val = line[(colon + 1)..line.len()].trim()
+        if std.text.eq_ignore_ascii_case(key, "content-length") {
+            let parsed: Option<u64> = try std.num.parse_u64(val)
+            let .Some(cl) = parsed else {
+                fail HttpReadError.BadRequest { message: "invalid Content-Length header" }
+            }
+            if cl > MAX_BODY_BYTES {
+                fail HttpReadError.PayloadTooLarge
+            }
+            content_length = .Some(cl)
+        } else if std.text.eq_ignore_ascii_case(key, "transfer-encoding") {
+            if std.text.ascii_lower_str(val).contains("chunked") {
+                is_chunked = true
+            }
+        } else if std.text.eq_ignore_ascii_case(key, "expect") {
+            if std.text.ascii_lower_str(val).contains("100-continue") {
+                expect_continue = true
+            }
+        }
+    }
+
+    raw.consume(body_start)
+
+    if expect_continue {
+        let cont = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")
+        std.sys.Net.send(fd, cont.view_of()) catch {
+            std.sys.IoError { .. } => fail HttpReadError.Io
+        }
+    }
+
+    let body = if is_chunked {
+        read_chunked_body(fd, mut raw)?
+    } else if content_length is .Some(cl) {
+        while raw.len() < cl {
+            let rem = cl - raw.len()
+            let want = if rem < READ_CHUNK_BYTES { rem } else { READ_CHUNK_BYTES }
+            let got = std.sys.Net.recv_upto(fd, mut raw, want) catch {
+                std.sys.IoError { .. } => fail HttpReadError.Io
+            }
+            if got == 0 {
+                fail HttpReadError.BadRequest { message: "unexpected EOF while reading request body" }
+            }
+        }
+        if raw.len() > cl {
+            raw.truncate(cl)
+        }
+        raw
+    } else {
+        std.bytes.Bytes.new()
+    }
+
+    HttpRequest {
+        method
+        path
+        body
+    }
+}
+
+priv fn status_reason(code: u16) -> str {
+    match code {
+        200 => "OK"
+        204 => "No Content"
+        400 => "Bad Request"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Payload Too Large"
+        500 => "Internal Server Error"
+        _ => "Error"
+    }
+}
+
+priv fn send_raw(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    std.sys.Net.send(fd, bytes) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv fn send_json(fd: std.os.Fd, status: u16, body: [u8]) needs { std.sys.Net } {
+    let resp = std.bytes.Bytes.with_capacity(body.len() + 256)
+    resp.push_str("HTTP/1.1 $status ${status_reason(status)}\r\n")
+    resp.push_str("Content-Type: application/json\r\n")
+    resp.push_str("Content-Length: ${body.len()}\r\n")
+    resp.push_str("Access-Control-Allow-Origin: *\r\n")
+    resp.push_str("Connection: close\r\n\r\n")
+    resp.push_bytes(body)
+    let _ = send_raw(fd, resp.view_of())
+}
+
+priv fn send_no_content_cors(fd: std.os.Fd) needs { std.sys.Net } {
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("HTTP/1.1 204 No Content\r\n")
+    resp.push_str("Access-Control-Allow-Origin: *\r\n")
+    resp.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+    resp.push_str("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+    resp.push_str("Connection: close\r\n\r\n")
+    let _ = send_raw(fd, resp.view_of())
+}
+
+priv fn send_error(fd: std.os.Fd, status: u16, err_type: str, message: str) needs { std.sys.Net } {
+    let body = std.bytes.Bytes.with_capacity(message.len() + 96)
+    body.push_str("{\"error\":{\"message\":")
+    std.json.push_str(mut body, message)
+    body.push_str(",\"type\":")
+    std.json.push_str(mut body, err_type)
+    body.push_str("}}")
+    send_json(fd, status, body.view_of())
+}
+
+priv fn send_method_not_allowed(fd: std.os.Fd, allow: str) needs { std.sys.Net } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"error\":{\"message\":\"method not allowed; allowed: $allow\",\"type\":\"method_not_allowed\"}}")
+    let resp = std.bytes.Bytes.with_capacity(body.len() + 256)
+    resp.push_str("HTTP/1.1 405 Method Not Allowed\r\n")
+    resp.push_str("Allow: $allow\r\n")
+    resp.push_str("Content-Type: application/json\r\n")
+    resp.push_str("Content-Length: ${body.len()}\r\n")
+    resp.push_str("Access-Control-Allow-Origin: *\r\n")
+    resp.push_str("Connection: close\r\n\r\n")
+    resp.push_bytes(body.view_of())
+    let _ = send_raw(fd, resp.view_of())
+}
+
+priv fn send_sse_headers(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("HTTP/1.1 200 OK\r\n")
+    hdr.push_str("Content-Type: text/event-stream\r\n")
+    hdr.push_str("Cache-Control: no-cache\r\n")
+    hdr.push_str("Access-Control-Allow-Origin: *\r\n")
+    hdr.push_str("Transfer-Encoding: chunked\r\n")
+    hdr.push_str("Connection: close\r\n\r\n")
+    send_raw(fd, hdr.view_of())
+}
+
+priv fn send_sse_data(fd: std.os.Fd, json_payload: [u8]) -> bool needs { std.sys.Net } {
+    let payload_len = 6 + json_payload.len() + 2
+    let frame = std.bytes.Bytes.with_capacity(payload_len + 32)
+    frame.push_hex(payload_len, 1, .Lower)
+    frame.push_str("\r\ndata: ")
+    frame.push_bytes(json_payload)
+    frame.push_str("\n\n\r\n")
+    send_raw(fd, frame.view_of())
+}
+
+priv fn send_sse_done(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let done = std.bytes.of_str("e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
+    send_raw(fd, done.view_of())
+}
+
+priv fn unix_timestamp_s() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000_000).to_u64()
+    }
+}
+
+priv fn push_f64_2(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) || v <= 0.0 {
+        out.push_str("0.00")
+        return
+    }
+    let hundredths = (v * 100.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 10 {
+        out.push_byte('0')
+    }
+    out.push_u64(frac)
+}
+
+priv fn push_usage_and_timings(
+    mut out: std.bytes.Bytes,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    decode_forwards: u64,
+    prefill_ns: u64,
+    decode_ns: u64,
+) {
+    let total = prompt_tokens + completion_tokens
+    let prefill_ms = prefill_ns.to_f64() / 1_000_000.0
+    let decode_ms = decode_ns.to_f64() / 1_000_000.0
+    let pps = if prefill_ns > 0 {
+        prompt_tokens.to_f64() * 1_000_000_000.0 / prefill_ns.to_f64()
+    } else {
+        0.0
+    }
+    let tps = if decode_ns > 0 && decode_forwards > 0 {
+        decode_forwards.to_f64() * 1_000_000_000.0 / decode_ns.to_f64()
+    } else {
+        0.0
+    }
+
+    out.push_str(",\"usage\":{\"prompt_tokens\":")
+    out.push_u64(prompt_tokens)
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(completion_tokens)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(total)
+    out.push_str("},\"timings\":{\"prefill_ms\":")
+    push_f64_2(mut out, prefill_ms)
+    out.push_str(",\"decode_ms\":")
+    push_f64_2(mut out, decode_ms)
+    out.push_str(",\"prompt_per_second\":")
+    push_f64_2(mut out, pps)
+    out.push_str(",\"predicted_per_second\":")
+    push_f64_2(mut out, tps)
+    out.push_byte('}')
+}
+
+priv enum ReqParseError {
+    Bad { message: str }
+}
+
+priv fn cursor_opt_f32(c: std.json.Cursor, key: str, default_val: f32) -> f32 fails { ReqParseError } {
+    let field_opt = c.get_field(key) catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    let .Some(fc) = field_opt else { return default_val }
+    let kind = fc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    if kind is .Null {
+        return default_val
+    }
+    let v = fc.as_f64() catch {
+        err => fail ReqParseError.Bad { message: "field '$key' must be a number: ${err.format()}" }
+    }
+    let f = v.to_f32()
+    if !std.f32.is_finite(f) {
+        fail ReqParseError.Bad { message: "field '$key' must be a finite number" }
+    }
+    f
+}
+
+priv fn cursor_opt_u32(c: std.json.Cursor, key: str) -> Option<u32> fails { ReqParseError } {
+    let field_opt = c.get_field(key) catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    let .Some(fc) = field_opt else { return .None }
+    let kind = fc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    if kind is .Null {
+        return .None
+    }
+    let v = fc.as_u64() catch {
+        err => fail ReqParseError.Bad { message: "field '$key' must be a non-negative integer: ${err.format()}" }
+    }
+    if v > std.u32.MAX.to_u64() {
+        fail ReqParseError.Bad { message: "field '$key' exceeds u32 range" }
+    }
+    .Some(v.to_u32())
+}
+
+priv fn cursor_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { ReqParseError } {
+    let field_opt = c.get_field(key) catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    let .Some(fc) = field_opt else { return .None }
+    let kind = fc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    if kind is .Null {
+        return .None
+    }
+    let v = fc.as_i64() catch {
+        err => fail ReqParseError.Bad { message: "field '$key' must be an integer: ${err.format()}" }
+    }
+    .Some(v.to_u64())
+}
+
+priv fn cursor_opt_bool(c: std.json.Cursor, key: str, default_val: bool) -> bool fails { ReqParseError } {
+    let field_opt = c.get_field(key) catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    let .Some(fc) = field_opt else { return default_val }
+    let kind = fc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    if kind is .Null {
+        return default_val
+    }
+    fc.as_bool() catch {
+        err => fail ReqParseError.Bad { message: "field '$key' must be a boolean: ${err.format()}" }
+    }
+}
+
+priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { ReqParseError } {
+    let field_opt = c.get_field(key) catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    let .Some(fc) = field_opt else { return .None }
+    let kind = fc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid field '$key': ${err.format()}" }
+    }
+    if kind is .Null {
+        return .None
+    }
+    let s = fc.as_str() catch {
+        err => fail ReqParseError.Bad { message: "field '$key' must be a string: ${err.format()}" }
+    }
+    .Some(s)
+}
+
+priv fn parse_stop_field(c: std.json.Cursor) -> Vec<str> fails { ReqParseError } {
+    let stops: Vec<str> = []
+    let field_opt = c.get_field("stop") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'stop' field: ${err.format()}" }
+    }
+    let .Some(fc) = field_opt else { return stops }
+    let kind = fc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid 'stop' field: ${err.format()}" }
+    }
+    match kind {
+        .Null => stops
+        .Str => {
+            let s = fc.as_str() catch {
+                err => fail ReqParseError.Bad { message: "invalid 'stop' string: ${err.format()}" }
+            }
+            if !s.is_empty() {
+                stops.push(s)
+            }
+            stops
+        }
+        .Array => {
+            let iter = fc
+            while true {
+                let next = iter.next_elem() catch {
+                    err => fail ReqParseError.Bad { message: "invalid 'stop' array: ${err.format()}" }
+                }
+                let .Some(ec) = next else { break }
+                let s = ec.as_str() catch {
+                    err => fail ReqParseError.Bad { message: "'stop' array entries must be strings: ${err.format()}" }
+                }
+                if !s.is_empty() {
+                    stops.push(s)
+                }
+            }
+            stops
+        }
+        _ => fail ReqParseError.Bad { message: "'stop' must be a string, array of strings, or null" }
+    }
+}
+
+priv fn parse_include_usage(c: std.json.Cursor) -> bool fails { ReqParseError } {
+    let opt = c.get_field("stream_options") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'stream_options': ${err.format()}" }
+    }
+    let .Some(so) = opt else { return false }
+    let kind = so.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid 'stream_options': ${err.format()}" }
+    }
+    if kind is .Null {
+        return false
+    }
+    if !(kind is .Object) {
+        fail ReqParseError.Bad { message: "'stream_options' must be an object" }
+    }
+    cursor_opt_bool(so, "include_usage", false)?
+}
+
+priv fn parse_sampler_config(c: std.json.Cursor, fallback_seed: u64) -> redquill_core.sampler.SamplerConfig fails { ReqParseError } {
+    let temp = cursor_opt_f32(c, "temperature", 1.0)?
+    let top_p = cursor_opt_f32(c, "top_p", 1.0)?
+    let min_p = cursor_opt_f32(c, "min_p", 0.0)?
+    let top_k = cursor_opt_u32(c, "top_k")? ?? 0
+    let seed = cursor_opt_u64(c, "seed")? ?? fallback_seed
+    redquill_core.sampler.SamplerConfig.new(temp, top_k, top_p, min_p, seed) catch {
+        err => fail ReqParseError.Bad { message: err.describe() }
+    }
+}
+
+priv fn parse_reasoning_effort(c: std.json.Cursor) -> Option<redquill_core.chat.ReasoningEffort> fails { ReqParseError } {
+    let opt = c.get_field("reasoning_effort") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'reasoning_effort': ${err.format()}" }
+    }
+    let .Some(fc) = opt else { return .None }
+    let kind = fc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid 'reasoning_effort': ${err.format()}" }
+    }
+    match kind {
+        .Null => .None
+        .Str => {
+            let s = fc.as_str() catch {
+                err => fail ReqParseError.Bad { message: "invalid 'reasoning_effort' string: ${err.format()}" }
+            }
+            let eff = redquill_core.chat.ReasoningEffort.from_str(s) catch {
+                err => fail ReqParseError.Bad { message: err.describe() }
+            }
+            .Some(eff)
+        }
+        .Number => {
+            let v = fc.as_f64() catch {
+                err => fail ReqParseError.Bad { message: "invalid 'reasoning_effort' number: ${err.format()}" }
+            }
+            let eff = redquill_core.chat.ReasoningEffort.from_f64(v) catch {
+                err => fail ReqParseError.Bad { message: err.describe() }
+            }
+            .Some(eff)
+        }
+        _ => fail ReqParseError.Bad { message: "'reasoning_effort' must be a string, number, or null" }
+    }
+}
+
+priv fn parse_tools_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ToolDef> fails { ReqParseError } {
+    let out: Vec<redquill_core.chat.ToolDef> = []
+    let opt = c.get_field("tools") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'tools': ${err.format()}" }
+    }
+    let .Some(tc) = opt else { return out }
+    let kind = tc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid 'tools': ${err.format()}" }
+    }
+    if kind is .Null {
+        return out
+    }
+    if !(kind is .Array) {
+        fail ReqParseError.Bad { message: "'tools' must be an array" }
+    }
+    let iter = tc
+    while true {
+        let next = iter.next_elem() catch {
+            err => fail ReqParseError.Bad { message: "invalid 'tools' array: ${err.format()}" }
+        }
+        let .Some(item) = next else { break }
+        let ikind = item.kind() catch {
+            err => fail ReqParseError.Bad { message: "invalid tool item: ${err.format()}" }
+        }
+        if !(ikind is .Object) {
+            fail ReqParseError.Bad { message: "each entry in 'tools' must be an object" }
+        }
+        let tool_type = cursor_opt_str(item, "type")? ?? "function"
+        let fn_opt = item.get_field("function") catch {
+            err => fail ReqParseError.Bad { message: "invalid tool.function: ${err.format()}" }
+        }
+        let fn_c = fn_opt ?? item
+        let fkind = fn_c.kind() catch {
+            err => fail ReqParseError.Bad { message: "invalid tool function object: ${err.format()}" }
+        }
+        if !(fkind is .Object) {
+            fail ReqParseError.Bad { message: "tool 'function' must be an object" }
+        }
+        let .Some(name) = cursor_opt_str(fn_c, "name")? else {
+            fail ReqParseError.Bad { message: "tool definition missing required string 'name'" }
+        }
+        let description = cursor_opt_str(fn_c, "description")? ?? ""
+        let params_opt = fn_c.get_field("parameters") catch {
+            err => fail ReqParseError.Bad { message: "invalid tool parameters: ${err.format()}" }
+        }
+        let parameters_json = match params_opt {
+            .None => "{}"
+            .Some(pc) => {
+                let pkind = pc.kind() catch {
+                    err => fail ReqParseError.Bad { message: "invalid tool parameters: ${err.format()}" }
+                }
+                if pkind is .Null {
+                    "{}"
+                } else {
+                    let raw = pc.raw() catch {
+                        err => fail ReqParseError.Bad { message: "invalid tool parameters: ${err.format()}" }
+                    }
+                    std.text.from_utf8_slice(raw) catch {
+                        std.Malformed { .. } => fail ReqParseError.Bad { message: "tool parameters are not valid UTF-8" }
+                    }
+                }
+            }
+        }
+        out.push(redquill_core.chat.ToolDef {
+            kind: tool_type
+            name
+            description
+            parameters_json
+        })
+    }
+    out
+}
+
+priv fn parse_message_tool_calls(mc: std.json.Cursor) -> Vec<redquill_core.chat.ToolCall> fails { ReqParseError } {
+    let out: Vec<redquill_core.chat.ToolCall> = []
+    let opt = mc.get_field("tool_calls") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'tool_calls': ${err.format()}" }
+    }
+    let .Some(arr) = opt else { return out }
+    let kind = arr.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid 'tool_calls': ${err.format()}" }
+    }
+    if kind is .Null {
+        return out
+    }
+    if !(kind is .Array) {
+        fail ReqParseError.Bad { message: "'tool_calls' must be an array" }
+    }
+    let iter = arr
+    while true {
+        let next = iter.next_elem() catch {
+            err => fail ReqParseError.Bad { message: "invalid 'tool_calls' entry: ${err.format()}" }
+        }
+        let .Some(item) = next else { break }
+        let id = cursor_opt_str(item, "id")? ?? ""
+        let fn_opt = item.get_field("function") catch {
+            err => fail ReqParseError.Bad { message: "invalid tool_call.function: ${err.format()}" }
+        }
+        let .Some(fc) = fn_opt else {
+            fail ReqParseError.Bad { message: "tool_call missing 'function' object" }
+        }
+        let .Some(name) = cursor_opt_str(fc, "name")? else {
+            fail ReqParseError.Bad { message: "tool_call.function missing 'name'" }
+        }
+        let args_opt = fc.get_field("arguments") catch {
+            err => fail ReqParseError.Bad { message: "invalid tool_call.function.arguments: ${err.format()}" }
+        }
+        let arguments_json = match args_opt {
+            .None => "{}"
+            .Some(ac) => {
+                let ak = ac.kind() catch {
+                    err => fail ReqParseError.Bad { message: "invalid tool_call arguments: ${err.format()}" }
+                }
+                match ak {
+                    .Null => "{}"
+                    .Str => ac.as_str() catch {
+                        err => fail ReqParseError.Bad { message: "invalid tool_call arguments string: ${err.format()}" }
+                    }
+                    .Object => {
+                        let raw = ac.raw() catch {
+                            err => fail ReqParseError.Bad { message: "invalid tool_call arguments object: ${err.format()}" }
+                        }
+                        std.text.from_utf8_slice(raw) catch {
+                            std.Malformed { .. } => fail ReqParseError.Bad { message: "tool_call arguments are not valid UTF-8" }
+                        }
+                    }
+                    _ => fail ReqParseError.Bad { message: "tool_call arguments must be a JSON string or object" }
+                }
+            }
+        }
+        out.push(redquill_core.chat.ToolCall { id, name, arguments_json })
+    }
+    out
+}
+
+priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatMessage> fails { ReqParseError } {
+    let field_opt = c.get_field("messages") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'messages' field: ${err.format()}" }
+    }
+    let .Some(mc) = field_opt else {
+        fail ReqParseError.Bad { message: "missing required 'messages' array" }
+    }
+    let kind = mc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid 'messages' field: ${err.format()}" }
+    }
+    if !(kind is .Array) {
+        fail ReqParseError.Bad { message: "'messages' must be an array" }
+    }
+    let out: Vec<redquill_core.chat.ChatMessage> = []
+    let iter = mc
+    while true {
+        let next = iter.next_elem() catch {
+            err => fail ReqParseError.Bad { message: "invalid 'messages' entry: ${err.format()}" }
+        }
+        let .Some(item) = next else { break }
+        let ik = item.kind() catch {
+            err => fail ReqParseError.Bad { message: "invalid message object: ${err.format()}" }
+        }
+        if !(ik is .Object) {
+            fail ReqParseError.Bad { message: "each entry in 'messages' must be an object" }
+        }
+        let .Some(raw_role) = cursor_opt_str(item, "role")? else {
+            fail ReqParseError.Bad { message: "message missing required string 'role'" }
+        }
+        let role_str = if raw_role == "developer" { "system" } else { raw_role }
+        let role = redquill_core.chat.ChatRole.from_str(role_str) catch {
+            err => fail ReqParseError.Bad { message: err.describe() }
+        }
+        let name = cursor_opt_str(item, "name")?
+        let reasoning_content = cursor_opt_str(item, "reasoning_content")?
+        let tool_call_id = cursor_opt_str(item, "tool_call_id")?
+        let tool_calls = parse_message_tool_calls(item)?
+
+        let content: Option<str> = .None
+        let parts: Vec<redquill_core.chat.ContentPart> = []
+        let c_opt = item.get_field("content") catch {
+            err => fail ReqParseError.Bad { message: "invalid message.content: ${err.format()}" }
+        }
+        if c_opt is .Some(cc) {
+            let ck = cc.kind() catch {
+                err => fail ReqParseError.Bad { message: "invalid message.content: ${err.format()}" }
+            }
+            match ck {
+                .Null => {}
+                .Str => {
+                    let s = cc.as_str() catch {
+                        err => fail ReqParseError.Bad { message: "invalid message.content string: ${err.format()}" }
+                    }
+                    content = .Some(s)
+                }
+                .Array => {
+                    let piter = cc
+                    while true {
+                        let pnext = piter.next_elem() catch {
+                            err => fail ReqParseError.Bad { message: "invalid content part: ${err.format()}" }
+                        }
+                        let .Some(pc) = pnext else { break }
+                        let pk = pc.kind() catch {
+                            err => fail ReqParseError.Bad { message: "invalid content part: ${err.format()}" }
+                        }
+                        match pk {
+                            .Str => {
+                                let s = pc.as_str() catch {
+                                    err => fail ReqParseError.Bad { message: "invalid content part string: ${err.format()}" }
+                                }
+                                parts.push(.Text { text: s })
+                            }
+                            .Object => {
+                                let ptype = cursor_opt_str(pc, "type")? ?? "text"
+                                if ptype == "text" || ptype == "input_text" {
+                                    let text = cursor_opt_str(pc, "text")? ?? ""
+                                    parts.push(.Text { text })
+                                } else if ptype == "image" || ptype == "input_image" || ptype == "image_url" {
+                                    parts.push(.Image)
+                                } else {
+                                    fail ReqParseError.Bad { message: "unsupported content part type '$ptype'" }
+                                }
+                            }
+                            _ => fail ReqParseError.Bad { message: "content array part must be a string or object" }
+                        }
+                    }
+                }
+                _ => fail ReqParseError.Bad { message: "message 'content' must be a string, array, or null" }
+            }
+        }
+
+        out.push(redquill_core.chat.ChatMessage {
+            role
+            name
+            content
+            parts
+            reasoning_content
+            tool_calls
+            tool_call_id
+        })
+    }
+    if out.is_empty() {
+        fail ReqParseError.Bad { message: "'messages' must not be empty" }
+    }
+    out
+}
+
+priv struct ChatRequest {
+    model: str
+    messages: Vec<redquill_core.chat.ChatMessage>
+    tools: Vec<redquill_core.chat.ToolDef>
+    reasoning_effort: Option<redquill_core.chat.ReasoningEffort>
+    max_tokens: u32
+    sampler: redquill_core.sampler.SamplerConfig
+    stops: Vec<str>
+    stream: bool
+    include_usage: bool
+}
+
+priv fn parse_chat_request(
+    body: [u8],
+    default_model: str,
+    fallback_seed: u64,
+) -> ChatRequest fails { ReqParseError } {
+    if body.len() == 0 {
+        fail ReqParseError.Bad { message: "empty JSON request body" }
+    }
+    let root = std.json.Cursor.new(body)
+    let rk = root.kind() catch {
+        err => fail ReqParseError.Bad { message: "malformed JSON: ${err.format()}" }
+    }
+    if !(rk is .Object) {
+        fail ReqParseError.Bad { message: "request body must be a JSON object" }
+    }
+    let check_end = root
+    check_end.skip_value() catch {
+        err => fail ReqParseError.Bad { message: "malformed JSON: ${err.format()}" }
+    }
+    if !check_end.at_end() {
+        fail ReqParseError.Bad { message: "trailing garbage after JSON object" }
+    }
+
+    let model = cursor_opt_str(root, "model")? ?? default_model.clone()
+    let messages = parse_messages_array(root)?
+    let tools = parse_tools_array(root)?
+    let reasoning_effort = parse_reasoning_effort(root)?
+    let max_comp = cursor_opt_u32(root, "max_completion_tokens")?
+    let max_tok = cursor_opt_u32(root, "max_tokens")?
+    let max_tokens = match max_comp {
+        .Some(v) => v
+        .None => max_tok ?? DEFAULT_CHAT_MAX_TOKENS
+    }
+    let sampler = parse_sampler_config(root, fallback_seed)?
+    let stops = parse_stop_field(root)?
+    let stream = cursor_opt_bool(root, "stream", false)?
+    let include_usage = parse_include_usage(root)?
+
+    ChatRequest {
+        model
+        messages
+        tools
+        reasoning_effort
+        max_tokens
+        sampler
+        stops
+        stream
+        include_usage
+    }
+}
+
+priv struct CompletionRequest {
+    model: str
+    prompt: str
+    max_tokens: u32
+    sampler: redquill_core.sampler.SamplerConfig
+    stops: Vec<str>
+    stream: bool
+    include_usage: bool
+}
+
+priv fn parse_completion_request(
+    body: [u8],
+    default_model: str,
+    fallback_seed: u64,
+) -> CompletionRequest fails { ReqParseError } {
+    if body.len() == 0 {
+        fail ReqParseError.Bad { message: "empty JSON request body" }
+    }
+    let root = std.json.Cursor.new(body)
+    let rk = root.kind() catch {
+        err => fail ReqParseError.Bad { message: "malformed JSON: ${err.format()}" }
+    }
+    if !(rk is .Object) {
+        fail ReqParseError.Bad { message: "request body must be a JSON object" }
+    }
+    let check_end = root
+    check_end.skip_value() catch {
+        err => fail ReqParseError.Bad { message: "malformed JSON: ${err.format()}" }
+    }
+    if !check_end.at_end() {
+        fail ReqParseError.Bad { message: "trailing garbage after JSON object" }
+    }
+
+    let p_opt = root.get_field("prompt") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'prompt': ${err.format()}" }
+    }
+    let .Some(pc) = p_opt else {
+        fail ReqParseError.Bad { message: "missing required 'prompt' field" }
+    }
+    let pk = pc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid 'prompt': ${err.format()}" }
+    }
+    let prompt = match pk {
+        .Str => pc.as_str() catch {
+            err => fail ReqParseError.Bad { message: "invalid 'prompt' string: ${err.format()}" }
+        }
+        .Array => {
+            let iter = pc
+            let first = iter.next_elem() catch {
+                err => fail ReqParseError.Bad { message: "invalid 'prompt' array: ${err.format()}" }
+            }
+            let .Some(elem) = first else {
+                fail ReqParseError.Bad { message: "'prompt' array must not be empty" }
+            }
+            elem.as_str() catch {
+                err => fail ReqParseError.Bad { message: "'prompt' array entry must be a string: ${err.format()}" }
+            }
+        }
+        _ => fail ReqParseError.Bad { message: "'prompt' must be a string" }
+    }
+
+    let model = cursor_opt_str(root, "model")? ?? default_model.clone()
+    let max_tokens = cursor_opt_u32(root, "max_tokens")? ?? DEFAULT_COMPLETION_MAX_TOKENS
+    let sampler = parse_sampler_config(root, fallback_seed)?
+    let stops = parse_stop_field(root)?
+    let stream = cursor_opt_bool(root, "stream", false)?
+    let include_usage = parse_include_usage(root)?
+
+    CompletionRequest {
+        model
+        prompt
+        max_tokens
+        sampler
+        stops
+        stream
+        include_usage
+    }
+}
+
+priv fn push_tool_call_json(mut out: std.bytes.Bytes, index: u32, tc: redquill_core.chat.ToolCall, include_index: bool) {
+    out.push_byte('{')
+    if include_index {
+        out.push_str("\"index\":")
+        out.push_u64(index.to_u64())
+        out.push_byte(',')
+    }
+    out.push_str("\"id\":")
+    std.json.push_str(mut out, tc.id)
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    std.json.push_str(mut out, tc.name)
+    out.push_str(",\"arguments\":")
+    std.json.push_str(mut out, tc.arguments_json)
+    out.push_str("}}")
+}
+
+priv fn send_chat_chunk_delta(
+    fd: std.os.Fd,
+    req_id: str,
+    created: u64,
+    model: str,
+    delta: redquill_core.chat.OutputDelta,
+) -> bool needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(256)
+    chunk.push_str("{\"id\":")
+    std.json.push_str(mut chunk, req_id)
+    chunk.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    chunk.push_u64(created)
+    chunk.push_str(",\"model\":")
+    std.json.push_str(mut chunk, model)
+    chunk.push_str(",\"choices\":[{\"index\":0,\"delta\":{")
+    match delta {
+        .Reasoning { text } => {
+            chunk.push_str("\"reasoning_content\":")
+            std.json.push_str(mut chunk, text)
+        }
+        .Content { text } => {
+            chunk.push_str("\"content\":")
+            std.json.push_str(mut chunk, text)
+        }
+        .ToolCall { index, call } => {
+            chunk.push_str("\"tool_calls\":[")
+            push_tool_call_json(mut chunk, index, call, true)
+            chunk.push_byte(']')
+        }
+    }
+    chunk.push_str("},\"finish_reason\":null}]}")
+    send_sse_data(fd, chunk.view_of())
+}
+
+priv fn send_chat_role_chunk(
+    fd: std.os.Fd,
+    req_id: str,
+    created: u64,
+    model: str,
+) -> bool needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(192)
+    chunk.push_str("{\"id\":")
+    std.json.push_str(mut chunk, req_id)
+    chunk.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    chunk.push_u64(created)
+    chunk.push_str(",\"model\":")
+    std.json.push_str(mut chunk, model)
+    chunk.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}")
+    send_sse_data(fd, chunk.view_of())
+}
+
+priv fn send_chat_final_chunk(
+    fd: std.os.Fd,
+    req_id: str,
+    created: u64,
+    model: str,
+    finish_reason: str,
+    include_usage: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    decode_forwards: u64,
+    prefill_ns: u64,
+    decode_ns: u64,
+) -> bool needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(256)
+    chunk.push_str("{\"id\":")
+    std.json.push_str(mut chunk, req_id)
+    chunk.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    chunk.push_u64(created)
+    chunk.push_str(",\"model\":")
+    std.json.push_str(mut chunk, model)
+    chunk.push_str(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+    std.json.push_str(mut chunk, finish_reason)
+    chunk.push_str("}]")
+    if include_usage {
+        push_usage_and_timings(mut chunk, prompt_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+    }
+    chunk.push_byte('}')
+    send_sse_data(fd, chunk.view_of())
+}
+
+priv fn handle_chat_completions(
+    fd: std.os.Fd,
+    body: [u8],
+    mut rt: ServeRuntime,
+    req_seq: u64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    let default_model = rt.model_name()
+    let fallback_seed = std.time.wall_ns().to_u64()
+    let req = parse_chat_request(body, default_model, fallback_seed) catch {
+        ReqParseError.Bad { message } => {
+            send_error(fd, 400, "invalid_request_error", message)
+            return
+        }
+    }
+
+    let render_opts = redquill_core.chat.RenderOptions {
+        reasoning_effort: req.reasoning_effort
+        emit_effort: true
+        add_generation_prompt: true
+    }
+    let formatted = redquill_core.chat.render_prompt(req.messages.view_of(), req.tools.view_of(), render_opts) catch {
+        err => {
+            send_error(fd, 400, "invalid_request_error", err.describe())
+            return
+        }
+    }
+
+    let prompt_ids = rt.encode(formatted, true)
+    let n_prompt = prompt_ids.len()
+    let max_ctx = rt.max_ctx().to_u64()
+    if n_prompt == 0 {
+        send_error(fd, 400, "invalid_request_error", "rendered prompt encoded to 0 tokens")
+        return
+    }
+    if n_prompt >= max_ctx {
+        send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx")
+        return
+    }
+
+    let avail = (max_ctx - n_prompt).to_u32()
+    let max_steps = if req.max_tokens < avail { req.max_tokens } else { avail }
+    let req_id = "chatcmpl-$req_seq"
+    let created = unix_timestamp_s()
+    let rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed)
+
+    let prefill_timer = std.time.Timer.start()
+    let first_tok = rt.reset_and_prefill(prompt_ids.view_of(), req.sampler, mut rng) catch {
+        InferError.Engine { detail } => {
+            send_error(fd, 500, "server_error", "prefill failed: $detail")
+            return
+        }
+        InferError.Tokenizer { detail } => {
+            send_error(fd, 500, "server_error", "tokenizer failed: $detail")
+            return
+        }
+    }
+    let prefill_ns = prefill_timer.elapsed_ns()
+
+    if req.stream {
+        if !send_sse_headers(fd) {
+            return
+        }
+        if !send_chat_role_chunk(fd, req_id, created, req.model) {
+            return
+        }
+    }
+
+    let parser = redquill_core.chat.OutputParser.new(req.stops)
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
+    let step_deltas: Vec<redquill_core.chat.OutputDelta> = []
+    let acc_reasoning = std.bytes.Bytes.new()
+    let acc_content = std.bytes.Bytes.new()
+    let acc_tools: Vec<redquill_core.chat.ToolCall> = []
+
+    let completion_tokens: u64 = 0
+    let decode_forwards: u64 = 0
+    let client_alive = true
+    let decode_timer = std.time.Timer.start()
+
+    if max_steps > 0 {
+        let cur_tok = first_tok
+        let step: u32 = 0
+        while step < max_steps {
+            if step > 0 {
+                let next_res = try rt.decode_next(cur_tok, req.sampler, mut rng)
+                match move next_res {
+                    .Ok(id) => {
+                        decode_forwards += 1
+                        cur_tok = id
+                    }
+                    .Err(err) => {
+                        if !req.stream {
+                            let msg = match err {
+                                .Engine { detail } => detail
+                                .Tokenizer { detail } => detail
+                            }
+                            send_error(fd, 500, "server_error", "decode failed: $msg")
+                            return
+                        }
+                        break
+                    }
+                }
+            }
+
+            tok_buf.clear()
+            let is_special = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
+                err => {
+                    if !req.stream {
+                        send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                        return
+                    }
+                    break
+                }
+            }
+            completion_tokens += 1
+            step_deltas.clear()
+            let should_stop = parser.push_token(cur_tok, tok_buf.view_of(), is_special, mut step_deltas)
+
+            if req.stream {
+                for di in 0..step_deltas.len() {
+                    if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
+                        client_alive = false
+                        break
+                    }
+                }
+                if !client_alive {
+                    break
+                }
+            } else {
+                for di in 0..step_deltas.len() {
+                    match step_deltas[di] {
+                        .Reasoning { text } => acc_reasoning.push_str(text)
+                        .Content { text } => acc_content.push_str(text)
+                        .ToolCall { call, .. } => acc_tools.push(call.clone())
+                    }
+                }
+            }
+
+            if should_stop {
+                break
+            }
+            step += 1
+        }
+    }
+
+    step_deltas.clear()
+    parser.finish(mut step_deltas)
+    let decode_ns = decode_timer.elapsed_ns()
+
+    if req.stream {
+        if !client_alive {
+            return
+        }
+        for di in 0..step_deltas.len() {
+            if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
+                return
+            }
+        }
+        let finish_reason = if parser.has_tool_calls() && (parser.stopped_eos || parser.stopped_user) {
+            "tool_calls"
+        } else if parser.stopped_eos || parser.stopped_user {
+            "stop"
+        } else {
+            "length"
+        }
+        if !send_chat_final_chunk(
+            fd, req_id, created, req.model, finish_reason, req.include_usage,
+            n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+        ) {
+            return
+        }
+        let _ = send_sse_done(fd)
+        return
+    }
+
+    for di in 0..step_deltas.len() {
+        match step_deltas[di] {
+            .Reasoning { text } => acc_reasoning.push_str(text)
+            .Content { text } => acc_content.push_str(text)
+            .ToolCall { call, .. } => acc_tools.push(call.clone())
+        }
+    }
+
+    let finish_reason = if !acc_tools.is_empty() && (parser.stopped_eos || parser.stopped_user) {
+        "tool_calls"
+    } else if parser.stopped_eos || parser.stopped_user {
+        "stop"
+    } else {
+        "length"
+    }
+
+    let reasoning_str = acc_reasoning.into_str_lossy()
+    let content_str = acc_content.into_str_lossy()
+
+    let out = std.bytes.Bytes.with_capacity(reasoning_str.len() + content_str.len() + 384)
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, req_id)
+    out.push_str(",\"object\":\"chat.completion\",\"created\":")
+    out.push_u64(created)
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, req.model)
+    out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    if content_str.is_empty() && !acc_tools.is_empty() {
+        out.push_str("null")
+    } else {
+        std.json.push_str(mut out, content_str)
+    }
+    out.push_str(",\"reasoning_content\":")
+    if reasoning_str.is_empty() {
+        out.push_str("null")
+    } else {
+        std.json.push_str(mut out, reasoning_str)
+    }
+    if !acc_tools.is_empty() {
+        out.push_str(",\"tool_calls\":[")
+        for i in 0..acc_tools.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            push_tool_call_json(mut out, i.to_u32(), acc_tools[i], false)
+        }
+        out.push_byte(']')
+    }
+    out.push_str("},\"finish_reason\":")
+    std.json.push_str(mut out, finish_reason)
+    out.push_str("}]")
+    push_usage_and_timings(mut out, n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+    out.push_byte('}')
+    send_json(fd, 200, out.view_of())
+}
+
+priv fn send_completion_chunk(
+    fd: std.os.Fd,
+    req_id: str,
+    created: u64,
+    model: str,
+    text: str,
+    finish_reason: Option<str>,
+    include_usage: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    decode_forwards: u64,
+    prefill_ns: u64,
+    decode_ns: u64,
+) -> bool needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(text.len() + 256)
+    chunk.push_str("{\"id\":")
+    std.json.push_str(mut chunk, req_id)
+    chunk.push_str(",\"object\":\"text_completion\",\"created\":")
+    chunk.push_u64(created)
+    chunk.push_str(",\"model\":")
+    std.json.push_str(mut chunk, model)
+    chunk.push_str(",\"choices\":[{\"text\":")
+    std.json.push_str(mut chunk, text)
+    chunk.push_str(",\"index\":0,\"finish_reason\":")
+    match finish_reason {
+        .Some(fr) => std.json.push_str(mut chunk, fr)
+        .None => chunk.push_str("null")
+    }
+    chunk.push_str("}]")
+    if include_usage && finish_reason is .Some(_) {
+        push_usage_and_timings(mut chunk, prompt_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+    }
+    chunk.push_byte('}')
+    send_sse_data(fd, chunk.view_of())
+}
+
+priv fn handle_completions(
+    fd: std.os.Fd,
+    body: [u8],
+    mut rt: ServeRuntime,
+    req_seq: u64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    let default_model = rt.model_name()
+    let fallback_seed = std.time.wall_ns().to_u64()
+    let req = parse_completion_request(body, default_model, fallback_seed) catch {
+        ReqParseError.Bad { message } => {
+            send_error(fd, 400, "invalid_request_error", message)
+            return
+        }
+    }
+
+    let prompt_ids = rt.encode(req.prompt, true)
+    let n_prompt = prompt_ids.len()
+    let max_ctx = rt.max_ctx().to_u64()
+    if n_prompt == 0 {
+        send_error(fd, 400, "invalid_request_error", "prompt encoded to 0 tokens")
+        return
+    }
+    if n_prompt >= max_ctx {
+        send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx")
+        return
+    }
+
+    let avail = (max_ctx - n_prompt).to_u32()
+    let max_steps = if req.max_tokens < avail { req.max_tokens } else { avail }
+    let eos_id = rt.eos_id()
+    let req_id = "cmpl-$req_seq"
+    let created = unix_timestamp_s()
+    let rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed)
+
+    let prefill_timer = std.time.Timer.start()
+    let first_tok = rt.reset_and_prefill(prompt_ids.view_of(), req.sampler, mut rng) catch {
+        InferError.Engine { detail } => {
+            send_error(fd, 500, "server_error", "prefill failed: $detail")
+            return
+        }
+        InferError.Tokenizer { detail } => {
+            send_error(fd, 500, "server_error", "tokenizer failed: $detail")
+            return
+        }
+    }
+    let prefill_ns = prefill_timer.elapsed_ns()
+
+    if req.stream {
+        if !send_sse_headers(fd) {
+            return
+        }
+    }
+
+    let filter = redquill_core.chat.TextStopFilter.new(req.stops)
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
+    let acc_text = std.bytes.Bytes.new()
+    let completion_tokens: u64 = 0
+    let decode_forwards: u64 = 0
+    let stopped_eos = false
+    let client_alive = true
+    let decode_timer = std.time.Timer.start()
+
+    if max_steps > 0 {
+        let cur_tok = first_tok
+        let step: u32 = 0
+        while step < max_steps {
+            if step > 0 {
+                let next_res = try rt.decode_next(cur_tok, req.sampler, mut rng)
+                match move next_res {
+                    .Ok(id) => {
+                        decode_forwards += 1
+                        cur_tok = id
+                    }
+                    .Err(err) => {
+                        if !req.stream {
+                            let msg = match err {
+                                .Engine { detail } => detail
+                                .Tokenizer { detail } => detail
+                            }
+                            send_error(fd, 500, "server_error", "decode failed: $msg")
+                            return
+                        }
+                        break
+                    }
+                }
+            }
+
+            if cur_tok == eos_id {
+                stopped_eos = true
+                break
+            }
+
+            tok_buf.clear()
+            let _ = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
+                err => {
+                    if !req.stream {
+                        send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                        return
+                    }
+                    break
+                }
+            }
+            completion_tokens += 1
+            let piece = filter.push_bytes(tok_buf.view_of())
+            if !piece.is_empty() {
+                if req.stream {
+                    if !send_completion_chunk(
+                        fd, req_id, created, req.model, piece, .None, false,
+                        n_prompt, completion_tokens, decode_forwards, prefill_ns, 0,
+                    ) {
+                        client_alive = false
+                        break
+                    }
+                } else {
+                    acc_text.push_str(piece)
+                }
+            }
+            if filter.stopped {
+                break
+            }
+            step += 1
+        }
+    }
+
+    let tail = filter.finish()
+    let decode_ns = decode_timer.elapsed_ns()
+
+    if req.stream {
+        if !client_alive {
+            return
+        }
+        if !tail.is_empty() {
+            if !send_completion_chunk(
+                fd, req_id, created, req.model, tail, .None, false,
+                n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+            ) {
+                return
+            }
+        }
+        let finish_reason = if stopped_eos || filter.stopped { "stop" } else { "length" }
+        if !send_completion_chunk(
+            fd, req_id, created, req.model, "", .Some(finish_reason), req.include_usage,
+            n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+        ) {
+            return
+        }
+        let _ = send_sse_done(fd)
+        return
+    }
+
+    if !tail.is_empty() {
+        acc_text.push_str(tail)
+    }
+    let text_str = acc_text.into_str_lossy()
+    let finish_reason = if stopped_eos || filter.stopped { "stop" } else { "length" }
+
+    let out = std.bytes.Bytes.with_capacity(text_str.len() + 256)
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, req_id)
+    out.push_str(",\"object\":\"text_completion\",\"created\":")
+    out.push_u64(created)
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, req.model)
+    out.push_str(",\"choices\":[{\"text\":")
+    std.json.push_str(mut out, text_str)
+    out.push_str(",\"index\":0,\"finish_reason\":")
+    std.json.push_str(mut out, finish_reason)
+    out.push_str("}]")
+    push_usage_and_timings(mut out, n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+    out.push_byte('}')
+    send_json(fd, 200, out.view_of())
+}
+
+priv fn handle_health(fd: std.os.Fd, rt: ServeRuntime) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"status\":\"ok\",\"model\":")
+    std.json.push_str(mut out, rt.model_name())
+    out.push_str(",\"backend\":")
+    std.json.push_str(mut out, rt.backend_name())
+    out.push_byte('}')
+    send_json(fd, 200, out.view_of())
+}
+
+priv fn handle_models(fd: std.os.Fd, rt: ServeRuntime, started_at: u64) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
+    std.json.push_str(mut out, rt.model_name())
+    out.push_str(",\"object\":\"model\",\"created\":")
+    out.push_u64(started_at)
+    out.push_str(",\"owned_by\":\"redquill\"}]}")
+    send_json(fd, 200, out.view_of())
+}
+
+priv fn handle_connection(
+    fd: std.os.Fd,
+    mut rt: ServeRuntime,
+    started_at: u64,
+    mut req_seq: u64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    let req = read_http_request(fd) catch {
+        HttpReadError.Closed => return
+        HttpReadError.Io => return
+        HttpReadError.PayloadTooLarge => {
+            send_error(fd, 413, "invalid_request_error", "request body exceeds 16 MiB limit")
+            return
+        }
+        HttpReadError.BadRequest { message } => {
+            send_error(fd, 400, "invalid_request_error", message)
+            return
+        }
+    }
+
+    if req.method == "OPTIONS" {
+        send_no_content_cors(fd)
+        return
+    }
+
+    if req.path == "/health" {
+        if req.method != "GET" {
+            send_method_not_allowed(fd, "GET, OPTIONS")
+            return
+        }
+        handle_health(fd, rt)
+        return
+    }
+
+    if req.path == "/v1/models" {
+        if req.method != "GET" {
+            send_method_not_allowed(fd, "GET, OPTIONS")
+            return
+        }
+        handle_models(fd, rt, started_at)
+        return
+    }
+
+    if req.path == "/v1/chat/completions" {
+        if req.method != "POST" {
+            send_method_not_allowed(fd, "POST, OPTIONS")
+            return
+        }
+        req_seq += 1
+        handle_chat_completions(fd, req.body.view_of(), mut rt, req_seq)
+        return
+    }
+
+    if req.path == "/v1/completions" {
+        if req.method != "POST" {
+            send_method_not_allowed(fd, "POST, OPTIONS")
+            return
+        }
+        req_seq += 1
+        handle_completions(fd, req.body.view_of(), mut rt, req_seq)
+        return
+    }
+
+    send_error(fd, 404, "not_found_error", "unknown route '${req.path}'")
+}
+
+priv fn resolve_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    let ip_str = if host == "localhost" { "127.0.0.1" } else { host }
+    std.sys.SocketAddr.parse_ip(ip_str, port)?
+}
+
+priv fn load_hsaco(hsaco_path: Option<str>) -> Option<redquill_hip_ffi.runtime.HsacoImage> needs { std.sys.Fs, std.sys.Stdio } {
+    match hsaco_path {
+        .None => .Some(.Embedded)
+        .Some(path) => {
+            let bytes = std.sys.Fs.read(path) catch {
+                std.sys.IoError { path: p, .. } => {
+                    std.sys.Stdio.eprintln("error: failed to read HSACO '$p'")
+                    return .None
+                }
+            }
+            .Some(.External { bytes })
+        }
+    }
+}
+
+priv fn mib_u64(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Net,
+    std.tasks.Tasks,
+    redquill_hip_ffi.runtime.HipRtRaw,
+} {
+    let bind_addr = resolve_bind_addr(cfg_args.host, cfg_args.port) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid --host '${cfg_args.host}' (expected IPv4, IPv6, or 'localhost')")
+            return 2
+        }
+    }
+
+    let load_timer = std.time.Timer.start()
+    let map = std.os.mmap_ro(cfg_args.model_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap '${cfg_args.model_path}' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let gguf = redquill_core.gguf.MappedGguf.from_map(move map) catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code }
+            std.sys.Stdio.eprintln("error: munmap '${cfg_args.model_path}' failed (${e.name()}: ${e.message()})")
+            return 1
+        }
+        err => {
+            std.sys.Stdio.eprintln("error: parse '${cfg_args.model_path}' failed: ${err.describe()}")
+            return 1
+        }
+    }
+
+    let tok_res = try redquill_core.tokenizer.Tokenizer.from_gguf_bytes(gguf.bytes())
+    let tok = match move tok_res {
+        .Ok(t) => t
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: load tokenizer '${cfg_args.model_path}' failed: ${err.describe()}")
+            gguf.close() catch {
+                e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
+            }
+            return 1
+        }
+    }
+
+    let weights_res = try redquill_core.model.Inkling2Weights.from_parsed(gguf.parsed)
+    let weights = match move weights_res {
+        .Ok(w) => w
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: weight table invalid: ${err.describe()}")
+            gguf.close() catch {
+                e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
+            }
+            return 1
+        }
+    }
+
+    let n_vocab = gguf.parsed.config.vocab_size_unpadded.to_u64()
+    let backend_state: BackendState = match cfg_args.backend {
+        .Hip { weight_mode, hsaco_path } => {
+            let .Some(hsaco) = load_hsaco(hsaco_path) else {
+                gguf.close() catch {
+                    e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
+                }
+                return 1
+            }
+            let eng_res = try redquill_hip_ffi.engine.HipEngine.new(
+                gguf,
+                move weights,
+                hsaco,
+                cfg_args.max_ctx,
+                weight_mode,
+            )
+            let engine = match move eng_res {
+                .Ok(e) => e
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: HIP engine init failed: ${err.describe()}")
+                    gguf.close() catch {
+                        e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
+                    }
+                    return 1
+                }
+            }
+            let logits: Vec<f32> = Vec.filled(n_vocab, 0.0)
+            .Hip { engine, logits }
+        }
+        .Cpu => {
+            let state = redquill_core.state.InferenceState.new(gguf.parsed.config, cfg_args.max_ctx)
+            .Cpu { weights, state }
+        }
+    }
+    let runtime = ServeRuntime { gguf, tok, backend: backend_state }
+    let load_ms = load_timer.elapsed_ms()
+
+    let listen_opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 128
+        v6_only: .None
+    }
+    let listener = std.sys.Net.listen(bind_addr, listen_opts) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: failed to bind listener on $path")
+            runtime.close(cfg_args.model_path)
+            return 1
+        }
+    }
+    let actual_port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => cfg_args.port
+    }
+    let started_at = unix_timestamp_s()
+
+    match runtime.backend {
+        .Hip { engine, .. } => {
+            let s = engine.stats
+            std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
+        }
+        .Cpu { .. } => {
+            std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=cpu | threads=${std.tasks.Tasks.width()} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx}")
+        }
+        .Closed => {}
+    }
+
+    let req_seq: u64 = 0
+    while true {
+        let conn_res = try std.sys.Net.accept(listener)
+        let conn = match move conn_res {
+            .Ok(fd) => fd
+            .Err(std.sys.IoError { .. }) => continue
+        }
+        handle_connection(conn, mut runtime, started_at, mut req_seq)
+        std.sys.Net.close_quiet(move conn)
+    }
+
+    std.sys.Net.close_quiet(move listener)
+    runtime.close(cfg_args.model_path)
+    0
+}

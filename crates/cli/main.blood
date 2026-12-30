@@ -1719,6 +1719,7 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  run      <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  eval-ids <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  bench    <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--max-ctx N] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  serve    <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--max-ctx 8192] [--hsaco PATH]")
     2
 }
 
@@ -1781,6 +1782,16 @@ pub fn main() -> u8 {
                 err => return handle_arg_error(err)
             }
             return run_bench(bench_cfg)
+        }
+        if cmd == "serve" {
+            let serve_cfg = redquill.server.parse_serve_args(args.view_of()) catch {
+                redquill.server.ServeArgError.Usage => return usage()
+                redquill.server.ServeArgError.Message { text } => {
+                    std.sys.Stdio.eprintln("error: $text")
+                    return 2
+                }
+            }
+            return redquill.server.run_serve(serve_cfg)
         }
         usage()
     }

@@ -1,7 +1,7 @@
 Package {
     name: "redquill"
     entry: "redquill.main"
-    caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler, .Net]
     ffi: Ffi {}
     deps: [
         Dep { name: "redquill_core", caps: [] }

@@ -21,9 +21,10 @@ redquill implements a dedicated inference engine in the Blood programming langua
   - `state.blood` + `state_tests.blood`: 48-slot KV cache (40 SWA + 8 Full) and 48-slot short-conv state.
   - `model.blood`: `Inkling2Weights` loader and 24-layer / 48-visit looped CPU `forward_token`.
   - `sampler.blood` + `sampler_tests.blood`: Greedy argmax, top-k, top-p, min-p, temperature, and deterministic seeded stochastic sampling.
+  - `chat.blood` + `chat_tests.blood`: Inkling 2 Mini chat prompt renderer (`reasoning_effort`, tool declarations, multi-turn history), stop-sequence filter, and incremental output parser (`reasoning_content`, `content`, `tool_calls`).
   - `backend.blood` + `backend_tests.blood`: Swappable `Backend` service and pure-Blood `CpuBackend` reference stub.
 - `crates/hip_ffi/` (`redquill_hip_ffi`): Thin FFI boundary (`hip_backend.blood`, `hip_runtime.blood`, `hip_engine.blood`, `c/hip_probe.c`, `c/hip_runtime.c`, `kernels/inkling2.hip`) loading `libamdhip64.so` via `dlopen` with embedded `gfx1150` HSACO kernels, HIP Graph decode, and WMMA batched prefill.
-- `crates/cli/` (`redquill`, entry `redquill.main`): Unified CLI binary (`main.blood`) providing `inspect`, `probe`, `tokenize`, `run`, `eval-ids`, and `bench` (HIP default with `--backend cpu` fallback).
+- `crates/cli/` (`redquill`, entry `redquill.main`): Unified CLI binary (`main.blood`, `server.blood`) providing `inspect`, `probe`, `tokenize`, `run`, `eval-ids`, `bench`, and `serve` (OpenAI-compatible HTTP + SSE server; HIP default with `--backend cpu` fallback).
 
 Run commands with Blood `v0.0.28` on `PATH` (`export PATH="$HOME/.blood/bin:$PATH"`):
 
@@ -37,6 +38,7 @@ Run commands with Blood `v0.0.28` on `PATH` (`export PATH="$HOME/.blood/bin:$PAT
 - Run inference: `./redquill run /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf "Hello" --steps 16`
 - Evaluate token IDs: `./redquill eval-ids /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf 32269 --steps 16`
 - Benchmark HIP throughput: `./redquill bench /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --pp 512 --tg 128 --runs 3`
+- Serve OpenAI HTTP API: `./redquill serve /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --host 127.0.0.1 --port 8080`
 
 ## Source of truth
 
