@@ -7,7 +7,23 @@ redquill implements a dedicated inference engine in the Blood programming langua
 
 ## Layout and commands
 
-The repository currently contains only `AGENTS.md`. Update this section with real directory paths and `blood` build, check, test, and run commands once source files land.
+- `workspace.blood`: Blood `v0.0.28` workspace manifest (`crates/core`, `crates/hip_ffi`, `crates/cli`).
+- `docs/architecture.md`: System architecture, Inkling 2 Mini dataflow, oracle baseline, and milestones M0–M4.
+- `crates/core/` (`redquill_core`, pure Blood, `caps: []`):
+  - `dtype.blood` + `dtype_tests.blood`: Supported GGML dtypes (`F32`, `Q8_0`, `BF16`, `NVFP4`) and checked block byte-size math.
+  - `gguf.blood` + `gguf_tests.blood`: Zero-copy `std.ReadMap` GGUF v3 parser, `Inkling2Config` validator, and tensor bounds checks.
+  - `backend.blood` + `backend_tests.blood`: Swappable `Backend` service and pure-Blood `CpuBackend` reference stub.
+- `crates/hip_ffi/` (`redquill_hip_ffi`): Thin FFI boundary (`hip_backend.blood`, `c/hip_probe.c`) loading `libamdhip64.so` via `dlopen` to implement `Backend` for `gfx1150`.
+- `crates/cli/` (`redquill`, entry `redquill.main`): CLI binary providing `inspect <path.gguf>` and `probe`.
+
+Run commands with Blood `v0.0.28` on `PATH` (`export PATH="$HOME/.blood/bin:$PATH"`):
+
+- Type-check: `blood check`
+- Lint: `blood lint`
+- Unit tests: `blood test`
+- Release build: `BLOOD_CPU=native blood build --release --lto thin redquill.main -o redquill`
+- Inspect weights: `./redquill inspect /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf`
+- Probe GPU: `./redquill probe`
 
 ## Source of truth
 
