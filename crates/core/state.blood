@@ -148,3 +148,27 @@ pub fn InferenceState.reset(mut s: InferenceState) {
         }
     }
 }
+
+pub fn swa_prefix_checkpoint_safe(checkpoint_pos: u32, max_written_pos: u32, swa_cap: u32) -> bool {
+    if checkpoint_pos == 0 || swa_cap == 0 || max_written_pos < checkpoint_pos {
+        return false
+    }
+    if checkpoint_pos < swa_cap {
+        max_written_pos <= swa_cap
+    } else {
+        max_written_pos - checkpoint_pos <= 1
+    }
+}
+
+pub fn prefix_tokens_match(prefix: [u32], full: [u32]) -> bool {
+    let n = prefix.len()
+    if n == 0 || n >= full.len() {
+        return false
+    }
+    for i in 0..n {
+        if prefix[i] != full[i] {
+            return false
+        }
+    }
+    true
+}

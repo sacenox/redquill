@@ -115,6 +115,15 @@ priv struct PrefillArena {
     loop_h: u64
 }
 
+priv const MAX_PREFIX_CHECKPOINTS: u64 = 8
+
+priv struct PrefixCheckpoint {
+    pos: u32
+    max_written_pos: u32
+    tokens: Vec<u32>
+    conv_buf: u64
+}
+
 pub linear struct HipEngine {
     priv ctx: u64
     priv weights_map: redquill_hip_ffi.runtime.WeightMapping
@@ -126,6 +135,8 @@ pub linear struct HipEngine {
     priv prefill: Option<PrefillArena>
     priv kv_slots: Vec<KvSlotDev>
     priv conv_slots: Vec<ConvSlotDev>
+    priv checkpoints: Vec<PrefixCheckpoint>
+    priv free_conv_bufs: Vec<u64>
     priv decode_graph_argmax: u64
     priv decode_graph_logits: u64
     priv decode_graph_nohead: u64
@@ -422,6 +433,8 @@ pub fn HipEngine.new(
         prefill: .None
         kv_slots
         conv_slots
+        checkpoints: []
+        free_conv_bufs: []
         decode_graph_argmax: 0
         decode_graph_logits: 0
         decode_graph_nohead: 0
@@ -434,15 +447,178 @@ pub fn HipEngine.new(
     }
 }
 
+priv fn engine_swa_cap(e: HipEngine) -> u32 {
+    if e.max_ctx < e.config.sliding_window {
+        e.max_ctx
+    } else {
+        e.config.sliding_window
+    }
+}
+
+priv fn bump_checkpoints_hwm(mut checkpoints: Vec<PrefixCheckpoint>, cur_pos: u32) {
+    for i in 0..checkpoints.len() {
+        if cur_pos > checkpoints[i].max_written_pos {
+            checkpoints[i].max_written_pos = cur_pos
+        }
+    }
+}
+
+priv fn clone_tokens(tokens: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(tokens.len())
+    for i in 0..tokens.len() {
+        out.push(tokens[i])
+    }
+    out
+}
+
+priv fn tokens_exact_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
 pub fn HipEngine.reset(mut e: HipEngine) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     e.pos = 0
+    for i in 0..e.checkpoints.len() {
+        e.free_conv_bufs.push(e.checkpoints[i].conv_buf)
+    }
+    e.checkpoints.clear()
     let st = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(e.ctx, e.conv_base, e.conv_bytes)
     redquill_hip_ffi.runtime.check_status(st, "reset_conv_state")?
 }
 
+pub fn HipEngine.save_prefix_checkpoint(
+    mut e: HipEngine,
+    tokens: [u32],
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    if e.pos == 0 || tokens.len() != e.pos.to_u64() {
+        return
+    }
+    bump_checkpoints_hwm(mut e.checkpoints, e.pos)
+    for i in 0..e.checkpoints.len() {
+        if e.checkpoints[i].pos == e.pos && tokens_exact_eq(e.checkpoints[i].tokens.view_of(), tokens) {
+            let st_dup = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2d(e.ctx, e.checkpoints[i].conv_buf, e.conv_base, e.conv_bytes)
+            redquill_hip_ffi.runtime.check_status(st_dup, "prefix_save_conv")?
+            e.checkpoints[i].max_written_pos = e.pos
+            return
+        }
+    }
+
+    let swa_cap = engine_swa_cap(e)
+    let buf: u64 = 0
+    if e.free_conv_bufs.len() > 0 {
+        let last = e.free_conv_bufs.len() - 1
+        buf = e.free_conv_bufs[last]
+        e.free_conv_bufs.truncate(last)
+    } else if e.checkpoints.len() >= MAX_PREFIX_CHECKPOINTS {
+        let evict_idx: u64 = 0
+        for i in 0..e.checkpoints.len() {
+            if !redquill_core.state.swa_prefix_checkpoint_safe(e.checkpoints[i].pos, e.checkpoints[i].max_written_pos, swa_cap) {
+                evict_idx = i
+                break
+            }
+        }
+        buf = e.checkpoints[evict_idx].conv_buf
+        let kept: Vec<PrefixCheckpoint> = Vec.with_capacity(e.checkpoints.len())
+        for i in 0..e.checkpoints.len() {
+            if i != evict_idx {
+                kept.push(PrefixCheckpoint {
+                    pos: e.checkpoints[i].pos
+                    max_written_pos: e.checkpoints[i].max_written_pos
+                    tokens: clone_tokens(e.checkpoints[i].tokens.view_of())
+                    conv_buf: e.checkpoints[i].conv_buf
+                })
+            }
+        }
+        e.checkpoints = kept
+    } else {
+        buf = redquill_hip_ffi.runtime.alloc_dev(e.conv_bytes, "prefix_conv_snap")?
+    }
+
+    let st = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2d(e.ctx, buf, e.conv_base, e.conv_bytes)
+    redquill_hip_ffi.runtime.check_status(st, "prefix_save_conv") catch {
+        err => {
+            e.free_conv_bufs.push(buf)
+            fail err
+        }
+    }
+
+    e.checkpoints.push(PrefixCheckpoint {
+        pos: e.pos
+        max_written_pos: e.pos
+        tokens: clone_tokens(tokens)
+        conv_buf: buf
+    })
+}
+
+pub fn HipEngine.restore_longest_prefix(
+    mut e: HipEngine,
+    prompt_tokens: [u32],
+) -> u64 needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    bump_checkpoints_hwm(mut e.checkpoints, e.pos)
+    let swa_cap = engine_swa_cap(e)
+    let best_pos: u32 = 0
+    let best_buf: u64 = 0
+    let found = false
+
+    for i in 0..e.checkpoints.len() {
+        let cp_pos = e.checkpoints[i].pos
+        let cp_hwm = e.checkpoints[i].max_written_pos
+        if cp_pos <= best_pos {
+            continue
+        }
+        if !redquill_core.state.swa_prefix_checkpoint_safe(cp_pos, cp_hwm, swa_cap) {
+            continue
+        }
+        if !redquill_core.state.prefix_tokens_match(e.checkpoints[i].tokens.view_of(), prompt_tokens) {
+            continue
+        }
+        best_pos = cp_pos
+        best_buf = e.checkpoints[i].conv_buf
+        found = true
+    }
+
+    if !found {
+        e.reset()?
+        return 0
+    }
+
+    let st = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2d(e.ctx, e.conv_base, best_buf, e.conv_bytes)
+    redquill_hip_ffi.runtime.check_status(st, "prefix_restore_conv")?
+    e.pos = best_pos
+
+    let kept: Vec<PrefixCheckpoint> = Vec.with_capacity(e.checkpoints.len())
+    for i in 0..e.checkpoints.len() {
+        if e.checkpoints[i].pos <= best_pos {
+            kept.push(PrefixCheckpoint {
+                pos: e.checkpoints[i].pos
+                max_written_pos: e.checkpoints[i].max_written_pos
+                tokens: clone_tokens(e.checkpoints[i].tokens.view_of())
+                conv_buf: e.checkpoints[i].conv_buf
+            })
+        } else {
+            e.free_conv_bufs.push(e.checkpoints[i].conv_buf)
+        }
+    }
+    e.checkpoints = kept
+    best_pos.to_u64()
+}
+
 pub fn HipEngine.close(move e: HipEngine) needs { redquill_hip_ffi.runtime.HipRtRaw } {
-    let HipEngine { ctx, weights_map, kv_base, conv_base, scratch, prefill, decode_graph_argmax, decode_graph_logits, decode_graph_nohead, .. } = e
+    let HipEngine { ctx, weights_map, kv_base, conv_base, scratch, prefill, checkpoints, free_conv_bufs, decode_graph_argmax, decode_graph_logits, decode_graph_nohead, .. } = e
     let _ = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(ctx)
+    for i in 0..checkpoints.len() {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(checkpoints[i].conv_buf)
+    }
+    for i in 0..free_conv_bufs.len() {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(free_conv_bufs[i])
+    }
     if decode_graph_argmax != 0 {
         let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(decode_graph_argmax)
     }

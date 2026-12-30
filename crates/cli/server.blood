@@ -211,30 +211,41 @@ priv enum InferError {
     Tokenizer { detail: str }
 }
 
-priv fn ServeRuntime.reset_and_prefill(
+@derive(Copy)
+priv struct PrefillOutcome {
+    first_tok: u32
+    cached_tokens: u64
+}
+
+priv fn ServeRuntime.prefill_with_cache(
     mut rt: ServeRuntime,
     prompt_ids: [u32],
     sampler: redquill_core.sampler.SamplerConfig,
     mut rng: redquill_core.sampler.SamplerRng,
-) -> u32 needs { std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
+) -> PrefillOutcome needs { std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
     let b = std.mem.replace(mut rt.backend, .Closed)
     match move b {
         .Hip { engine, logits } => {
-            let res: Result<u32, InferError> = try {
-                engine.reset() catch {
+            let res: Result<PrefillOutcome, InferError> = try {
+                let cached = engine.restore_longest_prefix(prompt_ids) catch {
                     err => fail InferError.Engine { detail: err.describe() }
                 }
-                if sampler.is_greedy() {
-                    engine.prefill_batch_argmax(prompt_ids) catch {
+                let suffix = prompt_ids[cached..prompt_ids.len()]
+                let first_tok = if sampler.is_greedy() {
+                    engine.prefill_batch_argmax(suffix) catch {
                         err => fail InferError.Engine { detail: err.describe() }
                     }
                 } else {
                     let n_vocab = logits.len()
-                    let _ = engine.prefill_batch_logits(prompt_ids, mut logits.slice_mut(0, n_vocab)) catch {
+                    let _ = engine.prefill_batch_logits(suffix, mut logits.slice_mut(0, n_vocab)) catch {
                         err => fail InferError.Engine { detail: err.describe() }
                     }
                     redquill_core.sampler.sample_next_token(logits.view_of(), sampler, mut rng)
                 }
+                engine.save_prefix_checkpoint(prompt_ids) catch {
+                    err => fail InferError.Engine { detail: err.describe() }
+                }
+                PrefillOutcome { first_tok, cached_tokens: cached }
             }
             let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits })
             match move prev {
@@ -245,7 +256,7 @@ priv fn ServeRuntime.reset_and_prefill(
             res?
         }
         .Cpu { weights, state } => {
-            let res: Result<u32, InferError> = try {
+            let res: Result<PrefillOutcome, InferError> = try {
                 state.reset()
                 let n = prompt_ids.len()
                 let last_logits: Vec<f32> = []
@@ -259,7 +270,8 @@ priv fn ServeRuntime.reset_and_prefill(
                         last_logits = step.logits
                     }
                 }
-                redquill_core.sampler.sample_next_token(last_logits.view_of(), sampler, mut rng)
+                let first_tok = redquill_core.sampler.sample_next_token(last_logits.view_of(), sampler, mut rng)
+                PrefillOutcome { first_tok, cached_tokens: 0 }
             }
             let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
             match move prev {
@@ -270,6 +282,35 @@ priv fn ServeRuntime.reset_and_prefill(
             res?
         }
         .Closed => fail InferError.Engine { detail: "server runtime is closed" }
+    }
+}
+
+priv fn ServeRuntime.save_turn_checkpoint(
+    mut rt: ServeRuntime,
+    fed_tokens: [u32],
+) needs { std.sys.Stdio, redquill_hip_ffi.runtime.HipRtRaw } {
+    let b = std.mem.replace(mut rt.backend, .Closed)
+    match move b {
+        .Hip { engine, logits } => {
+            engine.save_prefix_checkpoint(fed_tokens) catch {
+                err => std.sys.Stdio.eprintln("warning: prefix checkpoint save failed: ${err.describe()}")
+            }
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+        }
+        .Cpu { weights, state } => {
+            let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+        }
+        .Closed => {}
     }
 }
 
@@ -683,16 +724,18 @@ priv fn push_f64_2(mut out: std.bytes.Bytes, v: f64) {
 priv fn push_usage_and_timings(
     mut out: std.bytes.Bytes,
     prompt_tokens: u64,
+    cached_tokens: u64,
     completion_tokens: u64,
     decode_forwards: u64,
     prefill_ns: u64,
     decode_ns: u64,
 ) {
     let total = prompt_tokens + completion_tokens
+    let evaluated = if cached_tokens <= prompt_tokens { prompt_tokens - cached_tokens } else { 0 }
     let prefill_ms = prefill_ns.to_f64() / 1_000_000.0
     let decode_ms = decode_ns.to_f64() / 1_000_000.0
-    let pps = if prefill_ns > 0 {
-        prompt_tokens.to_f64() * 1_000_000_000.0 / prefill_ns.to_f64()
+    let pps = if prefill_ns > 0 && evaluated > 0 {
+        evaluated.to_f64() * 1_000_000_000.0 / prefill_ns.to_f64()
     } else {
         0.0
     }
@@ -708,10 +751,16 @@ priv fn push_usage_and_timings(
     out.push_u64(completion_tokens)
     out.push_str(",\"total_tokens\":")
     out.push_u64(total)
-    out.push_str("},\"timings\":{\"prefill_ms\":")
+    out.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+    out.push_u64(cached_tokens)
+    out.push_str("}},\"timings\":{\"prefill_ms\":")
     push_f64_2(mut out, prefill_ms)
     out.push_str(",\"decode_ms\":")
     push_f64_2(mut out, decode_ms)
+    out.push_str(",\"cached_tokens\":")
+    out.push_u64(cached_tokens)
+    out.push_str(",\"prompt_tokens_evaluated\":")
+    out.push_u64(evaluated)
     out.push_str(",\"prompt_per_second\":")
     push_f64_2(mut out, pps)
     out.push_str(",\"predicted_per_second\":")
@@ -1373,6 +1422,7 @@ priv fn send_chat_final_chunk(
     finish_reason: str,
     include_usage: bool,
     prompt_tokens: u64,
+    cached_tokens: u64,
     completion_tokens: u64,
     decode_forwards: u64,
     prefill_ns: u64,
@@ -1389,7 +1439,7 @@ priv fn send_chat_final_chunk(
     std.json.push_str(mut chunk, finish_reason)
     chunk.push_str("}]")
     if include_usage {
-        push_usage_and_timings(mut chunk, prompt_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+        push_usage_and_timings(mut chunk, prompt_tokens, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
     }
     chunk.push_byte('}')
     send_sse_data(fd, chunk.view_of())
@@ -1400,7 +1450,7 @@ priv fn handle_chat_completions(
     body: [u8],
     mut rt: ServeRuntime,
     req_seq: u64,
-) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
     let default_model = rt.model_name()
     let fallback_seed = std.time.wall_ns().to_u64()
     let req = parse_chat_request(body, default_model, fallback_seed) catch {
@@ -1441,7 +1491,7 @@ priv fn handle_chat_completions(
     let rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed)
 
     let prefill_timer = std.time.Timer.start()
-    let first_tok = rt.reset_and_prefill(prompt_ids.view_of(), req.sampler, mut rng) catch {
+    let prefill_out = rt.prefill_with_cache(prompt_ids.view_of(), req.sampler, mut rng) catch {
         InferError.Engine { detail } => {
             send_error(fd, 500, "server_error", "prefill failed: $detail")
             return
@@ -1452,6 +1502,8 @@ priv fn handle_chat_completions(
         }
     }
     let prefill_ns = prefill_timer.elapsed_ns()
+    let first_tok = prefill_out.first_tok
+    let cached_tokens = prefill_out.cached_tokens
 
     if req.stream {
         if !send_sse_headers(fd) {
@@ -1468,6 +1520,10 @@ priv fn handle_chat_completions(
     let acc_reasoning = std.bytes.Bytes.new()
     let acc_content = std.bytes.Bytes.new()
     let acc_tools: Vec<redquill_core.chat.ToolCall> = []
+    let fed_tokens: Vec<u32> = Vec.with_capacity(n_prompt + max_steps.to_u64())
+    for pi in 0..n_prompt {
+        fed_tokens.push(prompt_ids[pi])
+    }
 
     let completion_tokens: u64 = 0
     let decode_forwards: u64 = 0
@@ -1479,9 +1535,11 @@ priv fn handle_chat_completions(
         let step: u32 = 0
         while step < max_steps {
             if step > 0 {
-                let next_res = try rt.decode_next(cur_tok, req.sampler, mut rng)
+                let fed_id = cur_tok
+                let next_res = try rt.decode_next(fed_id, req.sampler, mut rng)
                 match move next_res {
                     .Ok(id) => {
+                        fed_tokens.push(fed_id)
                         decode_forwards += 1
                         cur_tok = id
                     }
@@ -1544,6 +1602,10 @@ priv fn handle_chat_completions(
     parser.finish(mut step_deltas)
     let decode_ns = decode_timer.elapsed_ns()
 
+    if decode_forwards > 0 {
+        rt.save_turn_checkpoint(fed_tokens.view_of())
+    }
+
     if req.stream {
         if !client_alive {
             return
@@ -1562,7 +1624,7 @@ priv fn handle_chat_completions(
         }
         if !send_chat_final_chunk(
             fd, req_id, created, req.model, finish_reason, req.include_usage,
-            n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+            n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
         ) {
             return
         }
@@ -1621,7 +1683,7 @@ priv fn handle_chat_completions(
     out.push_str("},\"finish_reason\":")
     std.json.push_str(mut out, finish_reason)
     out.push_str("}]")
-    push_usage_and_timings(mut out, n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+    push_usage_and_timings(mut out, n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
     out.push_byte('}')
     send_json(fd, 200, out.view_of())
 }
@@ -1635,6 +1697,7 @@ priv fn send_completion_chunk(
     finish_reason: Option<str>,
     include_usage: bool,
     prompt_tokens: u64,
+    cached_tokens: u64,
     completion_tokens: u64,
     decode_forwards: u64,
     prefill_ns: u64,
@@ -1656,7 +1719,7 @@ priv fn send_completion_chunk(
     }
     chunk.push_str("}]")
     if include_usage && finish_reason is .Some(_) {
-        push_usage_and_timings(mut chunk, prompt_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+        push_usage_and_timings(mut chunk, prompt_tokens, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
     }
     chunk.push_byte('}')
     send_sse_data(fd, chunk.view_of())
@@ -1667,7 +1730,7 @@ priv fn handle_completions(
     body: [u8],
     mut rt: ServeRuntime,
     req_seq: u64,
-) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
     let default_model = rt.model_name()
     let fallback_seed = std.time.wall_ns().to_u64()
     let req = parse_completion_request(body, default_model, fallback_seed) catch {
@@ -1697,7 +1760,7 @@ priv fn handle_completions(
     let rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed)
 
     let prefill_timer = std.time.Timer.start()
-    let first_tok = rt.reset_and_prefill(prompt_ids.view_of(), req.sampler, mut rng) catch {
+    let prefill_out = rt.prefill_with_cache(prompt_ids.view_of(), req.sampler, mut rng) catch {
         InferError.Engine { detail } => {
             send_error(fd, 500, "server_error", "prefill failed: $detail")
             return
@@ -1708,6 +1771,8 @@ priv fn handle_completions(
         }
     }
     let prefill_ns = prefill_timer.elapsed_ns()
+    let first_tok = prefill_out.first_tok
+    let cached_tokens = prefill_out.cached_tokens
 
     if req.stream {
         if !send_sse_headers(fd) {
@@ -1718,6 +1783,10 @@ priv fn handle_completions(
     let filter = redquill_core.chat.TextStopFilter.new(req.stops)
     let tok_buf = std.bytes.Bytes.with_capacity(32)
     let acc_text = std.bytes.Bytes.new()
+    let fed_tokens: Vec<u32> = Vec.with_capacity(n_prompt + max_steps.to_u64())
+    for pi in 0..n_prompt {
+        fed_tokens.push(prompt_ids[pi])
+    }
     let completion_tokens: u64 = 0
     let decode_forwards: u64 = 0
     let stopped_eos = false
@@ -1729,9 +1798,11 @@ priv fn handle_completions(
         let step: u32 = 0
         while step < max_steps {
             if step > 0 {
-                let next_res = try rt.decode_next(cur_tok, req.sampler, mut rng)
+                let fed_id = cur_tok
+                let next_res = try rt.decode_next(fed_id, req.sampler, mut rng)
                 match move next_res {
                     .Ok(id) => {
+                        fed_tokens.push(fed_id)
                         decode_forwards += 1
                         cur_tok = id
                     }
@@ -1770,7 +1841,7 @@ priv fn handle_completions(
                 if req.stream {
                     if !send_completion_chunk(
                         fd, req_id, created, req.model, piece, .None, false,
-                        n_prompt, completion_tokens, decode_forwards, prefill_ns, 0,
+                        n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, 0,
                     ) {
                         client_alive = false
                         break
@@ -1789,6 +1860,10 @@ priv fn handle_completions(
     let tail = filter.finish()
     let decode_ns = decode_timer.elapsed_ns()
 
+    if decode_forwards > 0 {
+        rt.save_turn_checkpoint(fed_tokens.view_of())
+    }
+
     if req.stream {
         if !client_alive {
             return
@@ -1796,7 +1871,7 @@ priv fn handle_completions(
         if !tail.is_empty() {
             if !send_completion_chunk(
                 fd, req_id, created, req.model, tail, .None, false,
-                n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+                n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
             ) {
                 return
             }
@@ -1804,7 +1879,7 @@ priv fn handle_completions(
         let finish_reason = if stopped_eos || filter.stopped { "stop" } else { "length" }
         if !send_completion_chunk(
             fd, req_id, created, req.model, "", .Some(finish_reason), req.include_usage,
-            n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+            n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
         ) {
             return
         }
@@ -1830,7 +1905,7 @@ priv fn handle_completions(
     out.push_str(",\"index\":0,\"finish_reason\":")
     std.json.push_str(mut out, finish_reason)
     out.push_str("}]")
-    push_usage_and_timings(mut out, n_prompt, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+    push_usage_and_timings(mut out, n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
     out.push_byte('}')
     send_json(fd, 200, out.view_of())
 }
@@ -1860,7 +1935,7 @@ priv fn handle_connection(
     mut rt: ServeRuntime,
     started_at: u64,
     mut req_seq: u64,
-) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
     let req = read_http_request(fd) catch {
         HttpReadError.Closed => return
         HttpReadError.Io => return

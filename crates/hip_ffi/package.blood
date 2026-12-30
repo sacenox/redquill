@@ -22,6 +22,7 @@ Package {
             "rq_hip_memcpy_h2d_u32"
             "rq_hip_memcpy_d2h_u32"
             "rq_hip_memcpy_d2h_f32"
+            "rq_hip_memcpy_d2d"
             "rq_hip_stream_sync"
             "rq_hip_graph_begin_capture"
             "rq_hip_graph_end_capture"

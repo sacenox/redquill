@@ -16,3 +16,27 @@ test "wraps SWA ring buffer slots and tracks exact causal distances" {
     assert idxs[2] == 0 && dists[2] == 1
     assert idxs[3] == 1 && dists[3] == 0
 }
+
+test "checks SWA prefix checkpoint ring safety across window boundaries" {
+    assert !swa_prefix_checkpoint_safe(0, 10, 1024)
+    assert !swa_prefix_checkpoint_safe(200, 199, 1024)
+    assert swa_prefix_checkpoint_safe(200, 200, 1024)
+    assert swa_prefix_checkpoint_safe(200, 1024, 1024)
+    assert !swa_prefix_checkpoint_safe(200, 1025, 1024)
+    assert swa_prefix_checkpoint_safe(1024, 1024, 1024)
+    assert swa_prefix_checkpoint_safe(1024, 1025, 1024)
+    assert !swa_prefix_checkpoint_safe(1024, 1026, 1024)
+    assert swa_prefix_checkpoint_safe(1500, 1500, 1024)
+    assert swa_prefix_checkpoint_safe(1500, 1501, 1024)
+    assert !swa_prefix_checkpoint_safe(1500, 1502, 1024)
+}
+
+test "matches strict token prefixes only" {
+    let a: [u32; 3] = [10, 20, 30]
+    let b: [u32; 4] = [10, 20, 30, 40]
+    let c: [u32; 3] = [10, 20, 30]
+    let d: [u32; 4] = [10, 20, 31, 40]
+    assert prefix_tokens_match(a, b)
+    assert !prefix_tokens_match(a, c)
+    assert !prefix_tokens_match(a, d)
+}

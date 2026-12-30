@@ -95,6 +95,7 @@ pub extern service HipRtRaw {
     fn memcpy_h2d_u32(ctx_handle: u64, dst_dev_ptr: u64, src: [u32]) -> i32 = "rq_hip_memcpy_h2d_u32"
     fn memcpy_d2h_u32(ctx_handle: u64, src_dev_ptr: u64, mut dst_val: u32) -> i32 = "rq_hip_memcpy_d2h_u32"
     fn memcpy_d2h_f32(ctx_handle: u64, src_dev_ptr: u64, mut dst: [f32]) -> i32 = "rq_hip_memcpy_d2h_f32"
+    fn memcpy_d2d(ctx_handle: u64, dst_dev_ptr: u64, src_dev_ptr: u64, size: u64) -> i32 = "rq_hip_memcpy_d2d"
     fn stream_sync(ctx_handle: u64) -> i32 = "rq_hip_stream_sync"
     fn graph_begin_capture(ctx_handle: u64) -> i32 = "rq_hip_graph_begin_capture"
     fn graph_end_capture(ctx_handle: u64, mut out_exec: u64) -> i32 = "rq_hip_graph_end_capture"

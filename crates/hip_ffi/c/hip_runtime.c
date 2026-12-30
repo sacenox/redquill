@@ -57,6 +57,7 @@ enum {
     RQ_RT_ERROR = 2,
     RQ_HIP_MEMCPY_H2D = 1,
     RQ_HIP_MEMCPY_D2H = 2,
+    RQ_HIP_MEMCPY_D2D = 3,
     RQ_HIP_HOST_REG_MAPPED = 2,
     RQ_DTYPE_F32 = 0,
     RQ_DTYPE_Q8_0 = 8,
@@ -539,6 +540,11 @@ int32_t rq_hip_memcpy_d2h_f32(uint64_t ctx_handle, uint64_t src_dev_ptr, float *
         return st;
     }
     return g_api.stream_sync(ctx->stream);
+}
+
+int32_t rq_hip_memcpy_d2d(uint64_t ctx_handle, uint64_t dst_dev_ptr, uint64_t src_dev_ptr, uint64_t size) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    return g_api.memcpy_async((void *)(uintptr_t)dst_dev_ptr, (const void *)(uintptr_t)src_dev_ptr, (size_t)size, RQ_HIP_MEMCPY_D2D, ctx->stream);
 }
 
 int32_t rq_hip_stream_sync(uint64_t ctx_handle) {
