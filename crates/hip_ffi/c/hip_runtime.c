@@ -105,6 +105,7 @@ typedef struct {
     rq_hip_function_t fn_rmsnorm_weighted_f32;
     rq_hip_function_t fn_rmsnorm_weighted_3_f32;
     rq_hip_function_t fn_attn_res_mix_f32;
+    rq_hip_function_t fn_attn_res_mix_pair_f32;
     rq_hip_function_t fn_loop_ctrl_down_fused_1_f32;
     rq_hip_function_t fn_loop_ctrl_down_fused_3_f32;
     rq_hip_function_t fn_loop_ctrl_apply_f32;
@@ -127,11 +128,14 @@ typedef struct {
     rq_hip_function_t fn_embed_norm_q8_0_batch;
     rq_hip_function_t fn_rmsnorm_weighted_batch;
     rq_hip_function_t fn_attn_res_mix_batch;
-    rq_hip_function_t fn_rmsnorm_pair_concat_batch;
+    rq_hip_function_t fn_rmsnorm_inv_pair_batch;
+    rq_hip_function_t fn_loop_ctrl_down_batch;
     rq_hip_function_t fn_loop_ctrl_apply_batch;
+    rq_hip_function_t fn_cast_f32_to_f16;
     rq_hip_function_t fn_gemm_f32_batch;
     rq_hip_function_t fn_gemm_bf16_batch;
     rq_hip_function_t fn_gemm_q8_0_wmma;
+    rq_hip_function_t fn_gemm_q8_0_wmma_128;
     rq_hip_function_t fn_qk_conv_clip_vnorm_kv_store_batch;
     rq_hip_function_t fn_relbias_sink_attn_gate_batch;
     rq_hip_function_t fn_shortconv_post_batch;
@@ -304,6 +308,7 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "rmsnorm_weighted_f32", &ctx->fn_rmsnorm_weighted_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "rmsnorm_weighted_3_f32", &ctx->fn_rmsnorm_weighted_3_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "attn_res_mix_f32", &ctx->fn_attn_res_mix_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "attn_res_mix_pair_f32", &ctx->fn_attn_res_mix_pair_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "loop_ctrl_down_fused_1_f32", &ctx->fn_loop_ctrl_down_fused_1_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "loop_ctrl_down_fused_3_f32", &ctx->fn_loop_ctrl_down_fused_3_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "loop_ctrl_apply_f32", &ctx->fn_loop_ctrl_apply_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -326,11 +331,14 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "embed_norm_q8_0_batch", &ctx->fn_embed_norm_q8_0_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "rmsnorm_weighted_batch", &ctx->fn_rmsnorm_weighted_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "attn_res_mix_batch", &ctx->fn_attn_res_mix_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
-        rq_load_fn(ctx->module, "rmsnorm_pair_concat_batch", &ctx->fn_rmsnorm_pair_concat_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "rmsnorm_inv_pair_batch", &ctx->fn_rmsnorm_inv_pair_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_down_batch", &ctx->fn_loop_ctrl_down_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "loop_ctrl_apply_batch", &ctx->fn_loop_ctrl_apply_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "cast_f32_to_f16", &ctx->fn_cast_f32_to_f16, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "gemm_f32_batch", &ctx->fn_gemm_f32_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "gemm_bf16_batch", &ctx->fn_gemm_bf16_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "gemm_q8_0_wmma", &ctx->fn_gemm_q8_0_wmma, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_wmma_128", &ctx->fn_gemm_q8_0_wmma_128, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "qk_conv_clip_vnorm_kv_store_batch", &ctx->fn_qk_conv_clip_vnorm_kv_store_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "relbias_sink_attn_gate_batch", &ctx->fn_relbias_sink_attn_gate_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "shortconv_post_batch", &ctx->fn_shortconv_post_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -689,6 +697,9 @@ int32_t rq_hip_launch_loop_ctrl_1(
     uint64_t wg,
     uint64_t wf,
     uint64_t h,
+    uint64_t norm_w,
+    uint64_t norm_out,
+    uint64_t norm_sync,
     uint32_t d_model,
     uint32_t gate_rank,
     float eps
@@ -706,9 +717,11 @@ int32_t rq_hip_launch_loop_ctrl_1(
     }
     void *p_wg = (void *)(uintptr_t)wg;
     void *p_wf = (void *)(uintptr_t)wf;
-    void *args2[] = { &p_cur, &p_msg, &p_wg, &p_wf, &p_h, &gate_rank, &d_model };
-    uint32_t gx2 = (d_model + 7u) / 8u;
-    return g_api.module_launch(ctx->fn_loop_ctrl_apply_f32, gx2, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args2, NULL);
+    void *p_nw = (void *)(uintptr_t)norm_w;
+    void *p_no = (void *)(uintptr_t)norm_out;
+    void *p_ns = (void *)(uintptr_t)norm_sync;
+    void *args2[] = { &p_cur, &p_msg, &p_wg, &p_wf, &p_h, &p_nw, &p_no, &p_ns, &gate_rank, &d_model, &eps };
+    return g_api.module_launch(ctx->fn_loop_ctrl_apply_f32, 48u, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args2, NULL);
 }
 
 int32_t rq_hip_launch_loop_ctrl_3(
@@ -725,6 +738,13 @@ int32_t rq_hip_launch_loop_ctrl_3(
     uint64_t wf1,
     uint64_t wf2,
     uint64_t h3,
+    uint64_t nw0,
+    uint64_t nw1,
+    uint64_t nw2,
+    uint64_t out0,
+    uint64_t out1,
+    uint64_t out2,
+    uint64_t norm_sync,
     uint32_t d_model,
     uint32_t gate_rank,
     float eps
@@ -748,9 +768,18 @@ int32_t rq_hip_launch_loop_ctrl_3(
     void *p_wf0 = (void *)(uintptr_t)wf0;
     void *p_wf1 = (void *)(uintptr_t)wf1;
     void *p_wf2 = (void *)(uintptr_t)wf2;
-    void *args2[] = { &p_cur3, &p_msg3, &p_wg0, &p_wg1, &p_wg2, &p_wf0, &p_wf1, &p_wf2, &p_h3, &gate_rank, &d_model };
-    uint32_t gx2 = (d_model + 7u) / 8u;
-    return g_api.module_launch(ctx->fn_loop_ctrl_apply_3_f32, gx2, 3u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args2, NULL);
+    void *p_nw0 = (void *)(uintptr_t)nw0;
+    void *p_nw1 = (void *)(uintptr_t)nw1;
+    void *p_nw2 = (void *)(uintptr_t)nw2;
+    void *p_o0 = (void *)(uintptr_t)out0;
+    void *p_o1 = (void *)(uintptr_t)out1;
+    void *p_o2 = (void *)(uintptr_t)out2;
+    void *p_ns = (void *)(uintptr_t)norm_sync;
+    void *args2[] = {
+        &p_cur3, &p_msg3, &p_wg0, &p_wg1, &p_wg2, &p_wf0, &p_wf1, &p_wf2, &p_h3,
+        &p_nw0, &p_nw1, &p_nw2, &p_o0, &p_o1, &p_o2, &p_ns, &gate_rank, &d_model, &eps
+    };
+    return g_api.module_launch(ctx->fn_loop_ctrl_apply_3_f32, 32u, 3u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args2, NULL);
 }
 
 int32_t rq_hip_launch_attn_res_mix(
@@ -778,6 +807,43 @@ int32_t rq_hip_launch_attn_res_mix(
     return g_api.module_launch(ctx->fn_attn_res_mix_f32, 1u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
+int32_t rq_hip_launch_attn_res_mix_pair(
+    uint64_t ctx_handle,
+    uint64_t blocks0,
+    uint32_t m0,
+    uint64_t cur0,
+    uint64_t queries0,
+    uint32_t n_queries0,
+    uint64_t out0,
+    uint64_t blocks1,
+    uint32_t m1,
+    uint64_t cur1,
+    uint64_t queries1,
+    uint32_t n_queries1,
+    uint64_t out1,
+    uint64_t copy_cur_dst1,
+    uint32_t replicate_3_1,
+    uint32_t d_model,
+    float eps
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_b0 = (void *)(uintptr_t)blocks0;
+    void *p_c0 = (void *)(uintptr_t)cur0;
+    void *p_q0 = (void *)(uintptr_t)queries0;
+    void *p_o0 = (void *)(uintptr_t)out0;
+    void *p_b1 = (void *)(uintptr_t)blocks1;
+    void *p_c1 = (void *)(uintptr_t)cur1;
+    void *p_q1 = (void *)(uintptr_t)queries1;
+    void *p_o1 = (void *)(uintptr_t)out1;
+    void *p_cp1 = (void *)(uintptr_t)copy_cur_dst1;
+    void *args[] = {
+        &p_b0, &m0, &p_c0, &p_q0, &n_queries0, &p_o0,
+        &p_b1, &m1, &p_c1, &p_q1, &n_queries1, &p_o1, &p_cp1, &replicate_3_1,
+        &d_model, &eps
+    };
+    return g_api.module_launch(ctx->fn_attn_res_mix_pair_f32, 2u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
 int32_t rq_hip_launch_gemv_q8_0_argmax(
     uint64_t ctx_handle,
     uint64_t w,
@@ -789,7 +855,7 @@ int32_t rq_hip_launch_gemv_q8_0_argmax(
     uint64_t out_id
 ) {
     rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
-    uint32_t n_blocks = 256u;
+    uint32_t n_blocks = 64u;
     void *p_w = (void *)(uintptr_t)w;
     void *p_x = (void *)(uintptr_t)x;
     void *p_bv = (void *)(uintptr_t)block_vals;
@@ -853,7 +919,7 @@ int32_t rq_hip_launch_gemv_q8_0_postconv(
     void *p_bd = (void *)(uintptr_t)block_dst;
     void *p_out = (void *)(uintptr_t)out;
     void *args[] = { &p_w, &p_x, &n_in, &n_out, &p_cw, &p_cs, &p_sa, &p_bd, &p_out };
-    uint32_t gx = (n_out + 7u) / 8u;
+    uint32_t gx = 72u;
     return g_api.module_launch(ctx->fn_gemv_q8_0_postconv, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
@@ -911,11 +977,7 @@ int32_t rq_hip_launch_gemv_q8_0_qkvgr_bf16(
         &n_in, &q_dim, &kv_dim, &rel_dim, &n_head, &dyn_len,
         &p_oq, &p_ok, &p_ov, &p_og, &p_or, &p_os, &p_okd, &p_ovd
     };
-    uint32_t gx = 2u * ((q_dim + 7u) / 8u)
-        + 2u * ((kv_dim + 7u) / 8u)
-        + ((rel_dim + 7u) / 8u)
-        + ((n_head + 3u) / 4u)
-        + (dyn_len > 0u ? 2u * ((dyn_len + 3u) / 4u) : 0u);
+    uint32_t gx = 64u;
     return g_api.module_launch(ctx->fn_gemv_q8_0_qkvgr_bf16, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
@@ -970,7 +1032,7 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store(
         &n_head, &n_head_kv, &head_dim, &d_rel,
         &qk_clip_thr, &rel_clip_thr, &eps
     };
-    uint32_t gx = n_head + n_head_kv + n_head_kv + n_head;
+    uint32_t gx = n_head + n_head_kv + n_head_kv;
     return g_api.module_launch(ctx->fn_qk_conv_clip_vnorm_kv_store, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
@@ -1009,7 +1071,8 @@ int32_t rq_hip_launch_relbias_sink_attn_gate(
         &p_sp, &is_swa, &sliding_window, &swa_cap, &rel_extent,
         &n_head, &n_head_kv, &head_dim, &d_rel, &p_o
     };
-    return g_api.module_launch(ctx->fn_relbias_sink_attn_gate, n_head, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    uint32_t gx = (n_head == 3u * n_head_kv) ? n_head_kv : n_head;
+    return g_api.module_launch(ctx->fn_relbias_sink_attn_gate, gx, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_moe_router_top8(
@@ -1035,8 +1098,7 @@ int32_t rq_hip_launch_moe_router_top8(
     void *p_ids = (void *)(uintptr_t)sel_ids;
     void *p_sw = (void *)(uintptr_t)sel_weights;
     void *args[] = { &p_w, &p_x, &p_ep, &n_in, &n_exp, &top_k, &route_scale, &p_rl, &p_dc, &p_ids, &p_sw };
-    uint32_t gx = (n_exp + 1u) / 2u;
-    return g_api.module_launch(ctx->fn_moe_router_top8_f32, gx, 1u, 1u, 64u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    return g_api.module_launch(ctx->fn_moe_router_top8_f32, n_exp, 1u, 1u, 64u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_moe_gate_up_situ(
@@ -1098,11 +1160,12 @@ int32_t rq_hip_launch_moe_down_accum(
     void *p_res = (void *)(uintptr_t)residual;
     void *p_out = (void *)(uintptr_t)out;
     void *args[] = { &p_w, &p_sc, &p_in, &p_ids, &p_sw, &n_in, &n_out, &top_k, &exp_byte_stride, &p_cw, &p_cs, &p_res, &p_out };
-    uint32_t gx = (n_out + 7u) / 8u;
     if (dtype_id == RQ_DTYPE_NVFP4) {
+        uint32_t gx = (n_out + 31u) / 32u;
         return g_api.module_launch(ctx->fn_moe_down_accum_nvfp4, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
     }
     if (dtype_id == RQ_DTYPE_Q8_0) {
+        uint32_t gx = (n_out + 7u) / 8u;
         return g_api.module_launch(ctx->fn_moe_down_accum_q8_0, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
     }
     return 1;
@@ -1231,25 +1294,24 @@ int32_t rq_hip_launch_loop_ctrl_batch(
     void *p_msg = (void *)(uintptr_t)msg;
     void *p_z = (void *)(uintptr_t)loop_z;
     void *args0[] = { &p_cur, &p_msg, &m_tokens, &d_model, &eps, &p_z };
-    int32_t st = g_api.module_launch(ctx->fn_rmsnorm_pair_concat_batch, m_tokens, 2u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args0, NULL);
+    int32_t st = g_api.module_launch(ctx->fn_rmsnorm_inv_pair_batch, m_tokens, 2u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args0, NULL);
     if (st != 0) {
         return st;
     }
     void *p_wd = (void *)(uintptr_t)wd;
     void *p_h = (void *)(uintptr_t)loop_h;
-    uint32_t k_dim = 2u * d_model;
-    void *args1[] = { &p_wd, &p_z, &m_tokens, &gate_rank, &k_dim, &p_h };
+    void *args1[] = { &p_wd, &p_cur, &p_msg, &p_z, &m_tokens, &gate_rank, &d_model, &p_h };
     uint32_t gx1 = (gate_rank + 31u) / 32u;
     uint32_t gy1 = (m_tokens + 31u) / 32u;
-    st = g_api.module_launch(ctx->fn_gemm_f32_batch, gx1, gy1, 1u, 128u, 1u, 1u, 0u, ctx->stream, args1, NULL);
+    st = g_api.module_launch(ctx->fn_loop_ctrl_down_batch, gx1, gy1, 1u, 128u, 1u, 1u, 0u, ctx->stream, args1, NULL);
     if (st != 0) {
         return st;
     }
     void *p_wg = (void *)(uintptr_t)wg;
     void *p_wf = (void *)(uintptr_t)wf;
     void *args2[] = { &p_cur, &p_msg, &p_wg, &p_wf, &p_h, &m_tokens, &gate_rank, &d_model };
-    uint32_t gx2 = (d_model + 31u) / 32u;
-    uint32_t gy2 = (m_tokens + 31u) / 32u;
+    uint32_t gx2 = (d_model + 63u) / 64u;
+    uint32_t gy2 = (m_tokens + 63u) / 64u;
     return g_api.module_launch(ctx->fn_loop_ctrl_apply_batch, gx2, gy2, 1u, 128u, 1u, 1u, 0u, ctx->stream, args2, NULL);
 }
 
@@ -1269,6 +1331,11 @@ int32_t rq_hip_launch_gemm_batch(
     void *p_out = (void *)(uintptr_t)out;
     void *args[] = { &p_w, &p_x, &m_tokens, &n_out, &n_in, &p_out };
     if (dtype_id == RQ_DTYPE_Q8_0) {
+        if (m_tokens > 64u) {
+            uint32_t gx = (n_out + 127u) / 128u;
+            uint32_t gy = (m_tokens + 127u) / 128u;
+            return g_api.module_launch(ctx->fn_gemm_q8_0_wmma_128, gx, gy, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
+        }
         uint32_t gx = (n_out + 63u) / 64u;
         uint32_t gy = (m_tokens + 63u) / 64u;
         return g_api.module_launch(ctx->fn_gemm_q8_0_wmma, gx, gy, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
@@ -1378,7 +1445,7 @@ int32_t rq_hip_launch_relbias_sink_attn_gate_batch(
         &pos0, &m_tokens, &is_swa, &sliding_window, &swa_cap, &rel_extent,
         &n_head, &n_head_kv, &head_dim, &d_rel, &p_o
     };
-    uint32_t gy = (m_tokens + 63u) / 64u;
+    uint32_t gy = (m_tokens + 31u) / 32u;
     return g_api.module_launch(ctx->fn_relbias_sink_attn_gate_batch, n_head, gy, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
@@ -1484,11 +1551,20 @@ int32_t rq_hip_launch_moe_batch(
         max_tiles = total_assign;
     }
 
+    void *p_dsl = (void *)(uintptr_t)down_slots;
+    uint32_t n_in_elems = m_tokens * d_model;
+    void *args_cast[] = { &p_in, &p_dsl, &n_in_elems };
+    uint32_t gx_cast = ((n_in_elems >> 2) + 255u) / 256u;
+    st = g_api.module_launch(ctx->fn_cast_f32_to_f16, gx_cast, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args_cast, NULL);
+    if (st != 0) {
+        return st;
+    }
+
     void *p_guw = (void *)(uintptr_t)gu_weights;
     void *p_gus = (void *)(uintptr_t)gu_scales;
     void *p_hid = (void *)(uintptr_t)moe_hidden;
-    void *args_gu[] = { &p_guw, &p_gus, &p_in, &p_st, &p_te, &p_ts, &p_tl, &p_nt, &d_model, &d_ff, &gu_stride, &beta, &lb, &p_hid };
-    uint32_t gx_gu = (d_ff + 31u) / 32u;
+    void *args_gu[] = { &p_guw, &p_gus, &p_dsl, &p_st, &p_te, &p_ts, &p_tl, &p_nt, &d_model, &d_ff, &gu_stride, &beta, &lb, &p_hid };
+    uint32_t gx_gu = (d_ff + 63u) / 64u;
     if (gu_dtype_id == RQ_DTYPE_NVFP4) {
         st = g_api.module_launch(ctx->fn_moe_gate_up_situ_batch_nvfp4, gx_gu, max_tiles, 1u, 128u, 1u, 1u, 0u, ctx->stream, args_gu, NULL);
     } else if (gu_dtype_id == RQ_DTYPE_Q8_0) {
@@ -1502,9 +1578,8 @@ int32_t rq_hip_launch_moe_batch(
 
     void *p_dnw = (void *)(uintptr_t)dn_weights;
     void *p_dns = (void *)(uintptr_t)dn_scales;
-    void *p_dsl = (void *)(uintptr_t)down_slots;
     void *args_dn[] = { &p_dnw, &p_dns, &p_hid, &p_ss, &p_swt, &p_te, &p_ts, &p_tl, &p_nt, &d_ff, &d_model, &dn_stride, &p_dsl };
-    uint32_t gx_dn = (d_model + 63u) / 64u;
+    uint32_t gx_dn = (d_model + 127u) / 128u;
     if (dn_dtype_id == RQ_DTYPE_NVFP4) {
         st = g_api.module_launch(ctx->fn_moe_down_batch_nvfp4, gx_dn, max_tiles, 1u, 128u, 1u, 1u, 0u, ctx->stream, args_dn, NULL);
     } else if (dn_dtype_id == RQ_DTYPE_Q8_0) {

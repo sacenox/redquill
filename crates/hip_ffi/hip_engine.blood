@@ -320,7 +320,7 @@ pub fn HipEngine.new(
     let o_argmax_ids = bump(mut off, 256 * 4)
     let o_argmax_out = bump(mut off, 4)
     let o_step_params = bump(mut off, 16)
-    let o_router_done = bump(mut off, 4)
+    let o_router_done = bump(mut off, 1024)
 
     let scratch_base = redquill_hip_ffi.runtime.alloc_dev(off, "scratch_arena") catch {
         err => {
@@ -343,7 +343,7 @@ pub fn HipEngine.new(
             fail err
         }
     }
-    let zd_st = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(ctx, scratch_base + o_router_done, 4)
+    let zd_st = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(ctx, scratch_base + o_router_done, 1024)
     redquill_hip_ffi.runtime.check_status(zd_st, "memset_router_done") catch {
         err => {
             let _ = redquill_hip_ffi.runtime.HipRtRaw.free(scratch_base)
@@ -645,6 +645,8 @@ priv fn apply_loop_ctrl(
     cur_ptr: u64,
     msg_ptr: u64,
     ctrl: redquill_core.model.LoopCtrlWeights,
+    norm_w: u64,
+    norm_out: u64,
     d_model: u32,
     gate_rank: u32,
     eps: f32,
@@ -657,6 +659,9 @@ priv fn apply_loop_ctrl(
         tref_ptr(wbase, ctrl.gain),
         tref_ptr(wbase, ctrl.forget),
         s.loop_h,
+        norm_w,
+        norm_out,
+        s.router_done + 16,
         d_model,
         gate_rank,
         eps,
@@ -671,6 +676,7 @@ priv fn run_layer_gpu(
     mut n_blocks: u32,
     has_loop: bool,
     loop_idx: u64,
+    n_bank: u32,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     let cfg = e.config
     let ctx = e.ctx
@@ -712,11 +718,14 @@ priv fn run_layer_gpu(
                         x_k_ptr = s.x_q
                         x_v_ptr = s.x_q
                     } else {
-                        let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
-                            ctx, s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 1, d_model, eps, inp_q, s.inp_sa, 0, 1,
-                        )
-                        redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_swa_rep3")?
                         let ll = e.weights.loop_layers[loop_idx]
+                        let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_pair(
+                            ctx,
+                            s.bank, n_bank, s.bank_out, tref_ptr(wbase, ll.msg_query), 4, s.loop_msgs,
+                            s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 1, inp_q, s.inp_sa, 1,
+                            d_model, eps,
+                        )
+                        redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_pair_swa")?
                         let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_3(
                             ctx,
                             s.inp_qkv,
@@ -731,60 +740,77 @@ priv fn run_layer_gpu(
                             tref_ptr(wbase, ll.ctrls[1].forget),
                             tref_ptr(wbase, ll.ctrls[2].forget),
                             s.loop_h,
+                            nw, nw, nw,
+                            s.x_q, s.x_k, s.x_v,
+                            s.router_done + 16,
                             d_model,
                             cfg.loop_gate_rank,
                             eps,
                         )
                         redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_qkv")?
-                        let st_n3 = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_3(
-                            ctx, inp_q, inp_k, inp_v, nw, nw, nw, d_model, eps, s.x_q, s.x_k, s.x_v,
-                        )
-                        redquill_hip_ffi.runtime.check_status(st_n3, "rmsnorm_swa_3")?
                     }
                 }
                 .Full { .. } => {}
             }
         } else {
-            let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
-                ctx, s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 3, d_model, eps, s.inp_qkv, s.inp_sa, 0, 0,
-            )
-            redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_full")?
             if has_loop {
                 let ll = e.weights.loop_layers[loop_idx]
-                let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_3(
+                let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_pair(
                     ctx,
-                    s.inp_qkv,
-                    s.loop_msgs,
-                    tref_ptr(wbase, ll.ctrls[0].down),
-                    tref_ptr(wbase, ll.ctrls[1].down),
-                    tref_ptr(wbase, ll.ctrls[2].down),
-                    tref_ptr(wbase, ll.ctrls[0].gain),
-                    tref_ptr(wbase, ll.ctrls[1].gain),
-                    tref_ptr(wbase, ll.ctrls[2].gain),
-                    tref_ptr(wbase, ll.ctrls[0].forget),
-                    tref_ptr(wbase, ll.ctrls[1].forget),
-                    tref_ptr(wbase, ll.ctrls[2].forget),
-                    s.loop_h,
-                    d_model,
-                    cfg.loop_gate_rank,
-                    eps,
+                    s.bank, n_bank, s.bank_out, tref_ptr(wbase, ll.msg_query), 4, s.loop_msgs,
+                    s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 3, s.inp_qkv, s.inp_sa, 0,
+                    d_model, eps,
                 )
-                redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_qkv")?
-            }
-            match layer.kind {
-                .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
-                    let st_n3 = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_3(
-                        ctx,
-                        inp_q, inp_k, inp_v,
-                        tref_ptr(wbase, attn_q_inp_norm),
-                        tref_ptr(wbase, attn_k_inp_norm),
-                        tref_ptr(wbase, attn_v_inp_norm),
-                        d_model, eps,
-                        s.x_q, s.x_k, s.x_v,
-                    )
-                    redquill_hip_ffi.runtime.check_status(st_n3, "rmsnorm_full_3")?
+                redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_pair_full")?
+                match layer.kind {
+                    .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
+                        let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_3(
+                            ctx,
+                            s.inp_qkv,
+                            s.loop_msgs,
+                            tref_ptr(wbase, ll.ctrls[0].down),
+                            tref_ptr(wbase, ll.ctrls[1].down),
+                            tref_ptr(wbase, ll.ctrls[2].down),
+                            tref_ptr(wbase, ll.ctrls[0].gain),
+                            tref_ptr(wbase, ll.ctrls[1].gain),
+                            tref_ptr(wbase, ll.ctrls[2].gain),
+                            tref_ptr(wbase, ll.ctrls[0].forget),
+                            tref_ptr(wbase, ll.ctrls[1].forget),
+                            tref_ptr(wbase, ll.ctrls[2].forget),
+                            s.loop_h,
+                            tref_ptr(wbase, attn_q_inp_norm),
+                            tref_ptr(wbase, attn_k_inp_norm),
+                            tref_ptr(wbase, attn_v_inp_norm),
+                            s.x_q, s.x_k, s.x_v,
+                            s.router_done + 16,
+                            d_model,
+                            cfg.loop_gate_rank,
+                            eps,
+                        )
+                        redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_qkv")?
+                    }
+                    .Swa { .. } => {}
                 }
-                .Swa { .. } => {}
+            } else {
+                let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
+                    ctx, s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 3, d_model, eps, s.inp_qkv, s.inp_sa, 0, 0,
+                )
+                redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_full")?
+                match layer.kind {
+                    .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
+                        let st_n3 = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_3(
+                            ctx,
+                            inp_q, inp_k, inp_v,
+                            tref_ptr(wbase, attn_q_inp_norm),
+                            tref_ptr(wbase, attn_k_inp_norm),
+                            tref_ptr(wbase, attn_v_inp_norm),
+                            d_model, eps,
+                            s.x_q, s.x_k, s.x_v,
+                        )
+                        redquill_hip_ffi.runtime.check_status(st_n3, "rmsnorm_full_3")?
+                    }
+                    .Swa { .. } => {}
+                }
             }
         }
     } else {
@@ -896,9 +922,10 @@ priv fn run_layer_gpu(
         )
         redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_ffn")?
         let ll = e.weights.loop_layers[loop_idx]
-        apply_loop_ctrl(ctx, wbase, s, s.moe_mix, s.loop_msgs + 3 * d_bytes, ll.ctrls[3], d_model, cfg.loop_gate_rank, eps)?
-        let st_fn = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted(ctx, s.moe_mix, tref_ptr(wbase, layer.ffn_norm), d_model, eps, s.moe_in)
-        redquill_hip_ffi.runtime.check_status(st_fn, "rmsnorm_ffn")?
+        apply_loop_ctrl(
+            ctx, wbase, s, s.moe_mix, s.loop_msgs + 3 * d_bytes, ll.ctrls[3],
+            tref_ptr(wbase, layer.ffn_norm), s.moe_in, d_model, cfg.loop_gate_rank, eps,
+        )?
     } else {
         let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
             ctx, s.blocks, n_blocks, s.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, d_model, eps, s.moe_in, 0, tref_ptr(wbase, layer.ffn_norm), 0,
@@ -996,7 +1023,7 @@ priv fn enqueue_forward_body(
     let n_blocks: u32 = 0
 
     for ip in 0..cfg.loop_start {
-        run_layer_gpu(e, ip, ip, mut n_blocks, false, 0)?
+        run_layer_gpu(e, ip, ip, mut n_blocks, false, 0, 0)?
     }
 
     let st_pc = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, s.cur, s.prelude, d_model)
@@ -1040,31 +1067,16 @@ priv fn enqueue_forward_body(
                 cfg.block_count + (pass - 1) * core_len + (ip - cfg.loop_start)
             }
             if pass == 0 {
-                run_layer_gpu(e, slot, ip, mut n_blocks, false, 0)?
+                run_layer_gpu(e, slot, ip, mut n_blocks, false, 0, 0)?
             } else {
                 let lidx = (ip - cfg.loop_start).to_u64()
-                let st_msg = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
-                    ctx,
-                    s.bank,
-                    n_bank,
-                    s.bank_out,
-                    tref_ptr(wbase, e.weights.loop_layers[lidx].msg_query),
-                    4,
-                    d_model,
-                    eps,
-                    s.loop_msgs,
-                    0,
-                    0,
-                    0,
-                )
-                redquill_hip_ffi.runtime.check_status(st_msg, "attn_res_mix_loop_msg")?
-                run_layer_gpu(e, slot, ip, mut n_blocks, true, lidx)?
+                run_layer_gpu(e, slot, ip, mut n_blocks, true, lidx, n_bank)?
             }
         }
     }
 
     for ip in cfg.loop_end..cfg.block_count {
-        run_layer_gpu(e, ip, ip, mut n_blocks, false, 0)?
+        run_layer_gpu(e, ip, ip, mut n_blocks, false, 0, 0)?
     }
 
     if head_mode is .None {

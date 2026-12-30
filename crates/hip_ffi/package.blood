@@ -34,6 +34,7 @@ Package {
             "rq_hip_launch_rmsnorm_weighted"
             "rq_hip_launch_rmsnorm_weighted_3"
             "rq_hip_launch_attn_res_mix"
+            "rq_hip_launch_attn_res_mix_pair"
             "rq_hip_launch_loop_ctrl_1"
             "rq_hip_launch_loop_ctrl_3"
             "rq_hip_launch_gemv"
