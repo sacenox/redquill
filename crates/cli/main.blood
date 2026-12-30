@@ -1,5 +1,10 @@
 namespace redquill
 
+priv const DEFAULT_EOS_TOKEN_ID: u32 = 200006
+priv const DEFAULT_RUN_STEPS: u32 = 64
+priv const DEFAULT_MAX_CTX: u32 = 4096
+priv const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
 priv fn format_gib(bytes: u64) -> str {
     let gib: u64 = 1024 * 1024 * 1024
     let hundredths = (bytes / (gib / 100)) + if (bytes % (gib / 100)) * 2 >= (gib / 100) { 1 } else { 0 }
@@ -16,6 +21,50 @@ priv fn format_mib(bytes: u64) -> str {
     let mib: u64 = 1024 * 1024
     let whole = bytes / mib
     "$whole MiB"
+}
+
+priv fn format_tok_per_s(tokens: u64, elapsed_ns: u64) -> str {
+    if tokens == 0 || elapsed_ns == 0 {
+        return "0.00"
+    }
+    let elapsed_us = elapsed_ns / 1000
+    let hundredths = if elapsed_us > 0 {
+        (tokens * 100_000_000 + elapsed_us / 2) / elapsed_us
+    } else {
+        (tokens * 100_000_000_000 + elapsed_ns / 2) / elapsed_ns
+    }
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn push_escaped_piece(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 || b == 127 {
+            out.push_str("\\x")
+            out.push_byte(HEX_DIGITS[(b >> 4).to_u64()])
+            out.push_byte(HEX_DIGITS[(b & 0x0F).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
 }
 
 priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
@@ -345,8 +394,328 @@ priv fn run_eval_ids(cfg_args: EvalArgs) -> u8 needs { std.os.Libc, std.sys.Fs, 
     write_stdout(text)
 }
 
+priv struct TokenizeArgs {
+    model_path: str
+    text: str
+    parse_special: bool
+}
+
+priv fn parse_tokenize_args(args: [str]) -> Option<TokenizeArgs> {
+    if args.len() < 3 {
+        return .None
+    }
+    let model_path = args[1].clone()
+    let text = args[2].clone()
+    let parse_special = true
+    let i: u64 = 3
+    while i < args.len() {
+        if args[i] == "--no-parse-special" {
+            parse_special = false
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    .Some(TokenizeArgs {
+        model_path
+        text
+        parse_special
+    })
+}
+
+priv fn run_tokenize(cfg_args: TokenizeArgs) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let map = std.os.mmap_ro(cfg_args.model_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap '${cfg_args.model_path}' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let tok_res = try redquill_core.tokenizer.Tokenizer.from_gguf_bytes(map.view_of())
+    map.close() catch {
+        err => {
+            std.sys.Stdio.eprintln("error: munmap '${cfg_args.model_path}' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let tok = match move tok_res {
+        .Ok(t) => t
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: load tokenizer '${cfg_args.model_path}' failed: ${err.describe()}")
+            return 1
+        }
+    }
+
+    let ids = tok.encode(cfg_args.text, cfg_args.parse_special)
+    let out = std.bytes.Bytes.new()
+    out.push_str("count: ${ids.len()}\n")
+    out.push_str("ids: [")
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push_str(", ")
+        }
+        out.push_u64(ids[i].to_u64())
+    }
+    out.push_str("]\n")
+    out.push_str("tokens:\n")
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let piece = tok.decode_token(id) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: decode token $id failed: ${err.describe()}")
+                return 1
+            }
+        }
+        out.push_str("  [$i] $id ")
+        push_escaped_piece(mut out, piece)
+        out.push_byte(10)
+    }
+
+    let text = out.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: UTF-8 formatting failure")
+            return 1
+        }
+    }
+    write_stdout(text)
+}
+
+priv enum PromptMode {
+    Raw
+    Chat { effort: Option<str> }
+}
+
+priv struct RunArgs {
+    model_path: str
+    prompt: str
+    steps: u32
+    max_ctx: u32
+    mode: PromptMode
+}
+
+priv enum RunArgError {
+    Usage
+    EffortRequiresChat
+    InvalidEffort { raw: str }
+}
+
+priv fn parse_run_args(args: [str]) -> RunArgs fails { RunArgError } {
+    if args.len() < 3 {
+        fail RunArgError.Usage
+    }
+    let model_path = args[1].clone()
+    let prompt = args[2].clone()
+    let steps: u32 = DEFAULT_RUN_STEPS
+    let max_ctx: u32 = DEFAULT_MAX_CTX
+    let chat = false
+    let effort: Option<str> = .None
+
+    let i: u64 = 3
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--steps" {
+            if i + 1 >= args.len() { fail RunArgError.Usage }
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let .Some(v) = parsed else { fail RunArgError.Usage }
+            if v > std.u32.MAX.to_u64() { fail RunArgError.Usage }
+            steps = v.to_u32()
+            i += 2
+        } else if flag == "--max-ctx" {
+            if i + 1 >= args.len() { fail RunArgError.Usage }
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let .Some(v) = parsed else { fail RunArgError.Usage }
+            if v == 0 || v > std.u32.MAX.to_u64() { fail RunArgError.Usage }
+            max_ctx = v.to_u32()
+            i += 2
+        } else if flag == "--chat" {
+            chat = true
+            i += 1
+        } else if flag == "--effort" {
+            if i + 1 >= args.len() { fail RunArgError.Usage }
+            let raw = args[i + 1].trim()
+            let parsed: Option<f64> = try std.num.parse_f64(raw)
+            let .Some(val) = parsed else { fail RunArgError.InvalidEffort { raw: raw.clone() } }
+            if !std.f64.is_finite(val) || val < 0.0 {
+                fail RunArgError.InvalidEffort { raw: raw.clone() }
+            }
+            effort = .Some(raw.clone())
+            i += 2
+        } else {
+            fail RunArgError.Usage
+        }
+    }
+
+    let mode: PromptMode = if chat {
+        .Chat { effort }
+    } else {
+        if effort is .Some(_) {
+            fail RunArgError.EffortRequiresChat
+        }
+        .Raw
+    }
+
+    RunArgs {
+        model_path
+        prompt
+        steps
+        max_ctx
+        mode
+    }
+}
+
+priv fn format_prompt(prompt: str, mode: PromptMode) -> str {
+    match mode {
+        .Raw => prompt
+        .Chat { effort } => {
+            let buf = std.bytes.Bytes.new()
+            if effort is .Some(level) {
+                buf.push_str("<|message_system|><|content_text|>Thinking effort level: $level<|end_message|>")
+            }
+            buf.push_str("<|message_user|><|content_text|>$prompt<|end_message|><|message_model|>")
+            buf.into_str_lossy()
+        }
+    }
+}
+
+priv fn stream_token(tok: redquill_core.tokenizer.Tokenizer, id: u32) -> bool needs { std.sys.Stdio } {
+    let piece = tok.decode_token(id) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: decode token $id failed: ${err.describe()}")
+            return false
+        }
+    }
+    write_stdout(piece) == 0
+}
+
+priv fn run_generate(cfg_args: RunArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let map = std.os.mmap_ro(cfg_args.model_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap '${cfg_args.model_path}' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let gguf = redquill_core.gguf.MappedGguf.from_map(move map) catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code }
+            std.sys.Stdio.eprintln("error: munmap '${cfg_args.model_path}' failed (${e.name()}: ${e.message()})")
+            return 1
+        }
+        err => {
+            std.sys.Stdio.eprintln("error: parse '${cfg_args.model_path}' failed: ${err.describe()}")
+            return 1
+        }
+    }
+
+    let tok_res = try redquill_core.tokenizer.Tokenizer.from_gguf_bytes(gguf.bytes())
+    let tok = match move tok_res {
+        .Ok(t) => t
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: load tokenizer '${cfg_args.model_path}' failed: ${err.describe()}")
+            let _ = close_gguf(move gguf, cfg_args.model_path)
+            return 1
+        }
+    }
+
+    let weights_res = try redquill_core.model.Inkling2Weights.from_parsed(gguf.parsed)
+    let weights = match move weights_res {
+        .Ok(w) => w
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: weight table invalid: ${err.describe()}")
+            let _ = close_gguf(move gguf, cfg_args.model_path)
+            return 1
+        }
+    }
+
+    let formatted = format_prompt(cfg_args.prompt, cfg_args.mode)
+    let prompt_ids = tok.encode(formatted, true)
+    let n_prompt = prompt_ids.len()
+    if n_prompt == 0 {
+        std.sys.Stdio.eprintln("error: prompt encoded to 0 tokens; provide non-empty prompt text")
+        let _ = close_gguf(move gguf, cfg_args.model_path)
+        return 1
+    }
+
+    let eos_id: u32 = match tok.eos_token_id {
+        .Some(id) => id
+        .None => DEFAULT_EOS_TOKEN_ID
+    }
+
+    let state = redquill_core.state.InferenceState.new(gguf.parsed.config, cfg_args.max_ctx)
+    let prefill_timer = std.time.Timer.start()
+    let last_logits: Vec<f32> = []
+    for i in 0..n_prompt {
+        let is_last = i + 1 == n_prompt
+        let mode: redquill_core.model.ForwardMode = if is_last { .ComputeLogits } else { .PrefillOnly }
+        let step_res = try redquill_core.model.forward_token(gguf, weights, prompt_ids[i], mode, false, mut state)
+        match move step_res {
+            .Ok(res) => {
+                if is_last {
+                    last_logits = res.logits
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: prefill failed at token $i: ${err.describe()}")
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+    }
+    let prefill_ms = prefill_timer.elapsed_ms()
+
+    let generated: u64 = 0
+    let decode_forwards: u64 = 0
+    let stopped_eos = false
+    let decode_timer = std.time.Timer.start()
+    if cfg_args.steps > 0 {
+        let cur_tok = redquill_core.sampler.greedy_argmax(last_logits.view_of())
+        if cur_tok == eos_id {
+            stopped_eos = true
+        } else {
+            if !stream_token(tok, cur_tok) {
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+            generated += 1
+            let s: u32 = 1
+            while s < cfg_args.steps {
+                let step_res = try redquill_core.model.forward_token(gguf, weights, cur_tok, .ComputeLogits, false, mut state)
+                match move step_res {
+                    .Ok(res) => {
+                        decode_forwards += 1
+                        cur_tok = redquill_core.sampler.greedy_argmax(res.logits.view_of())
+                        if cur_tok == eos_id {
+                            stopped_eos = true
+                            break
+                        }
+                        if !stream_token(tok, cur_tok) {
+                            let _ = close_gguf(move gguf, cfg_args.model_path)
+                            return 1
+                        }
+                        generated += 1
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: decode failed at step $s: ${err.describe()}")
+                        let _ = close_gguf(move gguf, cfg_args.model_path)
+                        return 1
+                    }
+                }
+                s += 1
+            }
+        }
+    }
+    let decode_ns = decode_timer.elapsed_ns()
+    let decode_ms = decode_ns / 1_000_000
+
+    if !close_gguf(move gguf, cfg_args.model_path) {
+        return 1
+    }
+
+    let stop_reason = if stopped_eos { "eos" } else { "steps" }
+    std.sys.Stdio.eprintln("stats: prompt_tokens=$n_prompt | generated_tokens=$generated | prefill_ms=$prefill_ms | decode_ms=$decode_ms | tok/s=${format_tok_per_s(decode_forwards, decode_ns)} | stop=$stop_reason")
+    0
+}
+
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: redquill <inspect <path.gguf> | probe | eval-ids <path.gguf> <id1,id2,...> [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints]>")
+    std.sys.Stdio.eprintln("usage: redquill <inspect <path.gguf> | probe | tokenize <path.gguf> <text> [--no-parse-special] | eval-ids <path.gguf> <id1,id2,...> [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] | run <path.gguf> <prompt> [--steps N] [--max-ctx N] [--chat] [--effort NUM]>")
     2
 }
 
@@ -369,11 +738,31 @@ pub fn main() -> u8 {
             }
             return run_probe()
         }
+        if cmd == "tokenize" {
+            let .Some(tok_cfg) = parse_tokenize_args(args.view_of()) else {
+                return usage()
+            }
+            return run_tokenize(tok_cfg)
+        }
         if cmd == "eval-ids" {
             let .Some(eval_cfg) = parse_eval_args(args.view_of()) else {
                 return usage()
             }
             return run_eval_ids(eval_cfg)
+        }
+        if cmd == "run" {
+            let run_cfg = parse_run_args(args.view_of()) catch {
+                RunArgError.Usage => return usage()
+                RunArgError.EffortRequiresChat => {
+                    std.sys.Stdio.eprintln("error: --effort requires --chat")
+                    return 2
+                }
+                RunArgError.InvalidEffort { raw } => {
+                    std.sys.Stdio.eprintln("error: invalid --effort value '$raw' (expected a non-negative finite number)")
+                    return 2
+                }
+            }
+            return run_generate(run_cfg)
         }
         usage()
     }
