@@ -107,13 +107,251 @@ priv fn run_probe() -> u8 needs { redquill_core.backend.Backend, std.sys.Stdio }
     write_stdout(text)
 }
 
+priv struct EvalArgs {
+    model_path: str
+    token_ids: Vec<u32>
+    steps: u32
+    max_ctx: u32
+    dump_logits_path: Option<str>
+    show_checkpoints: bool
+}
+
+priv fn parse_token_ids(raw: str) -> Option<Vec<u32>> {
+    if raw.is_empty() {
+        return .None
+    }
+    let parts = raw.split(",")
+    let out: Vec<u32> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() {
+        let trimmed = parts[i].trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+        let .Some(v) = parsed else { return .None }
+        if v > std.u32.MAX.to_u64() {
+            return .None
+        }
+        out.push(v.to_u32())
+    }
+    .Some(out)
+}
+
+priv fn parse_eval_args(args: [str]) -> Option<EvalArgs> {
+    if args.len() < 3 {
+        return .None
+    }
+    let model_path = args[1].clone()
+    let .Some(token_ids) = parse_token_ids(args[2]) else { return .None }
+    let steps: u32 = 0
+    let max_ctx: u32 = 4096
+    let dump_logits_path: Option<str> = .None
+    let show_checkpoints = false
+
+    let i: u64 = 3
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--steps" {
+            if i + 1 >= args.len() { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let .Some(v) = parsed else { return .None }
+            if v > std.u32.MAX.to_u64() { return .None }
+            steps = v.to_u32()
+            i += 2
+        } else if flag == "--max-ctx" {
+            if i + 1 >= args.len() { return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1])
+            let .Some(v) = parsed else { return .None }
+            if v == 0 || v > std.u32.MAX.to_u64() { return .None }
+            max_ctx = v.to_u32()
+            i += 2
+        } else if flag == "--dump-logits" {
+            if i + 1 >= args.len() { return .None }
+            dump_logits_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--checkpoints" {
+            show_checkpoints = true
+            i += 1
+        } else {
+            return .None
+        }
+    }
+
+    .Some(EvalArgs {
+        model_path
+        token_ids
+        steps
+        max_ctx
+        dump_logits_path
+        show_checkpoints
+    })
+}
+
+priv fn write_logits_f32(path: str, logits: [f32]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = std.bytes.Bytes.with_capacity(logits.len() * 4)
+    for i in 0..logits.len() {
+        raw.push_u32_le(std.f32.to_bits(logits[i]))
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move raw)) catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("error: failed to write logits to '$p'")
+            return false
+        }
+    }
+    true
+}
+
+priv fn close_gguf(move gguf: redquill_core.gguf.MappedGguf, path: str) -> bool needs { std.sys.Stdio } {
+    gguf.close() catch {
+        err => {
+            std.sys.Stdio.eprintln("error: munmap '$path' failed (${err.name()}: ${err.message()})")
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_eval_ids(cfg_args: EvalArgs) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let map = std.os.mmap_ro(cfg_args.model_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap '${cfg_args.model_path}' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let gguf = redquill_core.gguf.MappedGguf.from_map(move map) catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code }
+            std.sys.Stdio.eprintln("error: munmap '${cfg_args.model_path}' failed (${e.name()}: ${e.message()})")
+            return 1
+        }
+        err => {
+            std.sys.Stdio.eprintln("error: parse '${cfg_args.model_path}' failed: ${err.describe()}")
+            return 1
+        }
+    }
+
+    let weights_res = try redquill_core.model.Inkling2Weights.from_parsed(gguf.parsed)
+    let weights = match move weights_res {
+        .Ok(w) => w
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: weight table invalid: ${err.describe()}")
+            let _ = close_gguf(move gguf, cfg_args.model_path)
+            return 1
+        }
+    }
+
+    let state = redquill_core.state.InferenceState.new(gguf.parsed.config, cfg_args.max_ctx)
+    let timer = std.time.Timer.start()
+    let n_prompt = cfg_args.token_ids.len()
+    let last_logits: Vec<f32> = []
+    let last_checkpoints: Vec<redquill_core.model.Checkpoint> = []
+
+    for i in 0..n_prompt {
+        let is_last = i + 1 == n_prompt
+        let mode: redquill_core.model.ForwardMode = if is_last { .ComputeLogits } else { .PrefillOnly }
+        let rec = is_last && cfg_args.show_checkpoints
+        let step_res = try redquill_core.model.forward_token(gguf, weights, cfg_args.token_ids[i], mode, rec, mut state)
+        match move step_res {
+            .Ok(res) => {
+                if is_last {
+                    last_logits = res.logits
+                    last_checkpoints = res.checkpoints
+                }
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: forward failed at prompt token $i: ${err.describe()}")
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+    }
+    let prefill_ms = timer.elapsed_ms()
+
+    if cfg_args.dump_logits_path is .Some(dump_path) {
+        if !write_logits_f32(dump_path, last_logits.view_of()) {
+            let _ = close_gguf(move gguf, cfg_args.model_path)
+            return 1
+        }
+    }
+
+    let top10 = redquill_core.sampler.top_k(last_logits.view_of(), 10)
+    let next_id = redquill_core.sampler.greedy_argmax(last_logits.view_of())
+
+    let generated: Vec<u32> = []
+    let decode_timer = std.time.Timer.start()
+    if cfg_args.steps > 0 {
+        let cur_tok = next_id
+        generated.push(cur_tok)
+        for s in 1..cfg_args.steps {
+            let step_res = try redquill_core.model.forward_token(gguf, weights, cur_tok, .ComputeLogits, false, mut state)
+            match move step_res {
+                .Ok(res) => {
+                    cur_tok = redquill_core.sampler.greedy_argmax(res.logits.view_of())
+                    generated.push(cur_tok)
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: decode failed at step $s: ${err.describe()}")
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+        }
+    }
+    let decode_ms = decode_timer.elapsed_ms()
+
+    if !close_gguf(move gguf, cfg_args.model_path) {
+        return 1
+    }
+
+    let total_tokens = n_prompt + if cfg_args.steps > 0 { (cfg_args.steps - 1).to_u64() } else { 0 }
+    let total_ms = prefill_ms + decode_ms
+    let ms_per_tok = if total_tokens > 0 { total_ms.to_f64() / total_tokens.to_f64() } else { 0.0 }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("backend: cpu | threads=${std.tasks.Tasks.width()} | prompt_tokens=$n_prompt | prefill_ms=$prefill_ms | decode_ms=$decode_ms | ms_per_tok=$ms_per_tok\n")
+
+    if cfg_args.show_checkpoints {
+        out.push_str("checkpoints:\n")
+        for i in 0..last_checkpoints.len() {
+            let cp = last_checkpoints[i]
+            out.push_str("  ${cp.name}: sum=${cp.sum} first3=[${cp.first3[0]}, ${cp.first3[1]}, ${cp.first3[2]}] last3=[${cp.last3[0]}, ${cp.last3[1]}, ${cp.last3[2]}]\n")
+        }
+    }
+
+    out.push_str("top10:\n")
+    for i in 0..top10.len() {
+        let rank = i + 1
+        out.push_str("  #$rank id=${top10[i].id} logit=${top10[i].logit}\n")
+    }
+    out.push_str("next_token_id: $next_id\n")
+
+    if generated.len() > 0 {
+        out.push_str("generated_ids: ")
+        for i in 0..generated.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            out.push_u64(generated[i].to_u64())
+        }
+        out.push_str("\n")
+    }
+
+    let text = out.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: UTF-8 formatting failure")
+            return 1
+        }
+    }
+    write_stdout(text)
+}
+
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: redquill <inspect <path.gguf> | probe>")
+    std.sys.Stdio.eprintln("usage: redquill <inspect <path.gguf> | probe | eval-ids <path.gguf> <id1,id2,...> [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints]>")
     2
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, redquill_hip_ffi.HipRaw, redquill_hip_ffi.HipBackend } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, redquill_hip_ffi.HipRaw, redquill_hip_ffi.HipBackend } {
         let args = std.os.args()
         if args.len() == 0 {
             return usage()
@@ -130,6 +368,12 @@ pub fn main() -> u8 {
                 return usage()
             }
             return run_probe()
+        }
+        if cmd == "eval-ids" {
+            let .Some(eval_cfg) = parse_eval_args(args.view_of()) else {
+                return usage()
+            }
+            return run_eval_ids(eval_cfg)
         }
         usage()
     }
