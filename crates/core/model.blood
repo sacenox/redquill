@@ -1,0 +1,833 @@
+namespace redquill_core.model
+
+@derive(Copy, Eq)
+pub enum AttnKindWeights {
+    Swa {
+        attn_norm: redquill_core.gguf.TensorRef
+    }
+    Full {
+        attn_q_inp_norm: redquill_core.gguf.TensorRef
+        attn_k_inp_norm: redquill_core.gguf.TensorRef
+        attn_v_inp_norm: redquill_core.gguf.TensorRef
+        attn_k_conv_proj: redquill_core.gguf.TensorRef
+        attn_v_conv_proj: redquill_core.gguf.TensorRef
+    }
+}
+
+pub struct LayerWeights {
+    pub wq: redquill_core.gguf.TensorRef
+    pub wk: redquill_core.gguf.TensorRef
+    pub wv: redquill_core.gguf.TensorRef
+    pub wo: redquill_core.gguf.TensorRef
+    pub wgate: redquill_core.gguf.TensorRef
+    pub q_clip: redquill_core.gguf.TensorRef
+    pub sink_proj: redquill_core.gguf.TensorRef
+    pub rel: redquill_core.gguf.TensorRef
+    pub rel_bias: redquill_core.gguf.TensorRef
+    pub rel_clip: redquill_core.gguf.TensorRef
+    pub k_conv: redquill_core.gguf.TensorRef
+    pub v_conv: redquill_core.gguf.TensorRef
+    pub attn_post_conv: redquill_core.gguf.TensorRef
+    pub ffn_post_conv: redquill_core.gguf.TensorRef
+    pub kind: AttnKindWeights
+    pub attn_res_query: Option<redquill_core.gguf.TensorRef>
+    pub ffn_res_query: redquill_core.gguf.TensorRef
+    pub ffn_norm: redquill_core.gguf.TensorRef
+    pub ffn_gate_inp: redquill_core.gguf.TensorRef
+    pub exp_probs_b: redquill_core.gguf.TensorRef
+    pub ffn_gate_up_exps: redquill_core.gguf.TensorRef
+    pub ffn_gate_up_scale: Option<redquill_core.gguf.TensorRef>
+    pub ffn_down_exps: redquill_core.gguf.TensorRef
+    pub ffn_down_scale: Option<redquill_core.gguf.TensorRef>
+}
+
+pub struct LoopCtrlWeights {
+    pub down: redquill_core.gguf.TensorRef
+    pub gain: redquill_core.gguf.TensorRef
+    pub forget: redquill_core.gguf.TensorRef
+}
+
+pub struct LoopLayerWeights {
+    pub msg_query: redquill_core.gguf.TensorRef
+    pub ctrls: [LoopCtrlWeights; 4]
+}
+
+pub struct Inkling2Weights {
+    pub token_embd: redquill_core.gguf.TensorRef
+    pub token_embd_norm: redquill_core.gguf.TensorRef
+    pub output: redquill_core.gguf.TensorRef
+    pub output_norm: redquill_core.gguf.TensorRef
+    pub output_res_query: redquill_core.gguf.TensorRef
+    pub layers: Vec<LayerWeights>
+    pub loop_layers: Vec<LoopLayerWeights>
+}
+
+@derive(Copy, Eq)
+pub enum ForwardMode {
+    PrefillOnly
+    ComputeLogits
+}
+
+pub struct Checkpoint {
+    pub name: str
+    pub sum: f64
+    pub first3: [f32; 3]
+    pub last3: [f32; 3]
+}
+
+pub struct ForwardResult {
+    pub logits: Vec<f32>
+    pub checkpoints: Vec<Checkpoint>
+}
+
+@derive(Copy, Eq)
+pub enum ModelError {
+    TokenOutOfRange { token_id: u32, vocab_size: u32 }
+    ContextFull { pos: u32, max_ctx: u32 }
+}
+
+pub fn ModelError.describe(e: ModelError) -> str {
+    match e {
+        .TokenOutOfRange { token_id, vocab_size } => "token id $token_id out of range (vocab_size=$vocab_size)"
+        .ContextFull { pos, max_ctx } => "context position $pos exceeds max_ctx $max_ctx"
+    }
+}
+
+priv fn load_ctrl(
+    p: redquill_core.gguf.ParsedGguf,
+    ip: u32,
+    tag: str,
+    d_model: u64,
+    gate_rank: u64,
+) -> LoopCtrlWeights fails { redquill_core.gguf.GgufError } {
+    let d_down: [u64; 2] = [2 * d_model, gate_rank]
+    let d_up: [u64; 2] = [gate_rank, d_model]
+    LoopCtrlWeights {
+        down: p.tensor_ref_typed("blk.$ip.loop_${tag}_ctrl_down.weight", .F32, d_down)?
+        gain: p.tensor_ref_typed("blk.$ip.loop_${tag}_ctrl_gain.weight", .F32, d_up)?
+        forget: p.tensor_ref_typed("blk.$ip.loop_${tag}_ctrl_forget.weight", .F32, d_up)?
+    }
+}
+
+pub fn Inkling2Weights.from_parsed(
+    p: redquill_core.gguf.ParsedGguf,
+) -> Inkling2Weights fails { redquill_core.gguf.GgufError } {
+    let c = p.config
+    let d_model = c.embedding_length.to_u64()
+    let vocab_padded = c.vocab_size.to_u64()
+    let n_head = c.head_count.to_u64()
+    let n_head_kv = c.head_count_kv.to_u64()
+    let d_h = c.key_length.to_u64()
+    let q_dim = n_head * d_h
+    let kv_dim = n_head_kv * d_h
+    let d_rel = c.relative_length.to_u64()
+    let l_cache = c.shortconv_l_cache.to_u64()
+    let n_exp = c.expert_count.to_u64()
+    let d_ff_exp = c.expert_feed_forward_length.to_u64()
+    let gate_rank = c.loop_gate_rank.to_u64()
+
+    let d1_model: [u64; 1] = [d_model]
+    let d2_embd: [u64; 2] = [d_model, vocab_padded]
+    let d2_q: [u64; 2] = [d_model, q_dim]
+    let d2_kv: [u64; 2] = [d_model, kv_dim]
+    let d2_o: [u64; 2] = [q_dim, d_model]
+    let d2_qclip: [u64; 2] = [d_h, n_head]
+    let d2_sink: [u64; 2] = [d_model, n_head]
+    let d2_rel: [u64; 2] = [d_model, d_rel * n_head]
+    let d2_relclip: [u64; 2] = [d_rel, n_head]
+    let d2_kv_conv: [u64; 2] = [l_cache, kv_dim]
+    let d2_post_conv: [u64; 2] = [l_cache, d_model]
+    let d2_conv_proj: [u64; 2] = [d_model, l_cache * n_head_kv]
+    let d2_res3: [u64; 2] = [d_model, 3]
+    let d2_router: [u64; 2] = [d_model, n_exp]
+    let d1_exp: [u64; 1] = [n_exp]
+    let d3_gu: [u64; 3] = [d_model, 2 * d_ff_exp, n_exp]
+    let d3_down: [u64; 3] = [d_ff_exp, d_model, n_exp]
+    let d2_msg: [u64; 2] = [d_model, 4]
+
+    let token_embd = p.tensor_ref("token_embd.weight", d2_embd)?
+    let token_embd_norm = p.tensor_ref_typed("token_embd_norm.weight", .F32, d1_model)?
+    let output = p.tensor_ref("output.weight", d2_embd)?
+    let output_norm = p.tensor_ref_typed("output_norm.weight", .F32, d1_model)?
+    let output_res_query = p.tensor_ref_typed("output_res_query.weight", .F32, d1_model)?
+
+    let layers: Vec<LayerWeights> = Vec.with_capacity(c.block_count.to_u64())
+    for i in 0..c.block_count {
+        let is_swa = c.sliding_window_pattern[i.to_u64()]
+        let extent = if is_swa { c.sliding_window.to_u64() } else { c.relative_extent.to_u64() }
+        let d2_relbias: [u64; 2] = [d_rel, extent]
+
+        let kind = if is_swa {
+            AttnKindWeights.Swa {
+                attn_norm: p.tensor_ref_typed("blk.$i.attn_norm.weight", .F32, d1_model)?
+            }
+        } else {
+            AttnKindWeights.Full {
+                attn_q_inp_norm: p.tensor_ref_typed("blk.$i.attn_q_inp_norm.weight", .F32, d1_model)?
+                attn_k_inp_norm: p.tensor_ref_typed("blk.$i.attn_k_inp_norm.weight", .F32, d1_model)?
+                attn_v_inp_norm: p.tensor_ref_typed("blk.$i.attn_v_inp_norm.weight", .F32, d1_model)?
+                attn_k_conv_proj: p.tensor_ref("blk.$i.attn_k_conv_proj.weight", d2_conv_proj)?
+                attn_v_conv_proj: p.tensor_ref("blk.$i.attn_v_conv_proj.weight", d2_conv_proj)?
+            }
+        }
+
+        let attn_res_query: Option<redquill_core.gguf.TensorRef> = if i == 0 {
+            .None
+        } else if is_swa {
+            .Some(p.tensor_ref_typed("blk.$i.attn_res_query.weight", .F32, d1_model)?)
+        } else {
+            .Some(p.tensor_ref_typed("blk.$i.attn_res_query.weight", .F32, d2_res3)?)
+        }
+
+        layers.push(LayerWeights {
+            wq: p.tensor_ref("blk.$i.attn_q.weight", d2_q)?
+            wk: p.tensor_ref("blk.$i.attn_k.weight", d2_kv)?
+            wv: p.tensor_ref("blk.$i.attn_v.weight", d2_kv)?
+            wo: p.tensor_ref("blk.$i.attn_output.weight", d2_o)?
+            wgate: p.tensor_ref("blk.$i.attn_gate.weight", d2_q)?
+            q_clip: p.tensor_ref_typed("blk.$i.attn_q_clip.weight", .F32, d2_qclip)?
+            sink_proj: p.tensor_ref("blk.$i.attn_sink_proj.weight", d2_sink)?
+            rel: p.tensor_ref("blk.$i.attn_rel.weight", d2_rel)?
+            rel_bias: p.tensor_ref_typed("blk.$i.attn_rel_bias.weight", .F32, d2_relbias)?
+            rel_clip: p.tensor_ref_typed("blk.$i.attn_rel_clip.weight", .F32, d2_relclip)?
+            k_conv: p.tensor_ref_typed("blk.$i.attn_k_conv.weight", .F32, d2_kv_conv)?
+            v_conv: p.tensor_ref_typed("blk.$i.attn_v_conv.weight", .F32, d2_kv_conv)?
+            attn_post_conv: p.tensor_ref_typed("blk.$i.attn_post_conv.weight", .F32, d2_post_conv)?
+            ffn_post_conv: p.tensor_ref_typed("blk.$i.ffn_post_conv.weight", .F32, d2_post_conv)?
+            kind
+            attn_res_query
+            ffn_res_query: p.tensor_ref_typed("blk.$i.ffn_res_query.weight", .F32, d1_model)?
+            ffn_norm: p.tensor_ref_typed("blk.$i.ffn_norm.weight", .F32, d1_model)?
+            ffn_gate_inp: p.tensor_ref("blk.$i.ffn_gate_inp.weight", d2_router)?
+            exp_probs_b: p.tensor_ref_typed("blk.$i.exp_probs_b.bias", .F32, d1_exp)?
+            ffn_gate_up_exps: p.tensor_ref("blk.$i.ffn_gate_up_exps.weight", d3_gu)?
+            ffn_gate_up_scale: p.try_tensor_ref_typed("blk.$i.ffn_gate_up_exps.scale", .F32, d1_exp)?
+            ffn_down_exps: p.tensor_ref("blk.$i.ffn_down_exps.weight", d3_down)?
+            ffn_down_scale: p.try_tensor_ref_typed("blk.$i.ffn_down_exps.scale", .F32, d1_exp)?
+        })
+    }
+
+    let core_len = (c.loop_end - c.loop_start).to_u64()
+    let loop_layers: Vec<LoopLayerWeights> = Vec.with_capacity(core_len)
+    for ip in c.loop_start..c.loop_end {
+        let msg_query = p.tensor_ref_typed("blk.$ip.loop_msg_query.weight", .F32, d2_msg)?
+        let cq = load_ctrl(p, ip, "q", d_model, gate_rank)?
+        let ck = load_ctrl(p, ip, "k", d_model, gate_rank)?
+        let cv = load_ctrl(p, ip, "v", d_model, gate_rank)?
+        let cf = load_ctrl(p, ip, "ffn", d_model, gate_rank)?
+        loop_layers.push(LoopLayerWeights {
+            msg_query
+            ctrls: [cq, ck, cv, cf]
+        })
+    }
+
+    Inkling2Weights {
+        token_embd
+        token_embd_norm
+        output
+        output_norm
+        output_res_query
+        layers
+        loop_layers
+    }
+}
+
+priv fn make_checkpoint(name: str, data: [f32]) -> Checkpoint {
+    let n = data.len()
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum += data[i].to_f64()
+    }
+    let first3: [f32; 3] = [
+        if n > 0 { data[0] } else { 0.0 },
+        if n > 1 { data[1] } else { 0.0 },
+        if n > 2 { data[2] } else { 0.0 },
+    ]
+    let last3: [f32; 3] = [
+        if n >= 3 { data[n - 3] } else { 0.0 },
+        if n >= 2 { data[n - 2] } else { 0.0 },
+        if n >= 1 { data[n - 1] } else { 0.0 },
+    ]
+    Checkpoint { name: name.clone(), sum, first3, last3 }
+}
+
+priv fn is_checkpoint_slot(slot: u32) -> bool {
+    slot == 0 || slot == 5 || slot == 6 || slot == 17 || slot == 18 || slot == 23 || slot == 24 || slot == 35 || slot == 36 || slot == 47
+}
+
+priv fn slice_tref(bytes: [u8], tref: redquill_core.gguf.TensorRef) -> [u8] from { bytes } {
+    bytes[tref.start..tref.end]
+}
+
+@overflow(wrap)
+priv fn vec_add(a: [f32], b: [f32], mut out: [f32]) {
+    for i in 0..a.len() {
+        out[i] = a[i] + b[i]
+    }
+}
+
+@overflow(wrap)
+priv fn scale_in_place(mut x: [f32], s: f32) {
+    for i in 0..x.len() {
+        x[i] = x[i] * s
+    }
+}
+
+@overflow(wrap)
+priv fn copy_slice(src: [f32], mut dst: [f32]) {
+    for i in 0..src.len() {
+        dst[i] = src[i]
+    }
+}
+
+priv fn run_layer(
+    cfg: redquill_core.gguf.Inkling2Config,
+    weights: Inkling2Weights,
+    file_bytes: [u8],
+    slot: u32,
+    ip: u32,
+    pos: u32,
+    tau: f32,
+    cur: [f32],
+    mut blocks: Vec<Vec<f32>>,
+    loop_msgs: Option<[f32]>,
+    loop_idx: Option<u64>,
+    mut state: redquill_core.state.InferenceState,
+    record_checkpoints: bool,
+    mut checkpoints: Vec<Checkpoint>,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let layer = weights.layers[ip.to_u64()]
+    let d_model = cfg.embedding_length.to_u64()
+    let n_head = cfg.head_count.to_u64()
+    let n_head_kv = cfg.head_count_kv.to_u64()
+    let d_h = cfg.key_length.to_u64()
+    let q_dim = n_head * d_h
+    let kv_dim = n_head_kv * d_h
+    let d_rel = cfg.relative_length.to_u64()
+    let eps = cfg.rms_norm_eps
+    let is_swa = cfg.sliding_window_pattern[ip.to_u64()]
+
+    let inp_sa = cur.to_vec()
+
+    let inp_q: Vec<f32> = Vec.filled(d_model, 0.0)
+    let inp_k: Vec<f32> = Vec.filled(d_model, 0.0)
+    let inp_v: Vec<f32> = Vec.filled(d_model, 0.0)
+
+    if layer.attn_res_query is .Some(qref) {
+        if is_swa {
+            redquill_core.ops.attn_res_mix(
+                blocks.view_of(),
+                cur,
+                slice_tref(file_bytes, qref),
+                1,
+                eps,
+                mut inp_q.slice_mut(0, d_model),
+            )
+            copy_slice(inp_q.view_of(), mut inp_k.slice_mut(0, d_model))
+            copy_slice(inp_q.view_of(), mut inp_v.slice_mut(0, d_model))
+        } else {
+            let mixed: Vec<f32> = Vec.filled(3 * d_model, 0.0)
+            redquill_core.ops.attn_res_mix(
+                blocks.view_of(),
+                cur,
+                slice_tref(file_bytes, qref),
+                3,
+                eps,
+                mut mixed.slice_mut(0, 3 * d_model),
+            )
+            copy_slice(mixed.view_of()[0..d_model], mut inp_q.slice_mut(0, d_model))
+            copy_slice(mixed.view_of()[d_model..2 * d_model], mut inp_k.slice_mut(0, d_model))
+            copy_slice(mixed.view_of()[2 * d_model..3 * d_model], mut inp_v.slice_mut(0, d_model))
+        }
+    } else {
+        copy_slice(cur, mut inp_q.slice_mut(0, d_model))
+        copy_slice(cur, mut inp_k.slice_mut(0, d_model))
+        copy_slice(cur, mut inp_v.slice_mut(0, d_model))
+    }
+
+    let has_loop = loop_msgs.is_some()
+    if loop_msgs is .Some(msgs) {
+        if loop_idx is .Some(lidx) {
+            let tmp: Vec<f32> = Vec.filled(d_model, 0.0)
+            let gate_rank = cfg.loop_gate_rank.to_u64()
+
+            redquill_core.ops.loop_control(
+                inp_q.view_of(),
+                msgs[0..d_model],
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[0].down),
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[0].gain),
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[0].forget),
+                gate_rank,
+                eps,
+                mut tmp.slice_mut(0, d_model),
+            )
+            copy_slice(tmp.view_of(), mut inp_q.slice_mut(0, d_model))
+
+            redquill_core.ops.loop_control(
+                inp_k.view_of(),
+                msgs[d_model..2 * d_model],
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[1].down),
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[1].gain),
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[1].forget),
+                gate_rank,
+                eps,
+                mut tmp.slice_mut(0, d_model),
+            )
+            copy_slice(tmp.view_of(), mut inp_k.slice_mut(0, d_model))
+
+            redquill_core.ops.loop_control(
+                inp_v.view_of(),
+                msgs[2 * d_model..3 * d_model],
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[2].down),
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[2].gain),
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[2].forget),
+                gate_rank,
+                eps,
+                mut tmp.slice_mut(0, d_model),
+            )
+            copy_slice(tmp.view_of(), mut inp_v.slice_mut(0, d_model))
+        }
+    }
+
+    let x_q: Vec<f32> = Vec.filled(d_model, 0.0)
+    let x_k: Vec<f32> = Vec.filled(d_model, 0.0)
+    let x_v: Vec<f32> = Vec.filled(d_model, 0.0)
+
+    match layer.kind {
+        .Swa { attn_norm } => {
+            let nw = slice_tref(file_bytes, attn_norm)
+            redquill_core.ops.rms_norm_weighted(inp_q.view_of(), nw, eps, mut x_q.slice_mut(0, d_model))
+            if has_loop {
+                redquill_core.ops.rms_norm_weighted(inp_k.view_of(), nw, eps, mut x_k.slice_mut(0, d_model))
+                redquill_core.ops.rms_norm_weighted(inp_v.view_of(), nw, eps, mut x_v.slice_mut(0, d_model))
+            } else {
+                copy_slice(x_q.view_of(), mut x_k.slice_mut(0, d_model))
+                copy_slice(x_q.view_of(), mut x_v.slice_mut(0, d_model))
+            }
+        }
+        .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
+            redquill_core.ops.rms_norm_weighted(inp_q.view_of(), slice_tref(file_bytes, attn_q_inp_norm), eps, mut x_q.slice_mut(0, d_model))
+            redquill_core.ops.rms_norm_weighted(inp_k.view_of(), slice_tref(file_bytes, attn_k_inp_norm), eps, mut x_k.slice_mut(0, d_model))
+            redquill_core.ops.rms_norm_weighted(inp_v.view_of(), slice_tref(file_bytes, attn_v_inp_norm), eps, mut x_v.slice_mut(0, d_model))
+        }
+    }
+
+    let q_cur: Vec<f32> = Vec.filled(q_dim, 0.0)
+    let k_raw: Vec<f32> = Vec.filled(kv_dim, 0.0)
+    let v_raw: Vec<f32> = Vec.filled(kv_dim, 0.0)
+    let r_cur: Vec<f32> = Vec.filled(d_rel * n_head, 0.0)
+
+    redquill_core.dequant.gemv(layer.wq.dtype, slice_tref(file_bytes, layer.wq), d_model, x_q.view_of(), mut q_cur.slice_mut(0, q_dim), 1.0)
+    redquill_core.dequant.gemv(layer.wk.dtype, slice_tref(file_bytes, layer.wk), d_model, x_k.view_of(), mut k_raw.slice_mut(0, kv_dim), 1.0)
+    redquill_core.dequant.gemv(layer.wv.dtype, slice_tref(file_bytes, layer.wv), d_model, x_v.view_of(), mut v_raw.slice_mut(0, kv_dim), 1.0)
+    redquill_core.dequant.gemv(layer.rel.dtype, slice_tref(file_bytes, layer.rel), d_model, x_q.view_of(), mut r_cur.slice_mut(0, d_rel * n_head), 1.0)
+
+    let k_cur: Vec<f32> = Vec.filled(kv_dim, 0.0)
+    let v_cur: Vec<f32> = Vec.filled(kv_dim, 0.0)
+    let s_idx = slot.to_u64()
+    let k_state_len = state.conv_slots[s_idx].k_state.len()
+    let v_state_len = state.conv_slots[s_idx].v_state.len()
+
+    match layer.kind {
+        .Swa { .. } => {
+            redquill_core.ops.short_conv_static(
+                k_raw.view_of(),
+                slice_tref(file_bytes, layer.k_conv),
+                mut state.conv_slots[s_idx].k_state.slice_mut(0, k_state_len),
+                mut k_cur.slice_mut(0, kv_dim),
+            )
+            redquill_core.ops.short_conv_static(
+                v_raw.view_of(),
+                slice_tref(file_bytes, layer.v_conv),
+                mut state.conv_slots[s_idx].v_state.slice_mut(0, v_state_len),
+                mut v_cur.slice_mut(0, kv_dim),
+            )
+        }
+        .Full { attn_k_conv_proj, attn_v_conv_proj, .. } => {
+            let dyn_len = cfg.shortconv_l_cache.to_u64() * n_head_kv
+            let k_dyn: Vec<f32> = Vec.filled(dyn_len, 0.0)
+            let v_dyn: Vec<f32> = Vec.filled(dyn_len, 0.0)
+            redquill_core.dequant.gemv(attn_k_conv_proj.dtype, slice_tref(file_bytes, attn_k_conv_proj), d_model, x_k.view_of(), mut k_dyn.slice_mut(0, dyn_len), 1.0)
+            redquill_core.dequant.gemv(attn_v_conv_proj.dtype, slice_tref(file_bytes, attn_v_conv_proj), d_model, x_v.view_of(), mut v_dyn.slice_mut(0, dyn_len), 1.0)
+            redquill_core.ops.short_conv_dynamic(
+                k_raw.view_of(),
+                slice_tref(file_bytes, layer.k_conv),
+                k_dyn.view_of(),
+                n_head_kv,
+                mut state.conv_slots[s_idx].k_state.slice_mut(0, k_state_len),
+                mut k_cur.slice_mut(0, kv_dim),
+            )
+            redquill_core.ops.short_conv_dynamic(
+                v_raw.view_of(),
+                slice_tref(file_bytes, layer.v_conv),
+                v_dyn.view_of(),
+                n_head_kv,
+                mut state.conv_slots[s_idx].v_state.slice_mut(0, v_state_len),
+                mut v_cur.slice_mut(0, kv_dim),
+            )
+        }
+    }
+
+    redquill_core.ops.per_head_l2_clip_scaled(
+        mut q_cur.slice_mut(0, q_dim),
+        slice_tref(file_bytes, layer.q_clip),
+        d_h,
+        n_head,
+        cfg.qk_clip,
+    )
+    redquill_core.ops.per_head_l2_clip(mut k_cur.slice_mut(0, kv_dim), d_h, n_head_kv, cfg.qk_clip)
+    redquill_core.ops.per_head_rms_norm_no_weight(mut v_cur.slice_mut(0, kv_dim), d_h, n_head_kv, eps)
+    redquill_core.ops.per_head_l2_clip_scaled(
+        mut r_cur.slice_mut(0, d_rel * n_head),
+        slice_tref(file_bytes, layer.rel_clip),
+        d_rel,
+        n_head,
+        cfg.relative_clip,
+    )
+
+    if !is_swa && tau != 1.0 {
+        scale_in_place(mut q_cur.slice_mut(0, q_dim), tau)
+        scale_in_place(mut r_cur.slice_mut(0, d_rel * n_head), tau)
+    }
+
+    if record_checkpoints && slot == 0 {
+        checkpoints.push(make_checkpoint("Qcur-0", q_cur.view_of()))
+        checkpoints.push(make_checkpoint("Kcur-0", k_cur.view_of()))
+        checkpoints.push(make_checkpoint("Vcur-0", v_cur.view_of()))
+    }
+
+    let sinks: Vec<f32> = Vec.filled(n_head, 0.0)
+    redquill_core.dequant.gemv(layer.sink_proj.dtype, slice_tref(file_bytes, layer.sink_proj), d_model, x_q.view_of(), mut sinks.slice_mut(0, n_head), 1.0)
+
+    state.kv_slots[s_idx].write(pos, k_cur.view_of(), v_cur.view_of())
+
+    let slot_indices: Vec<u64> = []
+    let dists: Vec<u64> = []
+    state.kv_slots[s_idx].gather_attend(pos, state.sliding_window, mut slot_indices, mut dists)
+
+    let rel_extent = if is_swa { cfg.sliding_window.to_u64() } else { cfg.relative_extent.to_u64() }
+    let attn_o: Vec<f32> = Vec.filled(q_dim, 0.0)
+    redquill_core.ops.gqa_attention(
+        q_cur.view_of(),
+        r_cur.view_of(),
+        sinks.view_of(),
+        slice_tref(file_bytes, layer.rel_bias),
+        rel_extent,
+        state.kv_slots[s_idx].k_cache.view_of(),
+        state.kv_slots[s_idx].v_cache.view_of(),
+        slot_indices.view_of(),
+        dists.view_of(),
+        n_head,
+        n_head_kv,
+        d_h,
+        d_rel,
+        mut attn_o.slice_mut(0, q_dim),
+    )
+
+    if record_checkpoints && slot == 0 {
+        checkpoints.push(make_checkpoint("kqv_out-0", attn_o.view_of()))
+    }
+
+    let gate_vec: Vec<f32> = Vec.filled(q_dim, 0.0)
+    redquill_core.dequant.gemv(layer.wgate.dtype, slice_tref(file_bytes, layer.wgate), d_model, x_q.view_of(), mut gate_vec.slice_mut(0, q_dim), 1.0)
+    for i in 0..q_dim {
+        attn_o[i] = attn_o[i] * redquill_core.ops.sigmoid(gate_vec[i])
+    }
+
+    let wo_out: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.dequant.gemv(layer.wo.dtype, slice_tref(file_bytes, layer.wo), q_dim, attn_o.view_of(), mut wo_out.slice_mut(0, d_model), 1.0)
+
+    let attn_out: Vec<f32> = Vec.filled(d_model, 0.0)
+    let ap_len = state.conv_slots[s_idx].attn_post_state.len()
+    redquill_core.ops.short_conv_static(
+        wo_out.view_of(),
+        slice_tref(file_bytes, layer.attn_post_conv),
+        mut state.conv_slots[s_idx].attn_post_state.slice_mut(0, ap_len),
+        mut attn_out.slice_mut(0, d_model),
+    )
+
+    let ffn_inp: Vec<f32> = Vec.filled(d_model, 0.0)
+    if ip % cfg.attn_res_block_size == 0 {
+        blocks.push(move inp_sa)
+        copy_slice(attn_out.view_of(), mut ffn_inp.slice_mut(0, d_model))
+    } else {
+        vec_add(inp_sa.view_of(), attn_out.view_of(), mut ffn_inp.slice_mut(0, d_model))
+    }
+
+    if record_checkpoints && slot == 0 {
+        checkpoints.push(make_checkpoint("ffn_inp-0", ffn_inp.view_of()))
+    }
+
+    let moe_mix: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.ops.attn_res_mix(
+        blocks.view_of(),
+        ffn_inp.view_of(),
+        slice_tref(file_bytes, layer.ffn_res_query),
+        1,
+        eps,
+        mut moe_mix.slice_mut(0, d_model),
+    )
+
+    if loop_msgs is .Some(msgs) {
+        if loop_idx is .Some(lidx) {
+            let tmp: Vec<f32> = Vec.filled(d_model, 0.0)
+            redquill_core.ops.loop_control(
+                moe_mix.view_of(),
+                msgs[3 * d_model..4 * d_model],
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[3].down),
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[3].gain),
+                slice_tref(file_bytes, weights.loop_layers[lidx].ctrls[3].forget),
+                cfg.loop_gate_rank.to_u64(),
+                eps,
+                mut tmp.slice_mut(0, d_model),
+            )
+            copy_slice(tmp.view_of(), mut moe_mix.slice_mut(0, d_model))
+        }
+    }
+
+    let moe_in: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.ops.rms_norm_weighted(moe_mix.view_of(), slice_tref(file_bytes, layer.ffn_norm), eps, mut moe_in.slice_mut(0, d_model))
+
+    let n_exp = cfg.expert_count.to_u64()
+    let router_logits: Vec<f32> = Vec.filled(n_exp, 0.0)
+    redquill_core.dequant.gemv(layer.ffn_gate_inp.dtype, slice_tref(file_bytes, layer.ffn_gate_inp), d_model, moe_in.view_of(), mut router_logits.slice_mut(0, n_exp), 1.0)
+
+    let sel = redquill_core.ops.moe_route(
+        router_logits.view_of(),
+        slice_tref(file_bytes, layer.exp_probs_b),
+        cfg.expert_used_count.to_u64(),
+        cfg.expert_weights_scale,
+    )
+
+    let d_ff_exp = cfg.expert_feed_forward_length.to_u64()
+    let gu_all = slice_tref(file_bytes, layer.ffn_gate_up_exps)
+    let gu_stride = gu_all.len() / n_exp
+    let down_all = slice_tref(file_bytes, layer.ffn_down_exps)
+    let down_stride = down_all.len() / n_exp
+
+    let moe_sum: Vec<f32> = Vec.filled(d_model, 0.0)
+    let gate_up: Vec<f32> = Vec.filled(2 * d_ff_exp, 0.0)
+    let hidden: Vec<f32> = Vec.filled(d_ff_exp, 0.0)
+
+    for k in 0..sel.ids.len() {
+        let e = sel.ids[k]
+        let gu_scale: f32 = if layer.ffn_gate_up_scale is .Some(sref) {
+            redquill_core.dequant.read_f32(slice_tref(file_bytes, sref), e)
+        } else {
+            1.0
+        }
+        let gu_off = e * gu_stride
+        redquill_core.dequant.gemv(
+            layer.ffn_gate_up_exps.dtype,
+            gu_all[gu_off..gu_off + gu_stride],
+            d_model,
+            moe_in.view_of(),
+            mut gate_up.slice_mut(0, 2 * d_ff_exp),
+            gu_scale,
+        )
+        redquill_core.ops.situ_gate_up(
+            gate_up.view_of(),
+            d_ff_exp,
+            cfg.situ_beta,
+            cfg.situ_linear_beta,
+            mut hidden.slice_mut(0, d_ff_exp),
+        )
+        let down_scale: f32 = if layer.ffn_down_scale is .Some(sref) {
+            redquill_core.dequant.read_f32(slice_tref(file_bytes, sref), e)
+        } else {
+            1.0
+        }
+        let down_off = e * down_stride
+        redquill_core.dequant.gemv_add(
+            layer.ffn_down_exps.dtype,
+            down_all[down_off..down_off + down_stride],
+            d_ff_exp,
+            hidden.view_of(),
+            mut moe_sum.slice_mut(0, d_model),
+            down_scale * sel.weights[k],
+        )
+    }
+
+    let ffn_out: Vec<f32> = Vec.filled(d_model, 0.0)
+    let fp_len = state.conv_slots[s_idx].ffn_post_state.len()
+    redquill_core.ops.short_conv_static(
+        moe_sum.view_of(),
+        slice_tref(file_bytes, layer.ffn_post_conv),
+        mut state.conv_slots[s_idx].ffn_post_state.slice_mut(0, fp_len),
+        mut ffn_out.slice_mut(0, d_model),
+    )
+
+    if record_checkpoints && slot == 0 {
+        checkpoints.push(make_checkpoint("ffn_out-0", ffn_out.view_of()))
+    }
+
+    let l_out: Vec<f32> = Vec.filled(d_model, 0.0)
+    vec_add(ffn_inp.view_of(), ffn_out.view_of(), mut l_out.slice_mut(0, d_model))
+
+    if record_checkpoints && is_checkpoint_slot(slot) {
+        checkpoints.push(make_checkpoint("l_out-$slot", l_out.view_of()))
+    }
+
+    l_out
+}
+
+pub fn forward_token(
+    gguf: redquill_core.gguf.MappedGguf,
+    weights: Inkling2Weights,
+    token_id: u32,
+    mode: ForwardMode,
+    record_checkpoints: bool,
+    mut state: redquill_core.state.InferenceState,
+) -> ForwardResult needs { std.tasks.Tasks } fails { ModelError } {
+    let cfg = gguf.parsed.config
+    if token_id >= cfg.vocab_size {
+        fail ModelError.TokenOutOfRange { token_id, vocab_size: cfg.vocab_size }
+    }
+    if state.pos >= state.max_ctx {
+        fail ModelError.ContextFull { pos: state.pos, max_ctx: state.max_ctx }
+    }
+
+    let pos = state.pos
+    let file_bytes = gguf.bytes()
+    let d_model = cfg.embedding_length.to_u64()
+    let eps = cfg.rms_norm_eps
+    let checkpoints: Vec<Checkpoint> = []
+
+    let embd_all = slice_tref(file_bytes, weights.token_embd)
+    let embd_row_bytes = (d_model / weights.token_embd.dtype.block_elements()) * weights.token_embd.dtype.block_bytes()
+    let embd_off = token_id.to_u64() * embd_row_bytes
+    let embd: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.dequant.dequant_row(
+        weights.token_embd.dtype,
+        embd_all[embd_off..embd_off + embd_row_bytes],
+        mut embd.slice_mut(0, d_model),
+    )
+
+    if record_checkpoints {
+        checkpoints.push(make_checkpoint("embd", embd.view_of()))
+    }
+
+    let cur: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.ops.rms_norm_no_weight(embd.view_of(), eps, mut cur.slice_mut(0, d_model))
+    if record_checkpoints {
+        checkpoints.push(make_checkpoint("norm", cur.view_of()))
+    }
+    let tok_norm_bytes = slice_tref(file_bytes, weights.token_embd_norm)
+    for i in 0..d_model {
+        cur[i] = cur[i] * redquill_core.dequant.read_f32(tok_norm_bytes, i)
+    }
+
+    let tau = redquill_core.ops.full_layer_tau(pos, cfg.log_scale_floor, cfg.log_scale_alpha)
+    let blocks: Vec<Vec<f32>> = []
+
+    for ip in 0..cfg.loop_start {
+        cur = run_layer(
+            cfg, weights, file_bytes, ip, ip, pos, tau, cur.view_of(),
+            mut blocks, .None, .None, mut state, record_checkpoints, mut checkpoints,
+        )
+    }
+
+    let prelude = cur.clone()
+    let prelude_blocks = blocks.clone()
+    let core_len = cfg.loop_end - cfg.loop_start
+
+    for pass in 0..cfg.loop_count {
+        let bank: Vec<Vec<f32>> = []
+        let bank_out: Vec<f32> = []
+        if pass > 0 {
+            let start_idx = prelude_blocks.len() + 1
+            for bi in start_idx..blocks.len() {
+                bank.push(blocks[bi].clone())
+            }
+            bank_out = cur.clone()
+            cur = prelude.clone()
+            blocks = prelude_blocks.clone()
+        }
+        for ip in cfg.loop_start..cfg.loop_end {
+            let slot = if pass == 0 {
+                ip
+            } else {
+                cfg.block_count + (pass - 1) * core_len + (ip - cfg.loop_start)
+            }
+            if pass == 0 {
+                cur = run_layer(
+                    cfg, weights, file_bytes, slot, ip, pos, tau, cur.view_of(),
+                    mut blocks, .None, .None, mut state, record_checkpoints, mut checkpoints,
+                )
+            } else {
+                let lidx = (ip - cfg.loop_start).to_u64()
+                let msgs: Vec<f32> = Vec.filled(4 * d_model, 0.0)
+                redquill_core.ops.attn_res_mix(
+                    bank.view_of(),
+                    bank_out.view_of(),
+                    slice_tref(file_bytes, weights.loop_layers[lidx].msg_query),
+                    4,
+                    eps,
+                    mut msgs.slice_mut(0, 4 * d_model),
+                )
+                cur = run_layer(
+                    cfg, weights, file_bytes, slot, ip, pos, tau, cur.view_of(),
+                    mut blocks, .Some(msgs.view_of()), .Some(lidx), mut state, record_checkpoints, mut checkpoints,
+                )
+            }
+        }
+    }
+
+    for ip in cfg.loop_end..cfg.block_count {
+        cur = run_layer(
+            cfg, weights, file_bytes, ip, ip, pos, tau, cur.view_of(),
+            mut blocks, .None, .None, mut state, record_checkpoints, mut checkpoints,
+        )
+    }
+
+    state.pos += 1
+
+    if mode is .PrefillOnly {
+        return ForwardResult { logits: [], checkpoints }
+    }
+
+    let out_mix: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.ops.attn_res_mix(
+        blocks.view_of(),
+        cur.view_of(),
+        slice_tref(file_bytes, weights.output_res_query),
+        1,
+        eps,
+        mut out_mix.slice_mut(0, d_model),
+    )
+
+    let out_normed: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.ops.rms_norm_no_weight(out_mix.view_of(), eps, mut out_normed.slice_mut(0, d_model))
+    if record_checkpoints {
+        checkpoints.push(make_checkpoint("output_rms_norm", out_normed.view_of()))
+    }
+    let out_norm_bytes = slice_tref(file_bytes, weights.output_norm)
+    for i in 0..d_model {
+        out_normed[i] = out_normed[i] * redquill_core.dequant.read_f32(out_norm_bytes, i)
+    }
+    if record_checkpoints {
+        checkpoints.push(make_checkpoint("result_norm", out_normed.view_of()))
+    }
+
+    let n_vocab = cfg.vocab_size_unpadded.to_u64()
+    let logits: Vec<f32> = Vec.filled(n_vocab, 0.0)
+    let out_row_bytes = (d_model / weights.output.dtype.block_elements()) * weights.output.dtype.block_bytes()
+    let out_slice = slice_tref(file_bytes, weights.output)[0..n_vocab * out_row_bytes]
+    redquill_core.dequant.gemv(
+        weights.output.dtype,
+        out_slice,
+        d_model,
+        out_normed.view_of(),
+        mut logits.slice_mut(0, n_vocab),
+        1.0,
+    )
+
+    if cfg.final_logit_softcapping > 0.0 {
+        redquill_core.ops.softcap_in_place(mut logits.slice_mut(0, n_vocab), cfg.final_logit_softcapping)
+    }
+    if record_checkpoints {
+        checkpoints.push(make_checkpoint("result_output", logits.view_of()))
+    }
+
+    ForwardResult { logits, checkpoints }
+}

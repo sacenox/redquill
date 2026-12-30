@@ -1,0 +1,166 @@
+namespace redquill_core.ops
+
+priv fn approx_eq(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn f32_bytes(xs: [f32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..xs.len() {
+        b.push_u32_le(std.f32.to_bits(xs[i]))
+    }
+    b
+}
+
+test "computes RMSNorm weighted and weightless accurately" {
+    let x: [f32; 4] = [3.0, 4.0, 0.0, 0.0]
+    let out: Vec<f32> = Vec.filled(4, 0.0)
+    rms_norm_no_weight(x, 1.0e-6, mut out.slice_mut(0, 4))
+    let rms = std.f32.sqrt(25.0 / 4.0 + 1.0e-6)
+    assert approx_eq(out[0], 3.0 / rms, 1.0e-5)
+    assert approx_eq(out[1], 4.0 / rms, 1.0e-5)
+    assert approx_eq(out[2], 0.0, 1.0e-6)
+
+    let w_arr: [f32; 4] = [2.0, -1.0, 5.0, 1.0]
+    let w = f32_bytes(w_arr)
+    rms_norm_weighted(x, w.view_of(), 1.0e-6, mut out.slice_mut(0, 4))
+    assert approx_eq(out[0], (3.0 / rms) * 2.0, 1.0e-5)
+    assert approx_eq(out[1], (4.0 / rms) * -1.0, 1.0e-5)
+}
+
+test "clips per-head L2 norm with and without scale" {
+    let x: Vec<f32> = [3.0, 4.0, 6.0, 8.0]
+    per_head_l2_clip(mut x.slice_mut(0, 4), 2, 2, 5.0)
+    assert approx_eq(x[0], 3.0, 1.0e-6)
+    assert approx_eq(x[1], 4.0, 1.0e-6)
+    assert approx_eq(x[2], 3.0, 1.0e-5)
+    assert approx_eq(x[3], 4.0, 1.0e-5)
+
+    let y: Vec<f32> = [3.0, 4.0]
+    let sc_arr: [f32; 2] = [2.0, 2.0]
+    let sc = f32_bytes(sc_arr)
+    per_head_l2_clip_scaled(mut y.slice_mut(0, 2), sc.view_of(), 2, 1, 5.0)
+    assert approx_eq(y[0], 3.0, 1.0e-5)
+    assert approx_eq(y[1], 4.0, 1.0e-5)
+}
+
+test "short conv applies static order and reversed-lag dynamic order with residual scaling" {
+    let w_arr: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 0.5, 0.5, 0.5, 0.5]
+    let w = f32_bytes(w_arr)
+    let state: Vec<f32> = Vec.filled(6, 0.0)
+    let out: Vec<f32> = Vec.filled(2, 0.0)
+
+    let t0: [f32; 2] = [1.0, 2.0]
+    short_conv_static(t0, w.view_of(), mut state.slice_mut(0, 6), mut out.slice_mut(0, 2))
+    assert approx_eq(out[0], (1.0 + 4.0) / std.f32.sqrt(5.0), 1.0e-5)
+    assert approx_eq(out[1], (2.0 + 1.0) / std.f32.sqrt(5.0), 1.0e-5)
+
+    let t1: [f32; 2] = [10.0, 4.0]
+    short_conv_static(t1, w.view_of(), mut state.slice_mut(0, 6), mut out.slice_mut(0, 2))
+    assert approx_eq(out[0], (10.0 + 1.0 * 3.0 + 10.0 * 4.0) / std.f32.sqrt(5.0), 1.0e-5)
+
+    let dstate: Vec<f32> = [2.0, 3.0, 5.0, 1.0, 1.0, 1.0]
+    let dyn_taps: [f32; 4] = [10.0, 20.0, 30.0, 40.0]
+    let x_cur: [f32; 2] = [7.0, 0.0]
+    short_conv_dynamic(x_cur, w.view_of(), dyn_taps, 1, mut dstate.slice_mut(0, 6), mut out.slice_mut(0, 2))
+    let static0: f32 = 2.0 * 1.0 + 3.0 * 2.0 + 5.0 * 3.0 + 7.0 * 4.0
+    let dyn0: f32 = 7.0 * 10.0 + 5.0 * 20.0 + 3.0 * 30.0 + 2.0 * 40.0
+    assert approx_eq(out[0], (7.0 + static0 + dyn0) / 3.0, 1.0e-4)
+    assert approx_eq(dstate[0], 3.0, 1.0e-6)
+    assert approx_eq(dstate[1], 5.0, 1.0e-6)
+    assert approx_eq(dstate[2], 7.0, 1.0e-6)
+}
+
+test "block attn res mix uses normalized K and V and computes softmax weights" {
+    let b0: Vec<f32> = [1.0, 0.0, 0.0, 0.0]
+    let blocks: Vec<Vec<f32>> = []
+    blocks.push(move b0)
+    let cur: [f32; 4] = [0.0, 1.0, 0.0, 0.0]
+    let q_arr: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let q = f32_bytes(q_arr)
+    let out: Vec<f32> = Vec.filled(4, 0.0)
+    attn_res_mix(blocks.view_of(), cur, q.view_of(), 1, 1.0e-6, mut out.slice_mut(0, 4))
+    let expected = 0.5 * (1.0 / std.f32.sqrt(0.25 + 1.0e-6))
+    assert approx_eq(out[0], expected, 1.0e-5)
+    assert approx_eq(out[1], expected, 1.0e-5)
+}
+
+test "loop controller blends cur and message with tanh gain and forget" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let cur: [f32; 2] = [2.0, -4.0]
+        let msg: [f32; 2] = [3.0, 5.0]
+        let wd = f32_bytes([0.0, 0.0, 0.0, 0.0])
+        let wg = f32_bytes([0.0, 0.0])
+        let wf = f32_bytes([0.0, 0.0])
+        let out: Vec<f32> = Vec.filled(2, 0.0)
+        loop_control(cur, msg, wd.view_of(), wg.view_of(), wf.view_of(), 1, 1.0e-6, mut out.slice_mut(0, 2))
+        assert approx_eq(out[0], 2.0, 1.0e-6)
+        assert approx_eq(out[1], -4.0, 1.0e-6)
+    }
+}
+
+test "computes SiTU activation, MoE routing, softcap, and Full-layer tau" {
+    let gu: [f32; 4] = [4.0, -2.0, 25.0, 0.0]
+    let out: Vec<f32> = Vec.filled(2, 0.0)
+    situ_gate_up(gu, 2, 4.0, 25.0, mut out.slice_mut(0, 2))
+    let want0 = (4.0 * std.f32.tanh(1.0) * sigmoid(4.0)) * (25.0 * std.f32.tanh(1.0))
+    assert approx_eq(out[0], want0, 1.0e-4)
+    assert approx_eq(out[1], 0.0, 1.0e-6)
+
+    let logits: [f32; 4] = [0.0, 1.0, -1.0, 2.0]
+    let bias = f32_bytes([5.0, 0.0, 0.0, 0.0])
+    let sel = moe_route(logits, bias.view_of(), 2, 8.0)
+    assert sel.ids.len() == 2
+    assert sel.ids[0] == 0
+    assert sel.ids[1] == 3
+    let p0 = sigmoid(0.0)
+    let p3 = sigmoid(2.0)
+    let denom = p0 + p3 + 1.0e-20
+    assert approx_eq(sel.weights[0], 8.0 * p0 / denom, 1.0e-5)
+    assert approx_eq(sel.weights[1], 8.0 * p3 / denom, 1.0e-5)
+
+    let sc: Vec<f32> = [30.0, -60.0]
+    softcap_in_place(mut sc.slice_mut(0, 2), 30.0)
+    assert approx_eq(sc[0], 30.0 * std.f32.tanh(1.0), 1.0e-5)
+    assert approx_eq(sc[1], 30.0 * std.f32.tanh(-2.0), 1.0e-5)
+
+    assert approx_eq(full_layer_tau(0, 8192, 0.1), 1.0, 1.0e-6)
+    assert approx_eq(full_layer_tau(8191, 8192, 0.1), 1.0, 1.0e-6)
+    assert approx_eq(full_layer_tau(16383, 8192, 0.1), 1.0 + 0.1 * std.f32.ln(2.0), 1.0e-5)
+}
+
+test "gqa_attention applies relative bias and per-query sink softmax" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let q: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+        let r: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+        let sinks: [f32; 2] = [0.0, 0.0]
+        let rel_bias = f32_bytes([0.0, 0.0, 1.0, -1.0])
+        let k_cache: Vec<f16> = [
+            std.f32.to_f16(0.0), std.f32.to_f16(0.0),
+            std.f32.to_f16(0.0), std.f32.to_f16(0.0),
+        ]
+        let v_cache: Vec<f16> = [
+            std.f32.to_f16(2.0), std.f32.to_f16(0.0),
+            std.f32.to_f16(0.0), std.f32.to_f16(4.0),
+        ]
+        let slots: [u64; 2] = [0, 1]
+        let dists: [u64; 2] = [1, 0]
+        let out: Vec<f32> = Vec.filled(4, 0.0)
+        gqa_attention(
+            q, r, sinks, rel_bias.view_of(), 2,
+            k_cache.view_of(), v_cache.view_of(),
+            slots, dists,
+            2, 1, 2, 2,
+            mut out.slice_mut(0, 4),
+        )
+        let e1 = std.f32.exp(1.0)
+        let denom0 = 1.0 + e1 + 1.0
+        assert approx_eq(out[0], (e1 / denom0) * 2.0, 1.0e-4)
+        assert approx_eq(out[1], (1.0 / denom0) * 4.0, 1.0e-4)
+
+        let em1 = std.f32.exp(-1.0)
+        let denom1 = 1.0 + em1 + 1.0
+        assert approx_eq(out[2], (em1 / denom1) * 2.0, 1.0e-4)
+        assert approx_eq(out[3], (1.0 / denom1) * 4.0, 1.0e-4)
+    }
+}

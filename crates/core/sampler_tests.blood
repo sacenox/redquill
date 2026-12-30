@@ -1,0 +1,12 @@
+namespace redquill_core.sampler
+
+test "selects greedy argmax and top-k descending" {
+    let logits: [f32; 6] = [-2.5, 4.0, 1.25, 4.0, 9.5, 3.0]
+    assert greedy_argmax(logits) == 4
+
+    let top = top_k(logits, 3)
+    assert top.len() == 3
+    assert top[0].id == 4
+    assert top[1].id == 1
+    assert top[2].id == 3
+}
