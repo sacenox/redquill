@@ -1,0 +1,127 @@
+namespace redquill_core.state
+
+pub struct KvSlot {
+    pub is_swa: bool
+    pub capacity: u64
+    pub n_head_kv: u64
+    pub head_dim: u64
+    pub k_cache: Vec<f16>
+    pub v_cache: Vec<f16>
+    pub positions: Vec<u32>
+    pub valid: Vec<bool>
+}
+
+pub struct ConvSlot {
+    pub k_state: Vec<f32>
+    pub v_state: Vec<f32>
+    pub attn_post_state: Vec<f32>
+    pub ffn_post_state: Vec<f32>
+}
+
+pub struct InferenceState {
+    pub kv_slots: Vec<KvSlot>
+    pub conv_slots: Vec<ConvSlot>
+    pub pos: u32
+    pub max_ctx: u32
+    pub sliding_window: u32
+}
+
+pub fn physical_layer_for_slot(cfg: redquill_core.gguf.Inkling2Config, slot: u32) -> u32 {
+    if slot < cfg.block_count {
+        slot
+    } else {
+        let core_len = cfg.loop_end - cfg.loop_start
+        cfg.loop_start + (slot - cfg.block_count) % core_len
+    }
+}
+
+pub fn KvSlot.new(is_swa: bool, capacity: u64, n_head_kv: u64, head_dim: u64) -> KvSlot {
+    let total = capacity * n_head_kv * head_dim
+    let zero = std.f32.to_f16(0.0)
+    KvSlot {
+        is_swa
+        capacity
+        n_head_kv
+        head_dim
+        k_cache: Vec.filled(total, zero)
+        v_cache: Vec.filled(total, zero)
+        positions: Vec.filled(capacity, 0)
+        valid: Vec.filled(capacity, false)
+    }
+}
+
+@overflow(wrap)
+pub fn KvSlot.write(mut slot: KvSlot, pos: u32, k: [f32], v: [f32]) {
+    let idx = if slot.is_swa { pos.to_u64() % slot.capacity } else { pos.to_u64() }
+    let stride = slot.n_head_kv * slot.head_dim
+    let base = idx * stride
+    for i in 0..stride {
+        slot.k_cache[base + i] = std.f32.to_f16(k[i])
+        slot.v_cache[base + i] = std.f32.to_f16(v[i])
+    }
+    slot.positions[idx] = pos
+    slot.valid[idx] = true
+}
+
+@overflow(wrap)
+pub fn KvSlot.gather_attend(
+    slot: KvSlot,
+    pos_q: u32,
+    window: u32,
+    mut slot_indices: Vec<u64>,
+    mut dists: Vec<u64>,
+) {
+    slot_indices.clear()
+    dists.clear()
+    let start_pos: u32 = if slot.is_swa && pos_q >= window {
+        pos_q + 1 - window
+    } else {
+        0
+    }
+    for p in start_pos..=pos_q {
+        let idx = if slot.is_swa { p.to_u64() % slot.capacity } else { p.to_u64() }
+        if slot.valid[idx] && slot.positions[idx] == p {
+            slot_indices.push(idx)
+            dists.push((pos_q - p).to_u64())
+        }
+    }
+}
+
+pub fn ConvSlot.new(kv_dim: u64, d_model: u64, past_len: u64) -> ConvSlot {
+    ConvSlot {
+        k_state: Vec.filled(kv_dim * past_len, 0.0)
+        v_state: Vec.filled(kv_dim * past_len, 0.0)
+        attn_post_state: Vec.filled(d_model * past_len, 0.0)
+        ffn_post_state: Vec.filled(d_model * past_len, 0.0)
+    }
+}
+
+pub fn InferenceState.new(cfg: redquill_core.gguf.Inkling2Config, max_ctx: u32) -> InferenceState {
+    let n_slots = cfg.effective_visits.to_u64()
+    let n_head_kv = cfg.head_count_kv.to_u64()
+    let head_dim = cfg.key_length.to_u64()
+    let kv_dim = n_head_kv * head_dim
+    let d_model = cfg.embedding_length.to_u64()
+    let past_len = (cfg.shortconv_l_cache - 1).to_u64()
+    let swa_cap = if max_ctx < cfg.sliding_window { max_ctx.to_u64() } else { cfg.sliding_window.to_u64() }
+    let full_cap = max_ctx.to_u64()
+
+    let kv_slots: Vec<KvSlot> = Vec.with_capacity(n_slots)
+    let conv_slots: Vec<ConvSlot> = Vec.with_capacity(n_slots)
+
+    for s in 0..n_slots {
+        let phys = physical_layer_for_slot(cfg, s.to_u32()).to_u64()
+        let is_swa = cfg.sliding_window_pattern[phys]
+        let cap = if is_swa { swa_cap } else { full_cap }
+        kv_slots.push(KvSlot.new(is_swa, cap, n_head_kv, head_dim))
+        conv_slots.push(ConvSlot.new(kv_dim, d_model, past_len))
+    }
+
+    InferenceState {
+        kv_slots
+        conv_slots
+        pos: 0
+        max_ctx
+        sliding_window: cfg.sliding_window
+    }
+}

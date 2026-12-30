@@ -1,0 +1,497 @@
+namespace redquill_core.ops
+
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
+pub fn full_layer_tau(pos: u32, floor: u32, alpha: f32) -> f32 {
+    let ratio = (pos.to_f32() + 1.0) / floor.to_f32()
+    if ratio <= 1.0 {
+        1.0
+    } else {
+        1.0 + alpha * std.f32.ln(ratio)
+    }
+}
+
+@overflow(wrap)
+pub fn rms_norm_no_weight(x: [f32], eps: f32, mut out: [f32]) {
+    let n = x.len()
+    let sum_sq: f64 = 0.0
+    for i in 0..n {
+        let v = x[i].to_f64()
+        sum_sq += v * v
+    }
+    let mean = (sum_sq / n.to_f64()).to_f32()
+    let inv = 1.0 / std.f32.sqrt(mean + eps)
+    for i in 0..n {
+        out[i] = x[i] * inv
+    }
+}
+
+@overflow(wrap)
+pub fn rms_norm_weighted(x: [f32], weight_f32_bytes: [u8], eps: f32, mut out: [f32]) {
+    let n = x.len()
+    let sum_sq: f64 = 0.0
+    for i in 0..n {
+        let v = x[i].to_f64()
+        sum_sq += v * v
+    }
+    let mean = (sum_sq / n.to_f64()).to_f32()
+    let inv = 1.0 / std.f32.sqrt(mean + eps)
+    for i in 0..n {
+        let w = redquill_core.dequant.read_f32(weight_f32_bytes, i)
+        out[i] = (x[i] * inv) * w
+    }
+}
+
+@overflow(wrap)
+pub fn per_head_rms_norm_no_weight(mut x: [f32], head_dim: u64, n_heads: u64, eps: f32) {
+    for h in 0..n_heads {
+        let base = h * head_dim
+        let sum_sq: f64 = 0.0
+        for d in 0..head_dim {
+            let v = x[base + d].to_f64()
+            sum_sq += v * v
+        }
+        let mean = (sum_sq / head_dim.to_f64()).to_f32()
+        let inv = 1.0 / std.f32.sqrt(mean + eps)
+        for d in 0..head_dim {
+            x[base + d] = x[base + d] * inv
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn per_head_l2_clip(mut x: [f32], head_dim: u64, n_heads: u64, threshold: f32) {
+    for h in 0..n_heads {
+        let base = h * head_dim
+        let sum_sq: f64 = 0.0
+        for d in 0..head_dim {
+            let v = x[base + d].to_f64()
+            sum_sq += v * v
+        }
+        let norm = std.f32.sqrt(sum_sq.to_f32())
+        if norm > threshold {
+            let factor = threshold / norm
+            for d in 0..head_dim {
+                x[base + d] = x[base + d] * factor
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn per_head_l2_clip_scaled(
+    mut x: [f32],
+    scale_f32_bytes: [u8],
+    head_dim: u64,
+    n_heads: u64,
+    threshold: f32,
+) {
+    for h in 0..n_heads {
+        let base = h * head_dim
+        let sum_sq: f64 = 0.0
+        for d in 0..head_dim {
+            let idx = base + d
+            let scaled = x[idx] * redquill_core.dequant.read_f32(scale_f32_bytes, idx)
+            x[idx] = scaled
+            let vf = scaled.to_f64()
+            sum_sq += vf * vf
+        }
+        let norm = std.f32.sqrt(sum_sq.to_f32())
+        if norm > threshold {
+            let factor = threshold / norm
+            for d in 0..head_dim {
+                x[base + d] = x[base + d] * factor
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn short_conv_static(
+    x_cur: [f32],
+    weight_f32_bytes: [u8],
+    mut conv_state: [f32],
+    mut out: [f32],
+) {
+    let n_ch = x_cur.len()
+    let inv_scale = 1.0 / std.f32.sqrt(5.0)
+    for c in 0..n_ch {
+        let s = c * 3
+        let p0 = conv_state[s]
+        let p1 = conv_state[s + 1]
+        let p2 = conv_state[s + 2]
+        let p3 = x_cur[c]
+        conv_state[s] = p1
+        conv_state[s + 1] = p2
+        conv_state[s + 2] = p3
+
+        let w = c * 4
+        let w0 = redquill_core.dequant.read_f32(weight_f32_bytes, w)
+        let w1 = redquill_core.dequant.read_f32(weight_f32_bytes, w + 1)
+        let w2 = redquill_core.dequant.read_f32(weight_f32_bytes, w + 2)
+        let w3 = redquill_core.dequant.read_f32(weight_f32_bytes, w + 3)
+        let static_val = p0 * w0 + p1 * w1 + p2 * w2 + p3 * w3
+        out[c] = (p3 + static_val) * inv_scale
+    }
+}
+
+@overflow(wrap)
+pub fn short_conv_dynamic(
+    x_cur: [f32],
+    weight_f32_bytes: [u8],
+    dyn_taps: [f32],
+    n_heads: u64,
+    mut conv_state: [f32],
+    mut out: [f32],
+) {
+    let n_ch = x_cur.len()
+    let head_dim = n_ch / n_heads
+    let inv_scale: f32 = 1.0 / 3.0
+    for h in 0..n_heads {
+        let d0 = dyn_taps[h * 4]
+        let d1 = dyn_taps[h * 4 + 1]
+        let d2 = dyn_taps[h * 4 + 2]
+        let d3 = dyn_taps[h * 4 + 3]
+        let c_start = h * head_dim
+        for j in 0..head_dim {
+            let c = c_start + j
+            let s = c * 3
+            let p0 = conv_state[s]
+            let p1 = conv_state[s + 1]
+            let p2 = conv_state[s + 2]
+            let p3 = x_cur[c]
+            conv_state[s] = p1
+            conv_state[s + 1] = p2
+            conv_state[s + 2] = p3
+
+            let w = c * 4
+            let w0 = redquill_core.dequant.read_f32(weight_f32_bytes, w)
+            let w1 = redquill_core.dequant.read_f32(weight_f32_bytes, w + 1)
+            let w2 = redquill_core.dequant.read_f32(weight_f32_bytes, w + 2)
+            let w3 = redquill_core.dequant.read_f32(weight_f32_bytes, w + 3)
+            let static_val = p0 * w0 + p1 * w1 + p2 * w2 + p3 * w3
+            let dyn_val = p3 * d0 + p2 * d1 + p1 * d2 + p0 * d3
+            out[c] = (p3 + static_val + dyn_val) * inv_scale
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn attn_res_mix(
+    blocks: [Vec<f32>],
+    cur: [f32],
+    query_f32_bytes: [u8],
+    n_queries: u64,
+    eps: f32,
+    mut out: [f32],
+) {
+    let d = cur.len()
+    let m = blocks.len()
+    let n_states = m + 1
+    let normed: Vec<f32> = Vec.filled(n_states * d, 0.0)
+    for bi in 0..m {
+        let src_idx = m - 1 - bi
+        let dst_off = bi * d
+        rms_norm_no_weight(blocks[src_idx].view_of(), eps, mut normed.slice_mut(dst_off, dst_off + d))
+    }
+    let cur_off = m * d
+    rms_norm_no_weight(cur, eps, mut normed.slice_mut(cur_off, cur_off + d))
+
+    let inv_sqrt_d = 1.0 / std.f32.sqrt(d.to_f32())
+    let scores: Vec<f32> = Vec.filled(n_states, 0.0)
+    let weights: Vec<f32> = Vec.filled(n_states, 0.0)
+
+    for q in 0..n_queries {
+        let q_byte_off = q * d * 4
+        let q_slice = query_f32_bytes[q_byte_off..q_byte_off + d * 4]
+        let max_s = std.f32.NEG_INFINITY
+        for s in 0..n_states {
+            let s_off = s * d
+            let sc = redquill_core.dequant.dot_f32(q_slice, normed.view_of()[s_off..s_off + d]) * inv_sqrt_d
+            scores[s] = sc
+            if sc > max_s {
+                max_s = sc
+            }
+        }
+        let denom: f32 = 0.0
+        for s in 0..n_states {
+            let ex = std.f32.exp(scores[s] - max_s)
+            weights[s] = ex
+            denom += ex
+        }
+        let inv_denom = 1.0 / denom
+        for s in 0..n_states {
+            weights[s] = weights[s] * inv_denom
+        }
+
+        let out_off = q * d
+        for i in 0..d {
+            out[out_off + i] = 0.0
+        }
+        for s in 0..n_states {
+            let w = weights[s]
+            let s_off = s * d
+            for i in 0..d {
+                out[out_off + i] += w * normed[s_off + i]
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn loop_control(
+    cur: [f32],
+    msg: [f32],
+    w_down_bytes: [u8],
+    w_gain_bytes: [u8],
+    w_forget_bytes: [u8],
+    gate_rank: u64,
+    eps: f32,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let d = cur.len()
+    let z: Vec<f32> = Vec.filled(2 * d, 0.0)
+    rms_norm_no_weight(cur, eps, mut z.slice_mut(0, d))
+    rms_norm_no_weight(msg, eps, mut z.slice_mut(d, 2 * d))
+
+    let h: Vec<f32> = Vec.filled(gate_rank, 0.0)
+    redquill_core.dequant.gemv(.F32, w_down_bytes, 2 * d, z.view_of(), mut h.slice_mut(0, gate_rank), 1.0)
+
+    let gain: Vec<f32> = Vec.filled(d, 0.0)
+    let forget: Vec<f32> = Vec.filled(d, 0.0)
+    redquill_core.dequant.gemv(.F32, w_gain_bytes, gate_rank, h.view_of(), mut gain.slice_mut(0, d), 1.0)
+    redquill_core.dequant.gemv(.F32, w_forget_bytes, gate_rank, h.view_of(), mut forget.slice_mut(0, d), 1.0)
+
+    for i in 0..d {
+        let g = std.f32.tanh(gain[i])
+        let f = std.f32.tanh(forget[i])
+        out[i] = (cur[i] - f * cur[i]) + g * msg[i]
+    }
+}
+
+@overflow(wrap)
+pub fn situ_gate_up(gate_up: [f32], n_ff: u64, beta: f32, lb: f32, mut out: [f32]) {
+    let inv_beta = 1.0 / beta
+    let inv_lb = 1.0 / lb
+    for i in 0..n_ff {
+        let g = gate_up[i]
+        let u = gate_up[n_ff + i]
+        let act = (beta * std.f32.tanh(g * inv_beta)) * sigmoid(g)
+        let lin = lb * std.f32.tanh(u * inv_lb)
+        out[i] = act * lin
+    }
+}
+
+pub struct MoeSelection {
+    pub ids: Vec<u64>
+    pub weights: Vec<f32>
+}
+
+@overflow(wrap)
+pub fn moe_route(
+    router_logits: [f32],
+    exp_probs_b_bytes: [u8],
+    top_k: u64,
+    route_scale: f32,
+) -> MoeSelection {
+    let n_exp = router_logits.len()
+    let probs: Vec<f32> = Vec.filled(n_exp, 0.0)
+    let sel: Vec<f32> = Vec.filled(n_exp, 0.0)
+    let used: Vec<bool> = Vec.filled(n_exp, false)
+    for e in 0..n_exp {
+        let p = sigmoid(router_logits[e])
+        probs[e] = p
+        sel[e] = p + redquill_core.dequant.read_f32(exp_probs_b_bytes, e)
+    }
+
+    let ids: Vec<u64> = Vec.with_capacity(top_k)
+    let weights: Vec<f32> = Vec.with_capacity(top_k)
+    let w_sum: f32 = 1.0e-20
+
+    for _ in 0..top_k {
+        let best_idx: u64 = 0
+        let best_val = std.f32.NEG_INFINITY
+        let found = false
+        for e in 0..n_exp {
+            if !used[e] && (!found || sel[e] > best_val) {
+                best_idx = e
+                best_val = sel[e]
+                found = true
+            }
+        }
+        used[best_idx] = true
+        ids.push(best_idx)
+        w_sum += probs[best_idx]
+    }
+
+    let scale = route_scale / w_sum
+    for k in 0..top_k {
+        weights.push(probs[ids[k]] * scale)
+    }
+    MoeSelection { ids, weights }
+}
+
+@overflow(wrap)
+pub fn softcap_in_place(mut logits: [f32], cap: f32) {
+    let inv_cap = 1.0 / cap
+    for i in 0..logits.len() {
+        logits[i] = cap * std.f32.tanh(logits[i] * inv_cap)
+    }
+}
+
+@overflow(wrap)
+priv fn dot_f32_f16(a: [f32], b: [f16]) -> f32 {
+    let n = a.len()
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 16 <= n {
+        let b0 = std.simd.f32x8.from_array([
+            b[i].to_f32(), b[i + 1].to_f32(), b[i + 2].to_f32(), b[i + 3].to_f32(),
+            b[i + 4].to_f32(), b[i + 5].to_f32(), b[i + 6].to_f32(), b[i + 7].to_f32(),
+        ])
+        let b1 = std.simd.f32x8.from_array([
+            b[i + 8].to_f32(), b[i + 9].to_f32(), b[i + 10].to_f32(), b[i + 11].to_f32(),
+            b[i + 12].to_f32(), b[i + 13].to_f32(), b[i + 14].to_f32(), b[i + 15].to_f32(),
+        ])
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), b0, acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), b1, acc1)
+        i += 16
+    }
+    let sum = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while i < n {
+        sum += a[i] * b[i].to_f32()
+        i += 1
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn attend_head(
+    q_head: [f32],
+    r_head: [f32],
+    sink: f32,
+    rel_bias_f32_bytes: [u8],
+    rel_extent: u64,
+    k_cache: [f16],
+    v_cache: [f16],
+    slot_indices: [u64],
+    dists: [u64],
+    kv_h: u64,
+    n_head_kv: u64,
+    head_dim: u64,
+    d_rel: u64,
+    inv_sqrt_dh: f32,
+    mut out_head: [f32],
+) {
+    let n_attend = slot_indices.len()
+    let scores: Vec<f32> = Vec.filled(n_attend, 0.0)
+    let max_v = sink
+    for idx in 0..n_attend {
+        let slot = slot_indices[idx]
+        let k_off = (slot * n_head_kv + kv_h) * head_dim
+        let qk = dot_f32_f16(q_head, k_cache[k_off..k_off + head_dim]) * inv_sqrt_dh
+        let dist = dists[idx]
+        let bias: f32 = if dist < rel_extent {
+            let b_off = dist * d_rel * 4
+            redquill_core.dequant.dot_f32(rel_bias_f32_bytes[b_off..b_off + d_rel * 4], r_head)
+        } else {
+            0.0
+        }
+        let s = qk + bias
+        scores[idx] = s
+        if s > max_v {
+            max_v = s
+        }
+    }
+
+    let denom = std.f32.exp(sink - max_v)
+    for idx in 0..n_attend {
+        let ex = std.f32.exp(scores[idx] - max_v)
+        scores[idx] = ex
+        denom += ex
+    }
+    let inv_denom = 1.0 / denom
+
+    for d in 0..head_dim {
+        out_head[d] = 0.0
+    }
+    for idx in 0..n_attend {
+        let w = scores[idx] * inv_denom
+        let slot = slot_indices[idx]
+        let v_off = (slot * n_head_kv + kv_h) * head_dim
+        for d in 0..head_dim {
+            out_head[d] += w * v_cache[v_off + d].to_f32()
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn gqa_attention(
+    q: [f32],
+    r: [f32],
+    sinks: [f32],
+    rel_bias_f32_bytes: [u8],
+    rel_extent: u64,
+    k_cache: [f16],
+    v_cache: [f16],
+    slot_indices: [u64],
+    dists: [u64],
+    n_head: u64,
+    n_head_kv: u64,
+    head_dim: u64,
+    d_rel: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let group = n_head / n_head_kv
+    let inv_sqrt_dh = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    if std.tasks.Tasks.width() <= 1 || slot_indices.len() < 16 {
+        for h in 0..n_head {
+            let kv_h = h / group
+            let q_off = h * head_dim
+            let r_off = h * d_rel
+            attend_head(
+                q[q_off..q_off + head_dim],
+                r[r_off..r_off + d_rel],
+                sinks[h],
+                rel_bias_f32_bytes,
+                rel_extent,
+                k_cache,
+                v_cache,
+                slot_indices,
+                dists,
+                kv_h,
+                n_head_kv,
+                head_dim,
+                d_rel,
+                inv_sqrt_dh,
+                mut out[q_off..q_off + head_dim],
+            )
+        }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, head_dim) { h, mut dst =>
+        let kv_h = h / group
+        let q_off = h * head_dim
+        let r_off = h * d_rel
+        attend_head(
+            q[q_off..q_off + head_dim],
+            r[r_off..r_off + d_rel],
+            sinks[h],
+            rel_bias_f32_bytes,
+            rel_extent,
+            k_cache,
+            v_cache,
+            slot_indices,
+            dists,
+            kv_h,
+            n_head_kv,
+            head_dim,
+            d_rel,
+            inv_sqrt_dh,
+            mut dst,
+        )
+    }
+}

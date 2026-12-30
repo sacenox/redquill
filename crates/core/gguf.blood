@@ -35,6 +35,9 @@ pub enum GgufError {
     MissingKey { key: str }
     WrongKeyType { key: str, expected: str }
     InvalidConfig { reason: str }
+    MissingTensor { name: str }
+    TensorDtypeMismatch { name: str, expected: redquill_core.dtype.TensorDtype, got: redquill_core.dtype.TensorDtype }
+    TensorShapeMismatch { name: str, expected: str, got: str }
 }
 
 priv enum KvValue {
@@ -116,6 +119,16 @@ pub struct Inkling2Config {
     pub log_scale_alpha: f32
 }
 
+@derive(Copy, Eq)
+pub struct TensorRef {
+    pub index: u64
+    pub dtype: redquill_core.dtype.TensorDtype
+    pub start: u64
+    pub end: u64
+    pub n_dims: u32
+    pub dims: [u64; 4]
+}
+
 pub struct ParsedGguf {
     pub version: u32
     pub alignment: u64
@@ -124,6 +137,7 @@ pub struct ParsedGguf {
     pub kv_count: u64
     pub config: Inkling2Config
     pub tensors: Vec<TensorInfo>
+    pub tensor_index: Map<str, u64>
     pub dtype_counts: DtypeCounts
     pub total_weight_bytes: u64
 }
@@ -144,6 +158,14 @@ pub fn MappedGguf.from_map(move map: std.ReadMap) -> MappedGguf fails { GgufErro
     }
 }
 
+pub fn MappedGguf.bytes(m: MappedGguf) -> [u8] {
+    m.map.view_of()
+}
+
+pub fn MappedGguf.tensor_slice(m: MappedGguf, tref: TensorRef) -> [u8] {
+    m.map.view_of()[tref.start..tref.end]
+}
+
 pub fn MappedGguf.tensor_bytes(m: MappedGguf, index: u64) -> [u8] fails { std.NotFound } {
     if index >= m.parsed.tensors.len() {
         fail std.NotFound {}
@@ -151,6 +173,84 @@ pub fn MappedGguf.tensor_bytes(m: MappedGguf, index: u64) -> [u8] fails { std.No
     let start = m.parsed.data_offset + m.parsed.tensors[index].offset
     let end = start + m.parsed.tensors[index].byte_size
     m.map.view_of()[start..end]
+}
+
+pub fn MappedGguf.tensor_bytes_by_name(m: MappedGguf, name: str, expected_dtype: redquill_core.dtype.TensorDtype, expected_dims: [u64]) -> [u8] fails { GgufError } {
+    let tref = m.parsed.tensor_ref_typed(name, expected_dtype, expected_dims)?
+    m.map.view_of()[tref.start..tref.end]
+}
+
+priv fn format_dims(dims: [u64]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0..dims.len() {
+        if i > 0 {
+            b.push_str(", ")
+        }
+        b.push_u64(dims[i])
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+pub fn ParsedGguf.find_tensor(p: ParsedGguf, name: str) -> u64 fails { GgufError } {
+    let .Some(idx) = p.tensor_index.get_view(name) else {
+        fail GgufError.MissingTensor { name: name.clone() }
+    }
+    idx
+}
+
+pub fn ParsedGguf.tensor_ref(p: ParsedGguf, name: str, expected_dims: [u64]) -> TensorRef fails { GgufError } {
+    let idx = p.find_tensor(name)?
+    let info = p.tensors[idx]
+    let n_dims = info.n_dims.to_u64()
+    let matches = if n_dims == expected_dims.len() {
+        let ok = true
+        for d in 0..n_dims {
+            if info.dims[d] != expected_dims[d] {
+                ok = false
+            }
+        }
+        ok
+    } else {
+        false
+    }
+    if !matches {
+        fail GgufError.TensorShapeMismatch {
+            name: name.clone()
+            expected: format_dims(expected_dims)
+            got: format_dims(info.dims[0..n_dims])
+        }
+    }
+    let start = p.data_offset + info.offset
+    let end = start + info.byte_size
+    TensorRef {
+        index: idx
+        dtype: info.dtype
+        start
+        end
+        n_dims: info.n_dims
+        dims: info.dims
+    }
+}
+
+pub fn ParsedGguf.tensor_ref_typed(p: ParsedGguf, name: str, expected_dtype: redquill_core.dtype.TensorDtype, expected_dims: [u64]) -> TensorRef fails { GgufError } {
+    let tref = p.tensor_ref(name, expected_dims)?
+    if tref.dtype != expected_dtype {
+        fail GgufError.TensorDtypeMismatch {
+            name: name.clone()
+            expected: expected_dtype
+            got: tref.dtype
+        }
+    }
+    tref
+}
+
+pub fn ParsedGguf.try_tensor_ref_typed(p: ParsedGguf, name: str, expected_dtype: redquill_core.dtype.TensorDtype, expected_dims: [u64]) -> Option<TensorRef> fails { GgufError } {
+    if !p.tensor_index.contains(name) {
+        return .None
+    }
+    .Some(p.tensor_ref_typed(name, expected_dtype, expected_dims)?)
 }
 
 pub fn MappedGguf.close(move m: MappedGguf) fails { std.os.Errno } {
@@ -175,6 +275,9 @@ pub fn GgufError.describe(e: GgufError) -> str {
         .MissingKey { key } => "missing required GGUF metadata key '$key'"
         .WrongKeyType { key, expected } => "GGUF metadata key '$key' has wrong type (expected $expected)"
         .InvalidConfig { reason } => "invalid Inkling 2 Mini configuration: $reason"
+        .MissingTensor { name } => "missing required tensor '$name'"
+        .TensorDtypeMismatch { name, expected, got } => "tensor '$name' has dtype ${got.name()} (expected ${expected.name()})"
+        .TensorShapeMismatch { name, expected, got } => "tensor '$name' has shape $got (expected $expected)"
     }
 }
 
@@ -625,10 +728,11 @@ pub fn parse_bytes(bytes: [u8]) -> ParsedGguf fails { GgufError } {
     let config = validate_inkling2_config(kvs, bytes)?
 
     let tensors: Vec<TensorInfo> = Vec.with_capacity(tensor_count)
+    let tensor_index: Map<str, u64> = Map.new()
     let counts = DtypeCounts { f32: 0, q8_0: 0, bf16: 0, nvfp4: 0 }
     let total_weight_bytes: u64 = 0
 
-    for _ in 0..tensor_count {
+    for t_idx in 0..tensor_count {
         let name = read_gguf_str(mut r)?
         let n_dims = read_u32(mut r)?
         if n_dims == 0 || n_dims > MAX_TENSOR_DIMS {
@@ -659,6 +763,7 @@ pub fn parse_bytes(bytes: [u8]) -> ParsedGguf fails { GgufError } {
             fail GgufError.InvalidTensorShape { name, reason: "total weight bytes overflow" }
         }
         total_weight_bytes += byte_size
+        tensor_index.insert(name.clone(), t_idx)
         tensors.push(TensorInfo { name, n_dims, dims, dtype, offset, byte_size })
     }
 
@@ -687,6 +792,7 @@ pub fn parse_bytes(bytes: [u8]) -> ParsedGguf fails { GgufError } {
         kv_count
         config
         tensors
+        tensor_index
         dtype_counts: counts
         total_weight_bytes
     }

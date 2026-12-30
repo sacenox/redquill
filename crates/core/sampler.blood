@@ -1,0 +1,58 @@
+namespace redquill_core.sampler
+
+@derive(Copy, Eq)
+pub struct ScoredToken {
+    pub id: u32
+    pub logit: f32
+}
+
+@overflow(wrap)
+pub fn greedy_argmax(logits: [f32]) -> u32 {
+    let best_id: u32 = 0
+    let best_val = std.f32.NEG_INFINITY
+    let found = false
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if !std.f32.is_nan(v) && (!found || v > best_val) {
+            best_val = v
+            best_id = i.to_u32()
+            found = true
+        }
+    }
+    best_id
+}
+
+@overflow(wrap)
+pub fn top_k(logits: [f32], k: u64) -> Vec<ScoredToken> {
+    let n = logits.len()
+    let count = if k < n { k } else { n }
+    let out: Vec<ScoredToken> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let best_id: u64 = 0
+        let best_val = std.f32.NEG_INFINITY
+        let found = false
+        for i in 0..n {
+            let v = logits[i]
+            if std.f32.is_nan(v) {
+                continue
+            }
+            let already = for j in 0..out.len() {
+                if out[j].id.to_u64() == i {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already && (!found || v > best_val) {
+                best_val = v
+                best_id = i
+                found = true
+            }
+        }
+        if !found {
+            break
+        }
+        out.push(ScoredToken { id: best_id.to_u32(), logit: best_val })
+    }
+    out
+}
