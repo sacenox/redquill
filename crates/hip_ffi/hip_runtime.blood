@@ -1,0 +1,462 @@
+namespace redquill_hip_ffi.runtime
+
+const RT_OK: i32 = 0
+const RT_UNAVAILABLE: i32 = 1
+
+@derive(Copy, Eq, Show)
+pub enum WeightMode {
+    Auto
+    Mapped
+    Copy
+}
+
+pub fn WeightMode.name(m: WeightMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Mapped => "mapped"
+        .Copy => "copy"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WeightStorageKind {
+    MappedUma
+    DeviceCopy
+}
+
+pub fn WeightStorageKind.name(k: WeightStorageKind) -> str {
+    match k {
+        .MappedUma => "mapped_uma"
+        .DeviceCopy => "device_copy"
+    }
+}
+
+pub enum HipError {
+    Unavailable { reason: str }
+    Runtime { code: i32, op: str, message: str }
+    UnsupportedDtype { name: str, dtype: redquill_core.dtype.TensorDtype }
+    TokenOutOfRange { token_id: u32, vocab_size: u32 }
+    ContextFull { pos: u32, max_ctx: u32 }
+}
+
+pub fn HipError.describe(e: HipError) -> str {
+    match e {
+        .Unavailable { reason } => "HIP runtime unavailable: $reason"
+        .Runtime { code, op, message } => "HIP $op failed (status $code): $message"
+        .UnsupportedDtype { name, dtype } => "unsupported GPU tensor dtype ${dtype.name()} for '$name'"
+        .TokenOutOfRange { token_id, vocab_size } => "token id $token_id out of range (vocab_size=$vocab_size)"
+        .ContextFull { pos, max_ctx } => "context position $pos exceeds max_ctx $max_ctx"
+    }
+}
+
+pub extern service HipRtRaw {
+    fn ctx_create(
+        device_idx: i32,
+        hsaco: [u8],
+        mut out_ctx: u64,
+        mut out_status: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u32,
+    ) -> i32 = "rq_hip_ctx_create"
+    fn ctx_destroy(ctx_handle: u64) = "rq_hip_ctx_destroy"
+    fn mem_info(mut out_free: u64, mut out_total: u64) -> i32 = "rq_hip_mem_info"
+    fn err_str(status: i32, mut err_buf: [u8]) -> u32 = "rq_hip_err_str"
+    fn malloc(
+        size: u64,
+        mut out_ptr: u64,
+        mut out_status: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u32,
+    ) -> i32 = "rq_hip_malloc"
+    fn free(ptr: u64) -> i32 = "rq_hip_free"
+    fn memset_zero(ctx_handle: u64, ptr: u64, size: u64) -> i32 = "rq_hip_memset_zero"
+    fn weights_register(
+        host_bytes: [u8],
+        mut out_dev_ptr: u64,
+        mut out_host_ptr: u64,
+        mut out_status: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u32,
+    ) -> i32 = "rq_hip_weights_register"
+    fn weights_unregister(host_ptr: u64) -> i32 = "rq_hip_weights_unregister"
+    fn weights_upload(
+        host_bytes: [u8],
+        mut out_dev_ptr: u64,
+        mut out_status: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u32,
+    ) -> i32 = "rq_hip_weights_upload"
+    fn memcpy_h2d_bytes(ctx_handle: u64, dst_dev_ptr: u64, src: [u8]) -> i32 = "rq_hip_memcpy_h2d_bytes"
+    fn memcpy_d2h_u32(ctx_handle: u64, src_dev_ptr: u64, mut dst_val: u32) -> i32 = "rq_hip_memcpy_d2h_u32"
+    fn memcpy_d2h_f32(ctx_handle: u64, src_dev_ptr: u64, mut dst: [f32]) -> i32 = "rq_hip_memcpy_d2h_f32"
+    fn stream_sync(ctx_handle: u64) -> i32 = "rq_hip_stream_sync"
+    fn launch_copy_f32(ctx_handle: u64, src: u64, dst: u64, n: u32) -> i32 = "rq_hip_launch_copy_f32"
+    fn launch_embed_norm_q8_0(
+        ctx_handle: u64,
+        embd_w: u64,
+        norm_w: u64,
+        token_id: u32,
+        d_model: u32,
+        eps: f32,
+        out: u64,
+    ) -> i32 = "rq_hip_launch_embed_norm_q8_0"
+    fn launch_rmsnorm_weighted(
+        ctx_handle: u64,
+        x: u64,
+        w: u64,
+        n: u32,
+        eps: f32,
+        out: u64,
+    ) -> i32 = "rq_hip_launch_rmsnorm_weighted"
+    fn launch_rmsnorm_weighted_3(
+        ctx_handle: u64,
+        x0: u64,
+        x1: u64,
+        x2: u64,
+        w0: u64,
+        w1: u64,
+        w2: u64,
+        n: u32,
+        eps: f32,
+        out0: u64,
+        out1: u64,
+        out2: u64,
+    ) -> i32 = "rq_hip_launch_rmsnorm_weighted_3"
+    fn launch_rmsnorm_pair_concat(
+        ctx_handle: u64,
+        a: u64,
+        b: u64,
+        d: u32,
+        eps: f32,
+        out: u64,
+    ) -> i32 = "rq_hip_launch_rmsnorm_pair_concat"
+    fn launch_attn_res_mix(
+        ctx_handle: u64,
+        blocks: u64,
+        m: u32,
+        cur: u64,
+        queries: u64,
+        n_queries: u32,
+        d_model: u32,
+        eps: f32,
+        out: u64,
+        copy_cur_dst: u64,
+        post_norm_w: u64,
+        replicate_3: u32,
+    ) -> i32 = "rq_hip_launch_attn_res_mix"
+    fn launch_loop_ctrl_apply(
+        ctx_handle: u64,
+        cur: u64,
+        msg: u64,
+        w_gain: u64,
+        w_forget: u64,
+        h: u64,
+        gate_rank: u32,
+        d_model: u32,
+    ) -> i32 = "rq_hip_launch_loop_ctrl_apply"
+    fn launch_loop_ctrl_3(
+        ctx_handle: u64,
+        cur3: u64,
+        msg3: u64,
+        wd0: u64,
+        wd1: u64,
+        wd2: u64,
+        wg0: u64,
+        wg1: u64,
+        wg2: u64,
+        wf0: u64,
+        wf1: u64,
+        wf2: u64,
+        z3: u64,
+        h3: u64,
+        d_model: u32,
+        gate_rank: u32,
+        eps: f32,
+    ) -> i32 = "rq_hip_launch_loop_ctrl_3"
+    fn launch_gemv(
+        ctx_handle: u64,
+        dtype_id: u32,
+        w: u64,
+        x: u64,
+        n_in: u32,
+        n_out: u32,
+        out: u64,
+    ) -> i32 = "rq_hip_launch_gemv"
+    fn launch_gemv_q8_0_postconv(
+        ctx_handle: u64,
+        w: u64,
+        x: u64,
+        n_in: u32,
+        n_out: u32,
+        conv_w: u64,
+        conv_state: u64,
+        inp_sa: u64,
+        block_dst: u64,
+        out: u64,
+    ) -> i32 = "rq_hip_launch_gemv_q8_0_postconv"
+    fn launch_gemv_q8_0_qkvgr_bf16(
+        ctx_handle: u64,
+        wq: u64,
+        wk: u64,
+        wv: u64,
+        wgate: u64,
+        wrel: u64,
+        wsink: u64,
+        wk_dyn: u64,
+        wv_dyn: u64,
+        xq: u64,
+        xk: u64,
+        xv: u64,
+        n_in: u32,
+        q_dim: u32,
+        kv_dim: u32,
+        rel_dim: u32,
+        n_head: u32,
+        dyn_len: u32,
+        out_q: u64,
+        out_k: u64,
+        out_v: u64,
+        out_gate: u64,
+        out_rel: u64,
+        out_sink: u64,
+        out_k_dyn: u64,
+        out_v_dyn: u64,
+    ) -> i32 = "rq_hip_launch_gemv_q8_0_qkvgr_bf16"
+    fn launch_qk_conv_clip_vnorm_kv_store(
+        ctx_handle: u64,
+        q_cur: u64,
+        k_raw: u64,
+        v_raw: u64,
+        r_cur: u64,
+        k_conv_w: u64,
+        v_conv_w: u64,
+        k_conv_state: u64,
+        v_conv_state: u64,
+        k_dyn: u64,
+        v_dyn: u64,
+        q_clip: u64,
+        rel_clip: u64,
+        k_cache: u64,
+        v_cache: u64,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        d_rel: u32,
+        qk_clip_thr: f32,
+        rel_clip_thr: f32,
+        eps: f32,
+        tau: f32,
+        kv_slot_idx: u32,
+    ) -> i32 = "rq_hip_launch_qk_conv_clip_vnorm_kv_store"
+    fn launch_relbias_sink_attn_gate(
+        ctx_handle: u64,
+        q_cur: u64,
+        r_cur: u64,
+        sinks: u64,
+        rel_bias: u64,
+        k_cache: u64,
+        v_cache: u64,
+        gate_vec: u64,
+        pos: u32,
+        is_swa: u32,
+        sliding_window: u32,
+        swa_cap: u32,
+        rel_extent: u32,
+        n_head: u32,
+        n_head_kv: u32,
+        head_dim: u32,
+        d_rel: u32,
+        attn_o: u64,
+    ) -> i32 = "rq_hip_launch_relbias_sink_attn_gate"
+    fn launch_moe_select_top8(
+        ctx_handle: u64,
+        router_logits: u64,
+        exp_probs_b: u64,
+        n_exp: u32,
+        top_k: u32,
+        route_scale: f32,
+        sel_ids: u64,
+        sel_weights: u64,
+    ) -> i32 = "rq_hip_launch_moe_select_top8"
+    fn launch_moe_gate_up_situ(
+        ctx_handle: u64,
+        dtype_id: u32,
+        gu_weights: u64,
+        gu_scales: u64,
+        moe_in: u64,
+        sel_ids: u64,
+        n_in: u32,
+        d_ff: u32,
+        top_k: u32,
+        exp_byte_stride: u64,
+        beta: f32,
+        lb: f32,
+        hidden_out: u64,
+    ) -> i32 = "rq_hip_launch_moe_gate_up_situ"
+    fn launch_moe_down_accum(
+        ctx_handle: u64,
+        dtype_id: u32,
+        down_weights: u64,
+        down_scales: u64,
+        hidden_in: u64,
+        sel_ids: u64,
+        sel_weights: u64,
+        n_in: u32,
+        n_out: u32,
+        top_k: u32,
+        exp_byte_stride: u64,
+        conv_w: u64,
+        conv_state: u64,
+        residual: u64,
+        out: u64,
+    ) -> i32 = "rq_hip_launch_moe_down_accum"
+    fn launch_softcap_argmax(
+        ctx_handle: u64,
+        logits: u64,
+        n: u32,
+        cap: f32,
+        block_vals: u64,
+        block_ids: u64,
+        out_id: u64,
+    ) -> i32 = "rq_hip_launch_softcap_argmax"
+}
+
+pub fn decode_err_buf(buf: [u8], len: u32) -> str {
+    let n = len.to_u64()
+    let clamped = if n <= buf.len() { n } else { buf.len() }
+    std.text.from_utf8_lossy(buf[0..clamped])
+}
+
+pub fn check_status(status: i32, op: str) needs { HipRtRaw } fails { HipError } {
+    if status == 0 {
+        return
+    }
+    let buf: [u8; 512] = [0; 512]
+    let len = HipRtRaw.err_str(status, mut buf)
+    fail HipError.Runtime {
+        code: status
+        op: op.clone()
+        message: decode_err_buf(buf, len)
+    }
+}
+
+pub fn alloc_dev(size: u64, op: str) -> u64 needs { HipRtRaw } fails { HipError } {
+    let ptr: u64 = 0
+    let status: i32 = 0
+    let err_buf: [u8; 512] = [0; 512]
+    let err_len: u32 = 0
+    let rc = HipRtRaw.malloc(size, mut ptr, mut status, mut err_buf, mut err_len)
+    if rc == RT_UNAVAILABLE {
+        fail HipError.Unavailable { reason: decode_err_buf(err_buf, err_len) }
+    }
+    if rc != RT_OK {
+        fail HipError.Runtime {
+            code: status
+            op: op.clone()
+            message: decode_err_buf(err_buf, err_len)
+        }
+    }
+    ptr
+}
+
+pub fn create_ctx(device_idx: i32, hsaco: [u8]) -> u64 needs { HipRtRaw } fails { HipError } {
+    let handle: u64 = 0
+    let status: i32 = 0
+    let err_buf: [u8; 512] = [0; 512]
+    let err_len: u32 = 0
+    let rc = HipRtRaw.ctx_create(device_idx, hsaco, mut handle, mut status, mut err_buf, mut err_len)
+    if rc == RT_UNAVAILABLE {
+        fail HipError.Unavailable { reason: decode_err_buf(err_buf, err_len) }
+    }
+    if rc != RT_OK {
+        fail HipError.Runtime {
+            code: status
+            op: "ctx_create"
+            message: decode_err_buf(err_buf, err_len)
+        }
+    }
+    handle
+}
+
+pub linear struct WeightMapping {
+    pub kind: WeightStorageKind
+    pub dev_base: u64
+    pub registered_host_ptr: u64
+    pub byte_size: u64
+}
+
+pub fn map_weights(file_bytes: [u8], mode: WeightMode) -> WeightMapping needs { HipRtRaw } fails { HipError } {
+    let dev_ptr: u64 = 0
+    let host_ptr: u64 = 0
+    let status: i32 = 0
+    let err_buf: [u8; 512] = [0; 512]
+    let err_len: u32 = 0
+
+    let prefer_copy = match mode {
+        .Copy => true
+        .Mapped => false
+        .Auto => {
+            let gpu_free: u64 = 0
+            let gpu_total: u64 = 0
+            let mrc = HipRtRaw.mem_info(mut gpu_free, mut gpu_total)
+            let headroom: u64 = 4 * 1024 * 1024 * 1024
+            mrc == 0 && gpu_free > file_bytes.len() + headroom
+        }
+    }
+
+    if prefer_copy {
+        let rc = HipRtRaw.weights_upload(file_bytes, mut dev_ptr, mut status, mut err_buf, mut err_len)
+        if rc == RT_OK {
+            return WeightMapping {
+                kind: .DeviceCopy
+                dev_base: dev_ptr
+                registered_host_ptr: 0
+                byte_size: file_bytes.len()
+            }
+        }
+        if mode is .Copy {
+            if rc == RT_UNAVAILABLE {
+                fail HipError.Unavailable { reason: decode_err_buf(err_buf, err_len) }
+            }
+            fail HipError.Runtime {
+                code: status
+                op: "weights_upload"
+                message: decode_err_buf(err_buf, err_len)
+            }
+        }
+    }
+
+    let rc = HipRtRaw.weights_register(file_bytes, mut dev_ptr, mut host_ptr, mut status, mut err_buf, mut err_len)
+    if rc == RT_OK {
+        return WeightMapping {
+            kind: .MappedUma
+            dev_base: dev_ptr
+            registered_host_ptr: host_ptr
+            byte_size: file_bytes.len()
+        }
+    }
+    if rc == RT_UNAVAILABLE {
+        fail HipError.Unavailable { reason: decode_err_buf(err_buf, err_len) }
+    }
+    fail HipError.Runtime {
+        code: status
+        op: "hipHostRegister"
+        message: decode_err_buf(err_buf, err_len)
+    }
+}
+
+pub fn release_weights(move m: WeightMapping) needs { HipRtRaw } {
+    let WeightMapping { kind, dev_base, registered_host_ptr, .. } = m
+    match kind {
+        .MappedUma => {
+            if registered_host_ptr != 0 {
+                let _ = HipRtRaw.weights_unregister(registered_host_ptr)
+            }
+        }
+        .DeviceCopy => {
+            if dev_base != 0 {
+                let _ = HipRtRaw.free(dev_base)
+            }
+        }
+    }
+}
