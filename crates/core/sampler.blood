@@ -1,58 +1,616 @@
 namespace redquill_core.sampler
 
+priv const SOFTMAX_BLOCK: u64 = 256
+priv const EXP_FLOOR_SIGMA: f32 = 87.0
+priv const TOP_P_HEAD_SIGMA: f32 = 10.0
+priv const INV_2_POW_24: f32 = 1.0 / 16777216.0
+priv const INV_2_POW_53: f64 = 1.0 / 9007199254740992.0
+
 @derive(Copy, Eq)
 pub struct ScoredToken {
     pub id: u32
     pub logit: f32
 }
 
-@overflow(wrap)
-pub fn greedy_argmax(logits: [f32]) -> u32 {
-    let best_id: u32 = 0
-    let best_val = std.f32.NEG_INFINITY
-    let found = false
-    for i in 0..logits.len() {
-        let v = logits[i]
-        if !std.f32.is_nan(v) && (!found || v > best_val) {
-            best_val = v
-            best_id = i.to_u32()
-            found = true
-        }
+@derive(Copy)
+priv struct WeightedToken {
+    id: u32
+    logit: f32
+    weight: f32
+}
+
+@derive(Copy, Eq)
+pub enum SamplerConfigError {
+    InvalidTemperature { value: f32 }
+    InvalidTopP { value: f32 }
+    InvalidMinP { value: f32 }
+}
+
+pub fn SamplerConfigError.describe(e: SamplerConfigError) -> str {
+    match e {
+        .InvalidTemperature { value } => "invalid sampler temperature $value; provide a finite value >= 0.0"
+        .InvalidTopP { value } => "invalid sampler top_p $value; provide a finite value in (0.0, 1.0]"
+        .InvalidMinP { value } => "invalid sampler min_p $value; provide a finite value in [0.0, 1.0]"
     }
-    best_id
+}
+
+@derive(Copy, Eq)
+pub struct SamplerConfig {
+    pub temperature: f32
+    pub top_k: u32
+    pub top_p: f32
+    pub min_p: f32
+    pub seed: u64
+}
+
+pub fn SamplerConfig.new(
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+    seed: u64,
+) -> SamplerConfig fails { SamplerConfigError } {
+    if !std.f32.is_finite(temperature) || temperature < 0.0 {
+        fail SamplerConfigError.InvalidTemperature { value: temperature }
+    }
+    if !std.f32.is_finite(top_p) || top_p <= 0.0 || top_p > 1.0 {
+        fail SamplerConfigError.InvalidTopP { value: top_p }
+    }
+    if !std.f32.is_finite(min_p) || min_p < 0.0 || min_p > 1.0 {
+        fail SamplerConfigError.InvalidMinP { value: min_p }
+    }
+    let clean_temp: f32 = if temperature == 0.0 { 0.0 } else { temperature }
+    let clean_min_p: f32 = if min_p == 0.0 { 0.0 } else { min_p }
+    SamplerConfig {
+        temperature: clean_temp
+        top_k
+        top_p
+        min_p: clean_min_p
+        seed
+    }
+}
+
+pub fn SamplerConfig.greedy() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.0
+        top_k: 0
+        top_p: 1.0
+        min_p: 0.0
+        seed: 0
+    }
+}
+
+pub fn SamplerConfig.inkling2_default(seed: u64) -> SamplerConfig {
+    SamplerConfig {
+        temperature: 1.0
+        top_k: 0
+        top_p: 1.0
+        min_p: 0.0
+        seed
+    }
+}
+
+pub fn SamplerConfig.is_greedy(cfg: SamplerConfig) -> bool {
+    cfg.temperature <= 0.0 || cfg.top_k == 1
+}
+
+@derive(Copy, Eq)
+pub struct SamplerRng {
+    priv s0: u64
+    priv s1: u64
+    priv s2: u64
+    priv s3: u64
 }
 
 @overflow(wrap)
-pub fn top_k(logits: [f32], k: u64) -> Vec<ScoredToken> {
-    let n = logits.len()
-    let count = if k < n { k } else { n }
-    let out: Vec<ScoredToken> = Vec.with_capacity(count)
-    for _ in 0..count {
-        let best_id: u64 = 0
-        let best_val = std.f32.NEG_INFINITY
-        let found = false
-        for i in 0..n {
-            let v = logits[i]
-            if std.f32.is_nan(v) {
-                continue
-            }
-            let already = for j in 0..out.len() {
-                if out[j].id.to_u64() == i {
-                    break true
-                }
-            } else {
-                false
-            }
-            if !already && (!found || v > best_val) {
-                best_val = v
-                best_id = i
-                found = true
-            }
-        }
-        if !found {
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+pub fn SamplerRng.from_seed(seed: u64) -> SamplerRng {
+    let state = seed
+    let s0 = splitmix64_next(mut state)
+    let s1 = splitmix64_next(mut state)
+    let s2 = splitmix64_next(mut state)
+    let s3 = splitmix64_next(mut state)
+    SamplerRng { s0, s1, s2, s3 }
+}
+
+@overflow(wrap)
+pub fn SamplerRng.next_u64(mut rng: SamplerRng) -> u64 {
+    let result = std.u64.rotate_left(rng.s1 * 5, 7) * 9
+    let t = rng.s1 << 17
+    rng.s2 = rng.s2 ^ rng.s0
+    rng.s3 = rng.s3 ^ rng.s1
+    rng.s1 = rng.s1 ^ rng.s2
+    rng.s0 = rng.s0 ^ rng.s3
+    rng.s2 = rng.s2 ^ t
+    rng.s3 = std.u64.rotate_left(rng.s3, 45)
+    result
+}
+
+@overflow(wrap)
+pub fn SamplerRng.next_f64(mut rng: SamplerRng) -> f64 {
+    (rng.next_u64() >> 11).to_f64() * INV_2_POW_53
+}
+
+@overflow(wrap)
+pub fn SamplerRng.next_f32(mut rng: SamplerRng) -> f32 {
+    (rng.next_u64() >> 40).to_f32() * INV_2_POW_24
+}
+
+priv fn is_worse_scored(a: ScoredToken, b: ScoredToken) -> bool {
+    a.logit < b.logit || (a.logit == b.logit && a.id > b.id)
+}
+
+priv fn compare_scored_desc(a: ScoredToken, b: ScoredToken) -> std.Ordering {
+    if a.logit > b.logit {
+        .Less
+    } else if a.logit < b.logit {
+        .Greater
+    } else if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn compare_weighted_desc(a: WeightedToken, b: WeightedToken) -> std.Ordering {
+    if a.logit > b.logit {
+        .Less
+    } else if a.logit < b.logit {
+        .Greater
+    } else if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@overflow(wrap)
+priv fn sift_up_min(mut heap: Vec<ScoredToken>, start: u64) {
+    let idx = start
+    while idx > 0 {
+        let parent = (idx - 1) >> 1
+        if is_worse_scored(heap[idx], heap[parent]) {
+            heap.swap(idx, parent)
+            idx = parent
+        } else {
             break
         }
-        out.push(ScoredToken { id: best_id.to_u32(), logit: best_val })
+    }
+}
+
+@overflow(wrap)
+priv fn sift_down_min(mut heap: Vec<ScoredToken>, start: u64) {
+    let n = heap.len()
+    let idx = start
+    while true {
+        let left = (idx << 1) + 1
+        if left >= n {
+            break
+        }
+        let right = left + 1
+        let worst = if right < n && is_worse_scored(heap[right], heap[left]) {
+            right
+        } else {
+            left
+        }
+        if is_worse_scored(heap[worst], heap[idx]) {
+            heap.swap(idx, worst)
+            idx = worst
+        } else {
+            break
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn find_max_logit(logits: [f32]) -> (u32, f32, bool) {
+    let n = logits.len()
+    if n == 0 {
+        return (0, std.f32.NEG_INFINITY, false)
+    }
+    let best_val = std.f32.NEG_INFINITY
+    let best_id: u32 = 0
+    let i: u64 = 0
+    if n >= 16 {
+        let vmax0 = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+        let vmax1 = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+        let vidx0 = std.simd.u32x8.splat(0)
+        let vidx1 = std.simd.u32x8.splat(0)
+        let cur0 = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+        let cur1 = std.simd.u32x8.from_array([8, 9, 10, 11, 12, 13, 14, 15])
+        let step = std.simd.u32x8.splat(16)
+        while i + 16 <= n {
+            let v0 = std.simd.f32x8.load_slice(logits, i)
+            let v1 = std.simd.f32x8.load_slice(logits, i + 8)
+            let gt0 = v0 > vmax0
+            let gt1 = v1 > vmax1
+            vmax0 = std.simd.f32x8.select(gt0, v0, vmax0)
+            vidx0 = std.simd.u32x8.select(gt0, cur0, vidx0)
+            vmax1 = std.simd.f32x8.select(gt1, v1, vmax1)
+            vidx1 = std.simd.u32x8.select(gt1, cur1, vidx1)
+            cur0 = std.simd.u32x8.wrapping_add(cur0, step)
+            cur1 = std.simd.u32x8.wrapping_add(cur1, step)
+            i += 16
+        }
+        let vals0 = std.simd.f32x8.to_array(vmax0)
+        let ids0 = std.simd.u32x8.to_array(vidx0)
+        let vals1 = std.simd.f32x8.to_array(vmax1)
+        let ids1 = std.simd.u32x8.to_array(vidx1)
+        for lane in 0..8u64 {
+            let v = vals0[lane]
+            let id = ids0[lane]
+            if v > best_val || (v == best_val && id < best_id) {
+                best_val = v
+                best_id = id
+            }
+            let v2 = vals1[lane]
+            let id2 = ids1[lane]
+            if v2 > best_val || (v2 == best_val && id2 < best_id) {
+                best_val = v2
+                best_id = id2
+            }
+        }
+    }
+    while i < n {
+        let v = logits[i]
+        if v > best_val {
+            best_val = v
+            best_id = i.to_u32()
+        }
+        i += 1
+    }
+    if best_val > std.f32.NEG_INFINITY {
+        return (best_id, best_val, true)
+    }
+    for j in 0..n {
+        if !std.f32.is_nan(logits[j]) {
+            return (j.to_u32(), std.f32.NEG_INFINITY, true)
+        }
+    }
+    (0, std.f32.NEG_INFINITY, false)
+}
+
+@overflow(wrap)
+priv fn collect_top_k_heap(logits: [f32], k: u64) -> Vec<ScoredToken> {
+    let n = logits.len()
+    let limit = if k < n { k } else { n }
+    let heap: Vec<ScoredToken> = Vec.with_capacity(limit)
+    if limit == 0 {
+        return heap
+    }
+    let i: u64 = 0
+    while i < n && heap.len() < limit {
+        let v = logits[i]
+        if !std.f32.is_nan(v) {
+            let pos = heap.len()
+            heap.push(ScoredToken { id: i.to_u32(), logit: v })
+            sift_up_min(mut heap, pos)
+        }
+        i += 1
+    }
+    if heap.len() < limit {
+        return heap
+    }
+    let min_val = heap[0].logit
+    let vmin = std.simd.f32x8.splat(min_val)
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(logits, i)
+        let mask = std.simd.boolx8.bitmask(v > vmin)
+        if mask != 0 {
+            for lane in 0..8u64 {
+                if ((mask >> lane.to_u32()) & 1u32) != 0 {
+                    let idx = i + lane
+                    let lv = logits[idx]
+                    if lv > min_val {
+                        heap[0] = ScoredToken { id: idx.to_u32(), logit: lv }
+                        sift_down_min(mut heap, 0)
+                        min_val = heap[0].logit
+                    }
+                }
+            }
+            vmin = std.simd.f32x8.splat(min_val)
+        }
+        i += 8
+    }
+    while i < n {
+        let v = logits[i]
+        if v > min_val {
+            heap[0] = ScoredToken { id: i.to_u32(), logit: v }
+            sift_down_min(mut heap, 0)
+            min_val = heap[0].logit
+        }
+        i += 1
+    }
+    heap
+}
+
+@overflow(wrap)
+priv fn collect_above_threshold(logits: [f32], threshold: f32) -> Vec<ScoredToken> {
+    let n = logits.len()
+    let out: Vec<ScoredToken> = Vec.with_capacity(64)
+    let vthresh = std.simd.f32x8.splat(threshold)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(logits, i)
+        let mask = std.simd.boolx8.bitmask(v >= vthresh)
+        if mask != 0 {
+            for lane in 0..8u64 {
+                if ((mask >> lane.to_u32()) & 1u32) != 0 {
+                    let idx = i + lane
+                    out.push(ScoredToken { id: idx.to_u32(), logit: logits[idx] })
+                }
+            }
+        }
+        i += 8
+    }
+    while i < n {
+        let v = logits[i]
+        if v >= threshold {
+            out.push(ScoredToken { id: i.to_u32(), logit: v })
+        }
+        i += 1
     }
     out
+}
+
+pub fn greedy_argmax(logits: [f32]) -> u32 {
+    let (best_id, _, _) = find_max_logit(logits)
+    best_id
+}
+
+pub fn top_k(logits: [f32], k: u64) -> Vec<ScoredToken> {
+    let out = collect_top_k_heap(logits, k)
+    out.sort_unstable_by(|a, b| compare_scored_desc(a, b))
+    out
+}
+
+@overflow(wrap)
+priv fn sample_scored_candidates(
+    mut candidates: Vec<ScoredToken>,
+    max_logit: f32,
+    max_id: u32,
+    inv_temp: f32,
+    top_p: f32,
+    mut rng: SamplerRng,
+) -> u32 {
+    let count = candidates.len()
+    if count == 0 {
+        return max_id
+    }
+    if count == 1 {
+        return candidates[0].id
+    }
+    if top_p < 1.0 {
+        candidates.sort_unstable_by(|a, b| compare_scored_desc(a, b))
+    }
+    let weights: Vec<f32> = Vec.with_capacity(count)
+    let total_mass: f64 = 0.0
+    for i in 0..count {
+        let scaled = (candidates[i].logit - max_logit) * inv_temp
+        let w: f32 = if scaled <= -EXP_FLOOR_SIGMA { 0.0 } else { std.f32.exp(scaled) }
+        weights.push(w)
+        total_mass += w.to_f64()
+    }
+    let keep = count
+    let sample_mass = total_mass
+    if top_p < 1.0 {
+        let target_mass = top_p.to_f64() * total_mass
+        let cum: f64 = 0.0
+        for i in 0..count {
+            cum += weights[i].to_f64()
+            if cum >= target_mass {
+                keep = i + 1
+                break
+            }
+        }
+        sample_mass = cum
+    }
+    if keep == 1 {
+        return candidates[0].id
+    }
+    let target = rng.next_f32().to_f64() * sample_mass
+    let acc: f64 = 0.0
+    let last_nonzero = max_id
+    for i in 0..keep {
+        let wd = weights[i].to_f64()
+        if wd > 0.0 {
+            last_nonzero = candidates[i].id
+        }
+        acc += wd
+        if target < acc {
+            return candidates[i].id
+        }
+    }
+    last_nonzero
+}
+
+@overflow(wrap)
+priv fn sample_top_p_full(
+    logits: [f32],
+    max_logit: f32,
+    max_id: u32,
+    temp: f32,
+    inv_temp: f32,
+    top_p: f32,
+    mut rng: SamplerRng,
+) -> u32 {
+    let n = logits.len()
+    let exp_floor = max_logit - EXP_FLOOR_SIGMA * temp
+    let head_floor = max_logit - TOP_P_HEAD_SIGMA * temp
+    let head: Vec<WeightedToken> = Vec.with_capacity(64)
+    let head_mass: f64 = 0.0
+    let total_mass: f64 = 0.0
+    for i in 0..n {
+        let v = logits[i]
+        if v >= head_floor {
+            let w = std.f32.exp((v - max_logit) * inv_temp)
+            head.push(WeightedToken { id: i.to_u32(), logit: v, weight: w })
+            let wd = w.to_f64()
+            head_mass += wd
+            total_mass += wd
+        } else if v >= exp_floor {
+            total_mass += std.f32.exp((v - max_logit) * inv_temp).to_f64()
+        }
+    }
+    let target_mass = top_p.to_f64() * total_mass
+    if head_mass < target_mass {
+        for i in 0..n {
+            let v = logits[i]
+            if v < head_floor && v >= exp_floor {
+                let w = std.f32.exp((v - max_logit) * inv_temp)
+                head.push(WeightedToken { id: i.to_u32(), logit: v, weight: w })
+            }
+        }
+    }
+    if head.len() == 0 {
+        return max_id
+    }
+    head.sort_unstable_by(|a, b| compare_weighted_desc(a, b))
+    let keep = head.len()
+    let cum: f64 = 0.0
+    for i in 0..head.len() {
+        cum += head[i].weight.to_f64()
+        if cum >= target_mass {
+            keep = i + 1
+            break
+        }
+    }
+    if keep == 1 {
+        return head[0].id
+    }
+    let target = rng.next_f32().to_f64() * cum
+    let acc: f64 = 0.0
+    let last_nonzero = head[0].id
+    for i in 0..keep {
+        let wd = head[i].weight.to_f64()
+        if wd > 0.0 {
+            last_nonzero = head[i].id
+        }
+        acc += wd
+        if target < acc {
+            return head[i].id
+        }
+    }
+    last_nonzero
+}
+
+@overflow(wrap)
+priv fn sample_full_softmax(
+    logits: [f32],
+    max_logit: f32,
+    max_id: u32,
+    temp: f32,
+    inv_temp: f32,
+    mut rng: SamplerRng,
+) -> u32 {
+    let n = logits.len()
+    let exp_floor = max_logit - EXP_FLOOR_SIGMA * temp
+    let n_blocks = (n + SOFTMAX_BLOCK - 1) / SOFTMAX_BLOCK
+    let block_sums: Vec<f64> = Vec.with_capacity(n_blocks)
+    let total_mass: f64 = 0.0
+    let start: u64 = 0
+    while start < n {
+        let end = if start + SOFTMAX_BLOCK < n { start + SOFTMAX_BLOCK } else { n }
+        let block_acc: f64 = 0.0
+        for i in start..end {
+            let v = logits[i]
+            if v >= exp_floor {
+                block_acc += std.f32.exp((v - max_logit) * inv_temp).to_f64()
+            }
+        }
+        block_sums.push(block_acc)
+        total_mass += block_acc
+        start = end
+    }
+    let target = rng.next_f32().to_f64() * total_mass
+    let prefix: f64 = 0.0
+    let chosen_block: u64 = 0
+    let found_block = for b in 0..block_sums.len() {
+        let next_prefix = prefix + block_sums[b]
+        if target < next_prefix {
+            chosen_block = b
+            break true
+        }
+        prefix = next_prefix
+    } else {
+        false
+    }
+    if !found_block {
+        return max_id
+    }
+    let rem = target - prefix
+    let b_start = chosen_block * SOFTMAX_BLOCK
+    let b_end = if b_start + SOFTMAX_BLOCK < n { b_start + SOFTMAX_BLOCK } else { n }
+    let local_acc: f64 = 0.0
+    let last_nonzero = max_id
+    for i in b_start..b_end {
+        let v = logits[i]
+        if v >= exp_floor {
+            let wd = std.f32.exp((v - max_logit) * inv_temp).to_f64()
+            if wd > 0.0 {
+                last_nonzero = i.to_u32()
+            }
+            local_acc += wd
+            if rem < local_acc {
+                return i.to_u32()
+            }
+        }
+    }
+    last_nonzero
+}
+
+@overflow(wrap)
+pub fn sample_next_token(logits: [f32], cfg: SamplerConfig, mut rng: SamplerRng) -> u32 {
+    let n = logits.len()
+    if n == 0 {
+        return 0
+    }
+    if cfg.is_greedy() || n == 1 {
+        return greedy_argmax(logits)
+    }
+
+    let (max_id, max_logit, found) = find_max_logit(logits)
+    if !found || !std.f32.is_finite(max_logit) {
+        return max_id
+    }
+
+    let temp = cfg.temperature
+    let inv_temp = 1.0 / temp
+    if !std.f32.is_finite(inv_temp) {
+        return max_id
+    }
+
+    let use_top_k = cfg.top_k > 0 && cfg.top_k.to_u64() < n
+
+    if cfg.min_p > 0.0 {
+        let threshold = max_logit + temp * std.f32.ln(cfg.min_p)
+        let candidates = collect_above_threshold(logits, threshold)
+        if use_top_k && candidates.len() > cfg.top_k.to_u64() {
+            candidates.sort_unstable_by(|a, b| compare_scored_desc(a, b))
+            candidates.truncate(cfg.top_k.to_u64())
+        }
+        return sample_scored_candidates(mut candidates, max_logit, max_id, inv_temp, cfg.top_p, mut rng)
+    }
+
+    if use_top_k {
+        let candidates = collect_top_k_heap(logits, cfg.top_k.to_u64())
+        return sample_scored_candidates(mut candidates, max_logit, max_id, inv_temp, cfg.top_p, mut rng)
+    }
+
+    if cfg.top_p < 1.0 {
+        return sample_top_p_full(logits, max_logit, max_id, temp, inv_temp, cfg.top_p, mut rng)
+    }
+
+    sample_full_softmax(logits, max_logit, max_id, temp, inv_temp, mut rng)
 }

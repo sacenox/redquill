@@ -10,3 +10,461 @@ test "selects greedy argmax and top-k descending" {
     assert top[1].id == 1
     assert top[2].id == 3
 }
+
+test "validates SamplerConfig bounds and presets" {
+    let g = SamplerConfig.greedy()
+    assert g.temperature == 0.0
+    assert g.top_k == 0
+    assert g.top_p == 1.0
+    assert g.min_p == 0.0
+    assert g.seed == 0
+    assert g.is_greedy()
+
+    let d = SamplerConfig.inkling2_default(42)
+    assert d.temperature == 1.0
+    assert d.top_k == 0
+    assert d.top_p == 1.0
+    assert d.min_p == 0.0
+    assert d.seed == 42
+    assert !d.is_greedy()
+
+    let ok = SamplerConfig.new(0.8, 40, 0.95, 0.05, 99)?
+    assert ok.temperature == 0.8
+    assert ok.top_k == 40
+    assert ok.top_p == 0.95
+    assert ok.min_p == 0.05
+    assert ok.seed == 99
+
+    let top1 = SamplerConfig.new(1.5, 1, 1.0, 0.0, 7)?
+    assert top1.is_greedy()
+
+    let neg_zero = SamplerConfig.new(-0.0, 0, 1.0, -0.0, 0)?
+    assert neg_zero.temperature == 0.0
+    assert neg_zero.min_p == 0.0
+    assert neg_zero.is_greedy()
+
+    let bad_temp_neg = try SamplerConfig.new(-0.1, 0, 1.0, 0.0, 0)
+    assert bad_temp_neg.is_err()
+    assert (try SamplerConfig.new(std.f32.NAN, 0, 1.0, 0.0, 0)).is_err()
+    assert (try SamplerConfig.new(std.f32.INFINITY, 0, 1.0, 0.0, 0)).is_err()
+
+    assert (try SamplerConfig.new(1.0, 0, 0.0, 0.0, 0)).is_err()
+    assert (try SamplerConfig.new(1.0, 0, -0.2, 0.0, 0)).is_err()
+    assert (try SamplerConfig.new(1.0, 0, 1.01, 0.0, 0)).is_err()
+    assert (try SamplerConfig.new(1.0, 0, std.f32.NAN, 0.0, 0)).is_err()
+
+    assert (try SamplerConfig.new(1.0, 0, 1.0, -0.01, 0)).is_err()
+    assert (try SamplerConfig.new(1.0, 0, 1.0, 1.01, 0)).is_err()
+    assert (try SamplerConfig.new(1.0, 0, 1.0, std.f32.NAN, 0)).is_err()
+
+    assert !SamplerConfigError.InvalidTemperature { value: -1.0 }.describe().is_empty()
+    assert !SamplerConfigError.InvalidTopP { value: 0.0 }.describe().is_empty()
+    assert !SamplerConfigError.InvalidMinP { value: 2.0 }.describe().is_empty()
+}
+
+test "SamplerRng produces deterministic uniform draws in [0, 1)" {
+    let r1 = SamplerRng.from_seed(0)
+    let r2 = SamplerRng.from_seed(0)
+    let r3 = SamplerRng.from_seed(1)
+
+    let diff_u64 = false
+    let sum_f32: f64 = 0.0
+    let sum_f64: f64 = 0.0
+    for _ in 0..1024 {
+        let a = r1.next_u64()
+        let b = r2.next_u64()
+        let c = r3.next_u64()
+        assert a == b
+        if a != c {
+            diff_u64 = true
+        }
+        let u32v = r1.next_f32()
+        let u32v2 = r2.next_f32()
+        assert u32v == u32v2
+        assert u32v >= 0.0 && u32v < 1.0
+        sum_f32 += u32v.to_f64()
+
+        let u64v = r1.next_f64()
+        let u64v2 = r2.next_f64()
+        assert u64v == u64v2
+        assert u64v >= 0.0 && u64v < 1.0
+        sum_f64 += u64v
+    }
+    assert diff_u64
+    let mean32 = sum_f32 / 1024.0
+    let mean64 = sum_f64 / 1024.0
+    assert mean32 > 0.4 && mean32 < 0.6
+    assert mean64 > 0.4 && mean64 < 0.6
+}
+
+test "greedy fast path matches argmax for temp=0 and top_k=1 without advancing rng" {
+    let logits: [f32; 6] = [-2.5, 4.0, 1.25, 4.0, 9.5, 3.0]
+    let expected = greedy_argmax(logits)
+    assert expected == 4
+
+    let rng_a = SamplerRng.from_seed(123)
+    let rng_before = rng_a
+    let cfg_t0 = SamplerConfig.greedy()
+    let allocs0 = std.perf.heap_allocs()
+    assert sample_next_token(logits, cfg_t0, mut rng_a) == expected
+    assert std.perf.heap_allocs() == allocs0
+    assert rng_a == rng_before
+
+    let cfg_k1 = SamplerConfig.new(2.5, 1, 0.5, 0.2, 123)?
+    let allocs1 = std.perf.heap_allocs()
+    assert sample_next_token(logits, cfg_k1, mut rng_a) == expected
+    assert std.perf.heap_allocs() == allocs1
+    assert rng_a == rng_before
+}
+
+test "seeded stochastic sampling is deterministic and varies across seeds on flat logits" {
+    let flat: [f32; 32] = [1.0; 32]
+    let cfg = SamplerConfig.inkling2_default(777)
+    let rng1 = SamplerRng.from_seed(cfg.seed)
+    let rng2 = SamplerRng.from_seed(cfg.seed)
+    let rng3 = SamplerRng.from_seed(778)
+
+    let diff_seen = false
+    for _ in 0..64 {
+        let a = sample_next_token(flat, cfg, mut rng1)
+        let b = sample_next_token(flat, cfg, mut rng2)
+        let c = sample_next_token(flat, cfg, mut rng3)
+        assert a == b
+        assert a < 32
+        assert c < 32
+        if a != c {
+            diff_seen = true
+        }
+    }
+    assert diff_seen
+}
+
+test "top_k restricts draws to top K tokens with deterministic tie-breaking" {
+    let logits: [f32; 6] = [1.0, 5.0, 5.0, 5.0, 10.0, 2.0]
+    let cfg = SamplerConfig.new(1.0, 2, 1.0, 0.0, 11)?
+    let rng = SamplerRng.from_seed(cfg.seed)
+    let saw_4 = false
+    let saw_1 = false
+    for _ in 0..512 {
+        let tok = sample_next_token(logits, cfg, mut rng)
+        assert tok == 4 || tok == 1
+        if tok == 4 { saw_4 = true }
+        if tok == 1 { saw_1 = true }
+    }
+    assert saw_4
+    assert saw_1
+}
+
+test "min_p excludes low-probability tokens in log domain and retains threshold survivors" {
+    let logits: [f32; 4] = [3.0, 1.0, 0.0, -2.0]
+    let cfg = SamplerConfig.new(1.0, 0, 1.0, 0.1, 2025)?
+    let rng = SamplerRng.from_seed(cfg.seed)
+    let saw_0 = false
+    let saw_1 = false
+    for _ in 0..512 {
+        let tok = sample_next_token(logits, cfg, mut rng)
+        assert tok == 0 || tok == 1
+        if tok == 0 { saw_0 = true }
+        if tok == 1 { saw_1 = true }
+    }
+    assert saw_0
+    assert saw_1
+
+    let tied: [f32; 4] = [5.0, 2.0, 5.0, 4.9]
+    let cfg_exact = SamplerConfig.new(1.0, 0, 1.0, 1.0, 55)?
+    let rng2 = SamplerRng.from_seed(cfg_exact.seed)
+    let saw_t0 = false
+    let saw_t2 = false
+    for _ in 0..256 {
+        let tok = sample_next_token(tied, cfg_exact, mut rng2)
+        assert tok == 0 || tok == 2
+        if tok == 0 { saw_t0 = true }
+        if tok == 2 { saw_t2 = true }
+    }
+    assert saw_t0
+    assert saw_t2
+}
+
+test "top_p keeps minimal cumulative nucleus prefix" {
+    let logits: [f32; 3] = [std.f32.ln(0.6), std.f32.ln(0.3), std.f32.ln(0.1)]
+    let cfg_dom = SamplerConfig.new(1.0, 0, 0.5, 0.0, 99)?
+    let rng1 = SamplerRng.from_seed(cfg_dom.seed)
+    for _ in 0..128 {
+        assert sample_next_token(logits, cfg_dom, mut rng1) == 0
+    }
+
+    let cfg_two = SamplerConfig.new(1.0, 0, 0.85, 0.0, 99)?
+    let rng2 = SamplerRng.from_seed(cfg_two.seed)
+    let saw_0 = false
+    let saw_1 = false
+    for _ in 0..512 {
+        let tok = sample_next_token(logits, cfg_two, mut rng2)
+        assert tok == 0 || tok == 1
+        if tok == 0 { saw_0 = true }
+        if tok == 1 { saw_1 = true }
+    }
+    assert saw_0
+    assert saw_1
+
+    let flat: [f32; 8] = [0.0; 8]
+    let cfg_flat = SamplerConfig.new(1.0, 0, 0.3, 0.0, 17)?
+    let rng3 = SamplerRng.from_seed(cfg_flat.seed)
+    for _ in 0..256 {
+        let tok = sample_next_token(flat, cfg_flat, mut rng3)
+        assert tok <= 2
+    }
+}
+
+test "temperature sharpness concentrates on argmax at low temp and flattens at high temp" {
+    let logits: [f32; 4] = [1.0, 1.5, 1.2, 0.8]
+    let cfg_sharp = SamplerConfig.new(0.01, 0, 1.0, 0.0, 314)?
+    let rng_sharp = SamplerRng.from_seed(cfg_sharp.seed)
+    for _ in 0..256 {
+        assert sample_next_token(logits, cfg_sharp, mut rng_sharp) == 1
+    }
+
+    let cfg_hot = SamplerConfig.new(10.0, 0, 1.0, 0.0, 314)?
+    let rng_hot = SamplerRng.from_seed(cfg_hot.seed)
+    let hits: [u32; 4] = [0, 0, 0, 0]
+    for _ in 0..512 {
+        let tok = sample_next_token(logits, cfg_hot, mut rng_hot)
+        hits[tok.to_u64()] += 1
+    }
+    for i in 0..4u64 {
+        assert hits[i] > 50
+    }
+}
+
+test "combined min_p top_k and top_p pipeline composes cleanly" {
+    let logits: [f32; 6] = [10.0, 9.5, 9.2, 8.9, 2.0, -5.0]
+    let cfg = SamplerConfig.new(1.0, 3, 0.7, 0.2, 404)?
+    let rng = SamplerRng.from_seed(cfg.seed)
+    for _ in 0..256 {
+        let tok = sample_next_token(logits, cfg, mut rng)
+        assert tok == 0 || tok == 1
+    }
+}
+
+test "handles NaN, infinities, empty, single-element, and tiny temperature edge cases" {
+    let empty: Vec<f32> = []
+    let rng = SamplerRng.from_seed(1)
+    let cfg = SamplerConfig.inkling2_default(1)
+    assert sample_next_token(empty.view_of(), cfg, mut rng) == 0
+
+    let single: [f32; 1] = [3.5]
+    assert sample_next_token(single, cfg, mut rng) == 0
+    let single_nan: [f32; 1] = [std.f32.NAN]
+    assert sample_next_token(single_nan, cfg, mut rng) == 0
+    let single_ninf: [f32; 1] = [std.f32.NEG_INFINITY]
+    assert sample_next_token(single_ninf, cfg, mut rng) == 0
+
+    let all_nan: [f32; 4] = [std.f32.NAN; 4]
+    assert sample_next_token(all_nan, cfg, mut rng) == 0
+
+    let all_ninf: [f32; 4] = [std.f32.NEG_INFINITY; 4]
+    assert sample_next_token(all_ninf, cfg, mut rng) == 0
+
+    let with_pinf: [f32; 4] = [std.f32.NAN, 5.0, std.f32.INFINITY, 10.0]
+    assert sample_next_token(with_pinf, cfg, mut rng) == 2
+
+    let mixed: [f32; 6] = [
+        std.f32.NAN,
+        std.f32.NEG_INFINITY,
+        2.0,
+        std.f32.NAN,
+        2.0,
+        std.f32.NEG_INFINITY,
+    ]
+    let cfgs: [SamplerConfig; 4] = [
+        SamplerConfig.inkling2_default(9),
+        SamplerConfig.new(1.0, 3, 1.0, 0.0, 9)?,
+        SamplerConfig.new(1.0, 0, 0.9, 0.0, 9)?,
+        SamplerConfig.new(1.0, 0, 1.0, 0.1, 9)?,
+    ]
+    for c_idx in 0..4u64 {
+        let r = SamplerRng.from_seed(9)
+        for _ in 0..128 {
+            let tok = sample_next_token(mixed, cfgs[c_idx], mut r)
+            assert tok == 2 || tok == 4
+        }
+    }
+
+    let subnormal_temp = SamplerConfig.new(1.0e-40, 0, 1.0, 0.0, 1)?
+    let normal: [f32; 3] = [1.0, 5.0, 2.0]
+    assert sample_next_token(normal, subnormal_temp, mut rng) == 1
+}
+
+test "SIMD paths preserve exact tie-breaking and NaN handling across lane boundaries" {
+    let n: u64 = 37
+    let tied_cross: Vec<f32> = Vec.filled(n, -5.0)
+    tied_cross[0] = std.f32.NAN
+    tied_cross[7] = 8.0
+    tied_cross[19] = 8.0
+    tied_cross[23] = 8.0
+    tied_cross[35] = 8.0
+    tied_cross[36] = std.f32.NAN
+    assert greedy_argmax(tied_cross.view_of()) == 7
+
+    let top4 = top_k(tied_cross.view_of(), 4)
+    assert top4.len() == 4
+    assert top4[0].id == 7
+    assert top4[1].id == 19
+    assert top4[2].id == 23
+    assert top4[3].id == 35
+
+    let all_ninf_wide: Vec<f32> = Vec.filled(n, std.f32.NEG_INFINITY)
+    all_ninf_wide[0] = std.f32.NAN
+    all_ninf_wide[1] = std.f32.NAN
+    assert greedy_argmax(all_ninf_wide.view_of()) == 2
+    let rng = SamplerRng.from_seed(5)
+    assert sample_next_token(all_ninf_wide.view_of(), SamplerConfig.inkling2_default(5), mut rng) == 2
+
+    let all_nan_wide: Vec<f32> = Vec.filled(n, std.f32.NAN)
+    assert greedy_argmax(all_nan_wide.view_of()) == 0
+    assert sample_next_token(all_nan_wide.view_of(), SamplerConfig.inkling2_default(5), mut rng) == 0
+
+    let minp_overflow: Vec<f32> = Vec.filled(n, -20.0)
+    minp_overflow[2] = 10.0
+    minp_overflow[9] = 9.9
+    minp_overflow[10] = 9.8
+    minp_overflow[18] = 9.7
+    minp_overflow[34] = 9.6
+    let cfg_both = SamplerConfig.new(1.0, 3, 1.0, 0.1, 42)?
+    let r = SamplerRng.from_seed(cfg_both.seed)
+    for _ in 0..256 {
+        let tok = sample_next_token(minp_overflow.view_of(), cfg_both, mut r)
+        assert tok == 2 || tok == 9 || tok == 10
+    }
+}
+
+test "samples 100 draws cleanly across 200058 Inkling 2 vocab logits" {
+    let vocab: u64 = 200_058
+    let logits: Vec<f32> = Vec.with_capacity(vocab)
+    let fill_rng = SamplerRng.from_seed(1337)
+    for _ in 0..vocab {
+        let base = -6.0 + fill_rng.next_f32() * 8.0
+        logits.push(base)
+    }
+    logits[42] = 14.2
+    logits[1337] = 13.8
+    logits[100_000] = 13.1
+    logits[199_999] = 12.6
+
+    let cfg_minp = SamplerConfig.new(0.8, 40, 0.95, 0.05, 2026)?
+    let r1 = SamplerRng.from_seed(cfg_minp.seed)
+    let r2 = SamplerRng.from_seed(cfg_minp.seed)
+    for _ in 0..100 {
+        let a = sample_next_token(logits.view_of(), cfg_minp, mut r1)
+        let b = sample_next_token(logits.view_of(), cfg_minp, mut r2)
+        assert a == b
+        assert a.to_u64() < vocab
+    }
+
+    let cfg_minp_only = SamplerConfig.new(0.8, 0, 1.0, 0.05, 2026)?
+    let r_mo = SamplerRng.from_seed(cfg_minp_only.seed)
+    for _ in 0..100 {
+        let tok = sample_next_token(logits.view_of(), cfg_minp_only, mut r_mo)
+        assert tok == 42 || tok == 1337 || tok == 100_000 || tok == 199_999
+    }
+
+    let cfg_def = SamplerConfig.inkling2_default(2026)
+    let r3 = SamplerRng.from_seed(cfg_def.seed)
+    for _ in 0..100 {
+        let tok = sample_next_token(logits.view_of(), cfg_def, mut r3)
+        assert tok.to_u64() < vocab
+    }
+
+    let cfg_topk = SamplerConfig.new(0.8, 40, 0.95, 0.0, 2026)?
+    let r4 = SamplerRng.from_seed(cfg_topk.seed)
+    for _ in 0..100 {
+        let tok = sample_next_token(logits.view_of(), cfg_topk, mut r4)
+        assert tok.to_u64() < vocab
+    }
+
+    let cfg_topp = SamplerConfig.new(0.8, 0, 0.9, 0.0, 2026)?
+    let r5 = SamplerRng.from_seed(cfg_topp.seed)
+    for _ in 0..100 {
+        let tok = sample_next_token(logits.view_of(), cfg_topp, mut r5)
+        assert tok.to_u64() < vocab
+    }
+}
+
+priv fn make_bench_logits() -> Vec<f32> {
+    let vocab: u64 = 200_058
+    let logits: Vec<f32> = Vec.with_capacity(vocab)
+    let fill_rng = SamplerRng.from_seed(1337)
+    for _ in 0..vocab {
+        logits.push(-6.0 + fill_rng.next_f32() * 8.0)
+    }
+    logits[42] = 14.2
+    logits[1337] = 13.8
+    logits[100_000] = 13.1
+    logits[199_999] = 12.6
+    logits
+}
+
+pub fn bench_sample_greedy_200k(mut b: std.perf.Bencher) -> u64 {
+    let logits = make_bench_logits()
+    let cfg = SamplerConfig.greedy()
+    let rng = SamplerRng.from_seed(2026)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + std.u64.black_box(sample_next_token(logits.view_of(), cfg, mut rng).to_u64())
+    }
+    acc
+}
+
+pub fn bench_sample_min_p_200k(mut b: std.perf.Bencher) -> u64 {
+    let logits = make_bench_logits()
+    let cfg = SamplerConfig { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, seed: 2026 }
+    let rng = SamplerRng.from_seed(2026)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + std.u64.black_box(sample_next_token(logits.view_of(), cfg, mut rng).to_u64())
+    }
+    acc
+}
+
+pub fn bench_sample_min_p_only_200k(mut b: std.perf.Bencher) -> u64 {
+    let logits = make_bench_logits()
+    let cfg = SamplerConfig { temperature: 0.8, top_k: 0, top_p: 1.0, min_p: 0.05, seed: 2026 }
+    let rng = SamplerRng.from_seed(2026)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + std.u64.black_box(sample_next_token(logits.view_of(), cfg, mut rng).to_u64())
+    }
+    acc
+}
+
+pub fn bench_sample_top_k_200k(mut b: std.perf.Bencher) -> u64 {
+    let logits = make_bench_logits()
+    let cfg = SamplerConfig { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 2026 }
+    let rng = SamplerRng.from_seed(2026)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + std.u64.black_box(sample_next_token(logits.view_of(), cfg, mut rng).to_u64())
+    }
+    acc
+}
+
+pub fn bench_sample_top_p_200k(mut b: std.perf.Bencher) -> u64 {
+    let logits = make_bench_logits()
+    let cfg = SamplerConfig { temperature: 0.8, top_k: 0, top_p: 0.9, min_p: 0.0, seed: 2026 }
+    let rng = SamplerRng.from_seed(2026)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + std.u64.black_box(sample_next_token(logits.view_of(), cfg, mut rng).to_u64())
+    }
+    acc
+}
+
+pub fn bench_sample_default_200k(mut b: std.perf.Bencher) -> u64 {
+    let logits = make_bench_logits()
+    let cfg = SamplerConfig.inkling2_default(2026)
+    let rng = SamplerRng.from_seed(2026)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc + std.u64.black_box(sample_next_token(logits.view_of(), cfg, mut rng).to_u64())
+    }
+    acc
+}
