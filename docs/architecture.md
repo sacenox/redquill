@@ -14,15 +14,15 @@ flowchart LR
     HIP -->|"dlopen libamdhip64.so"| ROCM["ROCm HIP Runtime (gfx1150)"]
 ```
 
-- **`crates/core` (`redquill_core`):** Pure Blood (`caps: []`, zero FFI, zero `std.Unsafe`). Holds `gguf` (zero-copy `std.ReadMap` parser, dtype math, and `Inkling2Config` validator), `backend` (the swappable `Backend` service plus the pure-Blood `CpuBackend` reference path), and future `model`, `tokenizer`, `state`, and `sampler` modules.
-- **`crates/hip_ffi` (`redquill_hip_ffi`):** Thin FFI boundary isolating `extern service` declarations and C shims. Loads `libamdhip64.so` dynamically with `dlopen("libamdhip64.so", RTLD_LAZY)` so Blood's manifest linker allowlist stays untouched and missing ROCm libraries return a typed `BackendError.Unavailable` error.
-- **`crates/cli` (`redquill`):** Entry binary (`redquill.main`) wiring `std.sys.Host`, `std.os.Libc` (for `std.os.mmap_ro`), and the chosen `Backend` layer.
+- **`crates/core` (`redquill_core`):** Pure Blood (`caps: []`, zero FFI, zero `std.Unsafe`). Holds `dtype`, `gguf` (zero-copy `std.ReadMap` parser and `Inkling2Config` validator), `gguf_vocab`, `unicode_class`, `tokenizer` (byte-level BPE), `dequant`, `ops`, `state`, `model`, `sampler` (greedy argmax plus deterministic SIMD-accelerated temperature/top-k/top-p/min-p sampling), and `backend`.
+- **`crates/hip_ffi` (`redquill_hip_ffi`):** Thin FFI boundary isolating `extern service` declarations and C shims (`c/hip_probe.c`, `c/hip_runtime.c`) alongside custom `gfx1150` HIP kernels (`kernels/inkling2.hip`). Loads `libamdhip64.so` dynamically with `dlopen("libamdhip64.so", RTLD_LAZY)` and embeds the pre-compiled HSACO image via `scripts/build_kernels.sh` (`c/inkling2_hsaco.inc`) with optional `--hsaco PATH` override.
+- **`crates/cli` (`redquill`):** Single self-contained entry binary (`redquill.main`) wiring `std.sys.Host`, `std.os.Libc` (for `std.os.mmap_ro`), `std.tasks.PoolTasks`, and HIP/CPU execution across `inspect`, `probe`, `tokenize`, `run`, `eval-ids`, and `bench`.
 
 ### Swappable Backend Strategy
 
-1. **Pure-Blood CPU reference (`CpuBackend`):** Executes exact math layer-by-layer to verify numerical parity against the `llama.cpp` oracle.
-2. **Custom HIP `.hsaco` for `gfx1150` (`HipBackend`):** Initial primary GPU backend. Pre-compiles custom `gfx1150` kernels with `hipcc --genco --offload-arch=gfx1150` and dispatches them through `libamdhip64.so`, requiring no `rocblas`/`hipblas` packages.
-3. **Vulkan SPIR-V (deferred):** Benchmarked only after `HipBackend` reaches oracle parity and fused decode targets, so backend selection rests on real measurements.
+1. **Custom HIP `.hsaco` for `gfx1150` (`HipEngine` / `HipBackend`, default):** Primary GPU backend. Pre-compiles custom `gfx1150` kernels with `hipcc --genco --offload-arch=gfx1150`, embeds the `.hsaco` directly into `redquill`, and dispatches fused HIP Graph decode and WMMA batched prefill through `libamdhip64.so` with no `rocblas`/`hipblas` dependency.
+2. **Pure-Blood CPU reference (`--backend cpu`):** Executes exact math layer-by-layer to verify numerical parity against the `llama.cpp` oracle and serve as a portable fallback.
+3. **Vulkan SPIR-V (deferred):** Benchmarked only if needed after M3 HIP targets, so backend selection rests on real measurements.
 
 ## Inkling 2 Mini Dataflow
 
@@ -48,16 +48,23 @@ flowchart LR
 - **MoE with SiTU (all 24 layers):** 128 routed experts, `top_k = 8`, `d_ff = 1152`, F32 sigmoid router with `exp_probs_b` and `route_scale = 8.0`. Stacked `ffn_gate_up_exps` `[2304, 2304, 128]` and `ffn_down_exps` `[1152, 2304, 128]` apply per-expert `F32` `.scale` on layers `0..19` across all 3 passes, followed by SiTU (`beta = 4.0`, `lb = 25.0`), weighted sum, and `ffn_post_conv`.
 - **Final head:** Depth mix -> `output_norm` -> `output.weight` -> logit softcap `30.0 * tanh(x / 30.0)` -> slice `[:200058]`.
 
-## Oracle Baseline
+## Oracle Baseline and Measured `framey` Throughput
 
 - **Weights:** `/home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf` (Apache 2.0)
 - **Reference oracle:** `llama.cpp` (`b13838`, Vulkan RADV `gfx1150`, `-ngl 99 -fa 0`)
-- **Baseline throughput (`llama-bench -p 512 -n 128`):** `261.40 tok/s` (`pp512`), `16.20 tok/s` (`tg128`)
+
+| Engine / Backend (`framey`, `gfx1150`) | `pp512` (tok/s) | `tg128` (tok/s) |
+|---|---:|---:|
+| `llama.cpp` `b13838` Vulkan (`llama-bench -p 512 -n 128`) | `261.40` | `16.20` |
+| `redquill` HIP (`gfx1150`, HIP Graph decode + WMMA prefill) | `318.74` | `17.41` |
 
 ## Milestones
 
-- **M0 (Foundation):** Architecture spec, Blood `v0.0.28` workspace isolating FFI, zero-copy GGUF v3 parser and `Inkling2Config` validator (`redquill inspect`), and HIP `gfx1150` runtime probe (`redquill probe`).
-- **M1 (CPU Parity):** Byte-level BPE tokenizer (`200,058` vocab, `424,413` merges) and pure-Blood `CpuBackend` forward pass matching oracle logits and greedy tokens.
-- **M2 (HIP GPU Parity):** Custom `gfx1150` `.hsaco` kernels (`NVFP4`, `Q8_0`, `BF16`, `F32`, SiTU, ShortConv, Block AttnRes, RelBias SWA/Full attention, looped controllers) matching oracle logits.
-- **M3 (Fused Decode):** Kernel fusion and memory-traffic reduction targeting throughput above the `16.20 tok/s` `tg128` baseline.
-- **M4 (Backend Evaluation and Polish):** Benchmark alternative Vulkan SPIR-V backend against `HipBackend`, add streaming CLI/server ergonomics, and evaluate optional Phase 2 vision (`mmproj`) and speculative drafting.
+- **M0 (Foundation — implemented):** Architecture spec, Blood `v0.0.28` workspace isolating FFI, zero-copy GGUF v3 parser and `Inkling2Config` validator (`redquill inspect`), and HIP `gfx1150` runtime probe (`redquill probe`).
+- **M1 (CPU Parity — implemented):** Byte-level BPE tokenizer (`200,058` vocab, `424,413` merges) and pure-Blood CPU forward pass matching oracle logits and greedy tokens.
+- **M2 (HIP GPU Parity — implemented):** Custom `gfx1150` `.hsaco` kernels (`NVFP4`, `Q8_0`, `BF16`, `F32`, SiTU, ShortConv, Block AttnRes, RelBias SWA/Full attention, looped controllers) matching oracle logits and greedy generation.
+- **M3 (Fused Decode, Batched Prefill, Stochastic Sampling, and Unified CLI — implemented):**
+  - **M3a:** Fused `gfx1150` decode with HIP Graph capture and WMMA batched prefill surpassing the `llama.cpp` Vulkan baseline (`318.74 tok/s` `pp512`, `17.41 tok/s` `tg128`).
+  - **M3b:** Deterministic SIMD-accelerated pure-Blood stochastic sampler (`temperature`, `top_k`, `top_p`, `min_p`, seeded `xoshiro256**`).
+  - **M3c:** Unified self-contained `redquill` binary with embedded HSACO (`--hsaco` override), HIP as default backend (`--backend hip|cpu`), stochastic sampling flags, live streaming `--chat`/`--effort`, and built-in `redquill bench`.
+- **M4 (Backend Evaluation and Polish):** Benchmark alternative Vulkan SPIR-V backend against `HipBackend`, add server ergonomics, and evaluate optional Phase 2 vision (`mmproj`) and speculative drafting.

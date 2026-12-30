@@ -8,7 +8,8 @@ redquill implements a dedicated inference engine in the Blood programming langua
 ## Layout and commands
 
 - `workspace.blood`: Blood `v0.0.28` workspace manifest (`crates/core`, `crates/hip_ffi`, `crates/cli`).
-- `docs/architecture.md`: System architecture, Inkling 2 Mini dataflow, oracle baseline, and milestones M0–M4.
+- `docs/architecture.md`: System architecture, Inkling 2 Mini dataflow, oracle baseline, measured `framey` throughput, and milestones M0–M4.
+- `scripts/build_kernels.sh`: Compiles `crates/hip_ffi/kernels/inkling2.hip` to `crates/hip_ffi/kernels/inkling2.hsaco` and emits `crates/hip_ffi/c/inkling2_hsaco.inc` for embedding into `redquill`.
 - `crates/core/` (`redquill_core`, pure Blood, `caps: []`):
   - `dtype.blood` + `dtype_tests.blood`: Supported GGML dtypes (`F32`, `Q8_0`, `BF16`, `NVFP4`) and checked block byte-size math.
   - `gguf.blood` + `gguf_tests.blood`: Zero-copy `std.ReadMap` GGUF v3 parser, `Inkling2Config` validator, and tensor bounds/lookup checks.
@@ -19,22 +20,23 @@ redquill implements a dedicated inference engine in the Blood programming langua
   - `ops.blood` + `ops_tests.blood`: RMSNorm, per-head L2-clip, static/dynamic short-conv, Block AttnRes mix, loop controllers, SiTU, MoE router, GQA with relative bias and sinks, and logit softcap.
   - `state.blood` + `state_tests.blood`: 48-slot KV cache (40 SWA + 8 Full) and 48-slot short-conv state.
   - `model.blood`: `Inkling2Weights` loader and 24-layer / 48-visit looped CPU `forward_token`.
-  - `sampler.blood` + `sampler_tests.blood`: Greedy argmax and top-k logit selection.
+  - `sampler.blood` + `sampler_tests.blood`: Greedy argmax, top-k, top-p, min-p, temperature, and deterministic seeded stochastic sampling.
   - `backend.blood` + `backend_tests.blood`: Swappable `Backend` service and pure-Blood `CpuBackend` reference stub.
-- `crates/hip_ffi/` (`redquill_hip_ffi`): Thin FFI boundary (`hip_backend.blood`, `c/hip_probe.c`) loading `libamdhip64.so` via `dlopen` to implement `Backend` for `gfx1150`.
-- `crates/cli/` (`redquill`, entry `redquill.main`): CLI binary (`main.blood`) providing `inspect`, `probe`, `tokenize`, `eval-ids`, and `run`.
+- `crates/hip_ffi/` (`redquill_hip_ffi`): Thin FFI boundary (`hip_backend.blood`, `hip_runtime.blood`, `hip_engine.blood`, `c/hip_probe.c`, `c/hip_runtime.c`, `kernels/inkling2.hip`) loading `libamdhip64.so` via `dlopen` with embedded `gfx1150` HSACO kernels, HIP Graph decode, and WMMA batched prefill.
+- `crates/cli/` (`redquill`, entry `redquill.main`): Unified CLI binary (`main.blood`) providing `inspect`, `probe`, `tokenize`, `run`, `eval-ids`, and `bench` (HIP default with `--backend cpu` fallback).
 
 Run commands with Blood `v0.0.28` on `PATH` (`export PATH="$HOME/.blood/bin:$PATH"`):
 
 - Type-check: `blood check`
 - Lint: `blood lint`
 - Unit tests: `blood test`
-- Release build: `BLOOD_CPU=native blood build --release --lto thin redquill.main -o redquill`
+- Unified release build: `./scripts/build_kernels.sh && BLOOD_CPU=native blood build --release --lto thin redquill.main -o redquill`
 - Inspect weights: `./redquill inspect /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf`
 - Probe GPU: `./redquill probe`
 - Tokenize text: `./redquill tokenize /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf "Hello"`
-- Evaluate token IDs: `./redquill eval-ids /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf 32269 --steps 16`
 - Run inference: `./redquill run /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf "Hello" --steps 16`
+- Evaluate token IDs: `./redquill eval-ids /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf 32269 --steps 16`
+- Benchmark HIP throughput: `./redquill bench /home/sean/workbench/oracle/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --pp 512 --tg 128 --runs 3`
 
 ## Source of truth
 
