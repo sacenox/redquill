@@ -42,12 +42,6 @@ The chain is: user prompts/tasks -> design/idea docs -> code.
 - Don't test tools I already use. Verify only what you changed.
 - For docs and config edits, make the edit and say it's done. No audit, no caveats, no follow-up offers.
 
-## Prose
-
-> Keep it short and to the point. Never over or under state anything, convey factual truths.
-
-- Write in E-Prime. Avoid every form of the verb to be. Prefer active verbs that name the actor and the action.
-
 ## Code
 
 > **Write less code**
