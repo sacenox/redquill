@@ -1,0 +1,136 @@
+namespace redquill
+
+priv fn format_gib(bytes: u64) -> str {
+    let gib: u64 = 1024 * 1024 * 1024
+    let hundredths = (bytes / (gib / 100)) + if (bytes % (gib / 100)) * 2 >= (gib / 100) { 1 } else { 0 }
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac < 10 {
+        "$whole.0$frac GiB"
+    } else {
+        "$whole.$frac GiB"
+    }
+}
+
+priv fn format_mib(bytes: u64) -> str {
+    let mib: u64 = 1024 * 1024
+    let whole = bytes / mib
+    "$whole MiB"
+}
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: stdout write failed ($path)")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn run_inspect(path: str) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    let map = std.os.mmap_ro(path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap '$path' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let gguf = redquill_core.gguf.MappedGguf.from_map(move map) catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code }
+            std.sys.Stdio.eprintln("error: munmap '$path' failed (${e.name()}: ${e.message()})")
+            return 1
+        }
+        err => {
+            std.sys.Stdio.eprintln("error: inspect '$path' failed: ${err.describe()}")
+            return 1
+        }
+    }
+
+    let c = gguf.parsed.config
+    let dc = gguf.parsed.dtype_counts
+    let total_tensors = gguf.parsed.tensors.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("file: $path\n")
+    out.push_str("gguf: v${gguf.parsed.version} | kv=${gguf.parsed.kv_count} | alignment=${gguf.parsed.alignment} | data_offset=${gguf.parsed.data_offset} | file_size=${gguf.parsed.file_size} (${format_gib(gguf.parsed.file_size)})\n")
+    out.push_str("model: ${c.name} | arch=${c.architecture}\n")
+    out.push_str("layers: ${c.block_count} physical -> ${c.effective_visits} visits (loop [${c.loop_start}..${c.loop_end}) x${c.loop_count}, gate_rank=${c.loop_gate_rank}, varying=${c.loop_varying})\n")
+    out.push_str("dims: d_model=${c.embedding_length} | d_ff=${c.feed_forward_length} (expert=${c.expert_feed_forward_length}) | vocab=${c.vocab_size} (unpadded=${c.vocab_size_unpadded}) | ctx=${c.context_length}\n")
+    out.push_str("attention: H_q=${c.head_count} | H_kv=${c.head_count_kv} | d_k=${c.key_length} | d_v=${c.value_length} | rope_dim=${c.rope_dimension_count} | swa=${c.swa_layer_count} layers/${c.swa_visit_count} visits (W=${c.sliding_window}) | full=${c.full_layer_count} layers/${c.full_visit_count} visits\n")
+    out.push_str("rel_bias: d_rel=${c.relative_length} | extent=${c.relative_extent} | qk_clip=${c.qk_clip} | rel_clip=${c.relative_clip} | log_scale=(floor=${c.log_scale_floor}, alpha=${c.log_scale_alpha})\n")
+    out.push_str("moe: experts=${c.expert_count} | top_k=${c.expert_used_count} | route_scale=${c.expert_weights_scale} | situ=(beta=${c.situ_beta}, lb=${c.situ_linear_beta}) | softcap=${c.final_logit_softcapping}\n")
+    out.push_str("state: shortconv_l_cache=${c.shortconv_l_cache} | attn_res_block_size=${c.attn_res_block_size} | rms_norm_eps=${c.rms_norm_eps}\n")
+    out.push_str("tensors: $total_tensors verified in bounds | F32=${dc.f32} | Q8_0=${dc.q8_0} | BF16=${dc.bf16} | NVFP4=${dc.nvfp4}\n")
+    out.push_str("weights: ${gguf.parsed.total_weight_bytes} bytes (${format_gib(gguf.parsed.total_weight_bytes)})\n")
+
+    gguf.close() catch {
+        err => {
+            std.sys.Stdio.eprintln("error: munmap '$path' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let text = out.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: UTF-8 formatting failure")
+            return 1
+        }
+    }
+    write_stdout(text)
+}
+
+priv fn run_probe() -> u8 needs { redquill_core.backend.Backend, std.sys.Stdio } {
+    let report = redquill_core.backend.Backend.probe() catch {
+        redquill_core.backend.BackendError.Unavailable { reason } => {
+            std.sys.Stdio.eprintln("error: HIP backend unavailable: $reason")
+            return 1
+        }
+        redquill_core.backend.BackendError.RuntimeFailure { code, message } => {
+            std.sys.Stdio.eprintln("error: HIP runtime failure (code $code): $message")
+            return 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("backend: ${report.kind.name()}\n")
+    out.push_str("devices: ${report.devices.len()}\n")
+    for i in 0..report.devices.len() {
+        let d = report.devices[i]
+        out.push_str("device[${d.index}]: ${d.name} | arch=${d.arch} | cu=${d.compute_units} | warp=${d.warp_size} | integrated=${d.integrated}\n")
+        out.push_str("  memory: total=${d.total_mem_bytes} bytes (${format_mib(d.total_mem_bytes)}) | free=${d.free_mem_bytes} bytes (${format_mib(d.free_mem_bytes)})\n")
+        out.push_str("  hip: driver=${d.driver_version} | runtime=${d.runtime_version}\n")
+    }
+    let text = out.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: UTF-8 formatting failure")
+            return 1
+        }
+    }
+    write_stdout(text)
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: redquill <inspect <path.gguf> | probe>")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, redquill_hip_ffi.HipRaw, redquill_hip_ffi.HipBackend } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            return usage()
+        }
+        let cmd = args[0]
+        if cmd == "inspect" {
+            if args.len() != 2 {
+                return usage()
+            }
+            return run_inspect(args[1])
+        }
+        if cmd == "probe" {
+            if args.len() != 1 {
+                return usage()
+            }
+            return run_probe()
+        }
+        usage()
+    }
+}

@@ -1,0 +1,115 @@
+namespace redquill_hip_ffi
+
+const PROBE_OK: i32 = 0
+const PROBE_UNAVAILABLE: i32 = 1
+
+@repr(C)
+@derive(Copy)
+priv struct HipCountOut {
+    device_count: i32
+    driver_version: i32
+    runtime_version: i32
+    hip_status: i32
+    err_len: u32
+}
+
+@repr(C)
+@derive(Copy)
+priv struct HipDeviceOut {
+    total_mem_bytes: u64
+    free_mem_bytes: u64
+    compute_units: u32
+    warp_size: u32
+    integrated: u32
+    name_len: u32
+    arch_len: u32
+    hip_status: i32
+    err_len: u32
+}
+
+pub extern service HipRaw {
+    fn probe_count(mut out: HipCountOut, mut err_buf: [u8]) -> i32 = "rq_hip_probe_count"
+    fn probe_device(
+        index: i32,
+        mut out: HipDeviceOut,
+        mut name_buf: [u8],
+        mut arch_buf: [u8],
+        mut err_buf: [u8],
+    ) -> i32 = "rq_hip_probe_device"
+}
+
+priv fn decode_buf(buf: [u8], len: u32) -> str {
+    let n = len.to_u64()
+    let clamped = if n <= buf.len() { n } else { buf.len() }
+    std.text.from_utf8_lossy(buf[0..clamped])
+}
+
+pub layer HipBackend: redquill_core.backend.Backend needs { HipRaw } {
+    fn kind() -> redquill_core.backend.BackendKind { .Hip }
+
+    fn probe() -> redquill_core.backend.ProbeReport fails { redquill_core.backend.BackendError } {
+        let count_out = HipCountOut {
+            device_count: 0
+            driver_version: 0
+            runtime_version: 0
+            hip_status: 0
+            err_len: 0
+        }
+        let err_buf: [u8; 512] = [0; 512]
+        let rc = HipRaw.probe_count(mut count_out, mut err_buf)
+        if rc == PROBE_UNAVAILABLE {
+            fail redquill_core.backend.BackendError.Unavailable {
+                reason: decode_buf(err_buf, count_out.err_len)
+            }
+        }
+        if rc != PROBE_OK {
+            fail redquill_core.backend.BackendError.RuntimeFailure {
+                code: count_out.hip_status
+                message: decode_buf(err_buf, count_out.err_len)
+            }
+        }
+        let devices: Vec<redquill_core.backend.DeviceInfo> = []
+        let n_dev = if count_out.device_count > 0 { count_out.device_count.to_u64() } else { 0 }
+        for i in 0..n_dev {
+            let dev_out = HipDeviceOut {
+                total_mem_bytes: 0
+                free_mem_bytes: 0
+                compute_units: 0
+                warp_size: 0
+                integrated: 0
+                name_len: 0
+                arch_len: 0
+                hip_status: 0
+                err_len: 0
+            }
+            let name_buf: [u8; 256] = [0; 256]
+            let arch_buf: [u8; 256] = [0; 256]
+            let dev_err: [u8; 512] = [0; 512]
+            let drc = HipRaw.probe_device(i.to_i32(), mut dev_out, mut name_buf, mut arch_buf, mut dev_err)
+            if drc == PROBE_UNAVAILABLE {
+                fail redquill_core.backend.BackendError.Unavailable {
+                    reason: decode_buf(dev_err, dev_out.err_len)
+                }
+            }
+            if drc != PROBE_OK {
+                fail redquill_core.backend.BackendError.RuntimeFailure {
+                    code: dev_out.hip_status
+                    message: decode_buf(dev_err, dev_out.err_len)
+                }
+            }
+            devices.push(redquill_core.backend.DeviceInfo {
+                index: i.to_u32()
+                name: decode_buf(name_buf, dev_out.name_len)
+                arch: decode_buf(arch_buf, dev_out.arch_len)
+                total_mem_bytes: dev_out.total_mem_bytes
+                free_mem_bytes: dev_out.free_mem_bytes
+                compute_units: dev_out.compute_units
+                warp_size: dev_out.warp_size
+                integrated: dev_out.integrated != 0
+                driver_version: count_out.driver_version
+                runtime_version: count_out.runtime_version
+            })
+        }
+        redquill_core.backend.ProbeReport { kind: .Hip, devices }
+    }
+}
