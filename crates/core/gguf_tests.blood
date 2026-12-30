@@ -217,3 +217,55 @@ test "rejects non-inkling2 architecture, non-zero RoPE, unsupported dtype, and t
     let truncated = build_synthetic_gguf("inkling2_loop", 0, 40, true)
     assert (try parse_bytes(truncated)).is_err()
 }
+
+test "looks up tensors by name and validates shape and dtype" {
+    let raw = build_synthetic_gguf("inkling2_loop", 0, 40, false)
+    let map = std.ReadMap.from_bytes(move raw)
+    let gguf = MappedGguf.from_map(move map)?
+
+    let dims_nvfp4: [u64; 2] = [64, 2]
+    let wrong_dims: [u64; 2] = [64, 3]
+    let r_tref = try gguf.parsed.tensor_ref_typed("t_nvfp4", .Nvfp4, dims_nvfp4)
+    let slice_len: u64 = 0
+    let first_byte: u8 = 0
+    let tref_idx: u64 = 0
+    let tref_span: u64 = 0
+    if r_tref is .Ok(tref) {
+        tref_idx = tref.index
+        tref_span = tref.end - tref.start
+        let s = gguf.tensor_slice(tref)
+        slice_len = s.len()
+        first_byte = s[0]
+    }
+    let direct_len: u64 = 0
+    let direct_first: u8 = 0
+    if (try gguf.tensor_bytes_by_name("t_nvfp4", .Nvfp4, dims_nvfp4)) is .Ok(d) {
+        direct_len = d.len()
+        direct_first = d[0]
+    }
+    let missing_err = (try gguf.parsed.tensor_ref_typed("missing", .Nvfp4, dims_nvfp4)).is_err()
+    let dtype_err = (try gguf.parsed.tensor_ref_typed("t_nvfp4", .Q8_0, dims_nvfp4)).is_err()
+    let shape_err = (try gguf.parsed.tensor_ref_typed("t_nvfp4", .Nvfp4, wrong_dims)).is_err()
+    let opt_missing_ok = match (try gguf.parsed.try_tensor_ref_typed("missing", .F32, dims_nvfp4)) {
+        .Ok(opt) => opt.is_none()
+        .Err(_) => false
+    }
+    let opt_present_ok = match (try gguf.parsed.try_tensor_ref_typed("t_nvfp4", .Nvfp4, dims_nvfp4)) {
+        .Ok(opt) => opt.is_some()
+        .Err(_) => false
+    }
+    gguf.close()?
+
+    assert r_tref.is_ok()
+    assert tref_idx == 3
+    assert tref_span == 72
+    assert slice_len == 72
+    assert first_byte == 160
+    assert direct_len == 72
+    assert direct_first == 160
+    assert missing_err
+    assert dtype_err
+    assert shape_err
+    assert opt_missing_ok
+    assert opt_present_ok
+}

@@ -1,0 +1,330 @@
+namespace redquill_core.dequant
+
+const E2M1_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+]
+
+pub fn f16_to_f32(bits: u16) -> f32 {
+    std.f16.from_bits(bits).to_f32()
+}
+
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16)
+}
+
+@overflow(wrap)
+pub fn ue4m3_to_f32(raw: u8) -> f32 {
+    let u = raw & 0x7F
+    if u == 0 || u == 0x7F {
+        return 0.0
+    }
+    let exp = ((u >> 3) & 0xF).to_u32()
+    let man = (u & 0x7).to_u32()
+    if exp == 0 {
+        man.to_f32() * 0.001953125
+    } else {
+        std.f32.from_bits(((exp + 120) << 23) | (man << 20))
+    }
+}
+
+@overflow(wrap)
+pub fn read_f32(bytes: [u8], idx: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, idx * 4))
+}
+
+@overflow(wrap)
+pub fn dequant_row(dtype: redquill_core.dtype.TensorDtype, row_bytes: [u8], mut out: [f32]) {
+    let n = out.len()
+    match dtype {
+        .F32 => {
+            for i in 0..n {
+                out[i] = std.f32.from_bits(std.bytes.load_u32_le(row_bytes, i * 4))
+            }
+        }
+        .Bf16 => {
+            for i in 0..n {
+                out[i] = bf16_to_f32(std.bytes.load_u16_le(row_bytes, i * 2))
+            }
+        }
+        .Q8_0 => {
+            let nb = n / 32
+            for b in 0..nb {
+                let boff = b * 34
+                let d = f16_to_f32(std.bytes.load_u16_le(row_bytes, boff))
+                let base = b * 32
+                let qoff = boff + 2
+                for j in 0..32 {
+                    out[base + j] = row_bytes[qoff + j].to_i8().to_f32() * d
+                }
+            }
+        }
+        .Nvfp4 => {
+            let nb = n / 64
+            for b in 0..nb {
+                let boff = b * 36
+                let base = b * 64
+                for s in 0..4 {
+                    let d = ue4m3_to_f32(row_bytes[boff + s])
+                    let qoff = boff + 4 + s * 8
+                    let sbase = base + s * 16
+                    for j in 0..8 {
+                        let byte = row_bytes[qoff + j]
+                        let lo = (byte & 0x0F).to_u64()
+                        let hi = (byte >> 4).to_u64()
+                        out[sbase + j] = E2M1_LUT[lo] * d
+                        out[sbase + 8 + j] = E2M1_LUT[hi] * d
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn dot_f32(row_bytes: [u8], x: [f32]) -> f32 {
+    let n = x.len()
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 16 <= n {
+        let w0 = std.simd.f32x8.load(row_bytes, i * 4)
+        let x0 = std.simd.f32x8.load_slice(x, i)
+        acc0 = std.simd.f32x8.fma(w0, x0, acc0)
+        let w1 = std.simd.f32x8.load(row_bytes, (i + 8) * 4)
+        let x1 = std.simd.f32x8.load_slice(x, i + 8)
+        acc1 = std.simd.f32x8.fma(w1, x1, acc1)
+        i += 16
+    }
+    let sum = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while i < n {
+        let w = std.f32.from_bits(std.bytes.load_u32_le(row_bytes, i * 4))
+        sum += w * x[i]
+        i += 1
+    }
+    sum
+}
+
+@overflow(wrap)
+pub fn dot_bf16(row_bytes: [u8], x: [f32]) -> f32 {
+    let n = x.len()
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let off = i * 2
+        let w = std.simd.f32x8.from_array([
+            bf16_to_f32(std.bytes.load_u16_le(row_bytes, off)),
+            bf16_to_f32(std.bytes.load_u16_le(row_bytes, off + 2)),
+            bf16_to_f32(std.bytes.load_u16_le(row_bytes, off + 4)),
+            bf16_to_f32(std.bytes.load_u16_le(row_bytes, off + 6)),
+            bf16_to_f32(std.bytes.load_u16_le(row_bytes, off + 8)),
+            bf16_to_f32(std.bytes.load_u16_le(row_bytes, off + 10)),
+            bf16_to_f32(std.bytes.load_u16_le(row_bytes, off + 12)),
+            bf16_to_f32(std.bytes.load_u16_le(row_bytes, off + 14)),
+        ])
+        let xv = std.simd.f32x8.load_slice(x, i)
+        acc = std.simd.f32x8.fma(w, xv, acc)
+        i += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        let w = bf16_to_f32(std.bytes.load_u16_le(row_bytes, i * 2))
+        sum += w * x[i]
+        i += 1
+    }
+    sum
+}
+
+@overflow(wrap)
+pub fn dot_q8_0(row_bytes: [u8], x: [f32]) -> f32 {
+    let nb = x.len() / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let boff = b * 34
+        let d = f16_to_f32(std.bytes.load_u16_le(row_bytes, boff))
+        let q = boff + 2
+        let base = b * 32
+
+        let w0 = std.simd.f32x8.from_array([
+            row_bytes[q].to_i8().to_f32(),
+            row_bytes[q + 1].to_i8().to_f32(),
+            row_bytes[q + 2].to_i8().to_f32(),
+            row_bytes[q + 3].to_i8().to_f32(),
+            row_bytes[q + 4].to_i8().to_f32(),
+            row_bytes[q + 5].to_i8().to_f32(),
+            row_bytes[q + 6].to_i8().to_f32(),
+            row_bytes[q + 7].to_i8().to_f32(),
+        ])
+        let w1 = std.simd.f32x8.from_array([
+            row_bytes[q + 8].to_i8().to_f32(),
+            row_bytes[q + 9].to_i8().to_f32(),
+            row_bytes[q + 10].to_i8().to_f32(),
+            row_bytes[q + 11].to_i8().to_f32(),
+            row_bytes[q + 12].to_i8().to_f32(),
+            row_bytes[q + 13].to_i8().to_f32(),
+            row_bytes[q + 14].to_i8().to_f32(),
+            row_bytes[q + 15].to_i8().to_f32(),
+        ])
+        let w2 = std.simd.f32x8.from_array([
+            row_bytes[q + 16].to_i8().to_f32(),
+            row_bytes[q + 17].to_i8().to_f32(),
+            row_bytes[q + 18].to_i8().to_f32(),
+            row_bytes[q + 19].to_i8().to_f32(),
+            row_bytes[q + 20].to_i8().to_f32(),
+            row_bytes[q + 21].to_i8().to_f32(),
+            row_bytes[q + 22].to_i8().to_f32(),
+            row_bytes[q + 23].to_i8().to_f32(),
+        ])
+        let w3 = std.simd.f32x8.from_array([
+            row_bytes[q + 24].to_i8().to_f32(),
+            row_bytes[q + 25].to_i8().to_f32(),
+            row_bytes[q + 26].to_i8().to_f32(),
+            row_bytes[q + 27].to_i8().to_f32(),
+            row_bytes[q + 28].to_i8().to_f32(),
+            row_bytes[q + 29].to_i8().to_f32(),
+            row_bytes[q + 30].to_i8().to_f32(),
+            row_bytes[q + 31].to_i8().to_f32(),
+        ])
+
+        let s0 = std.simd.f32x8.mul(w0, std.simd.f32x8.load_slice(x, base))
+        let s1 = std.simd.f32x8.mul(w1, std.simd.f32x8.load_slice(x, base + 8))
+        let s2 = std.simd.f32x8.fma(w2, std.simd.f32x8.load_slice(x, base + 16), s0)
+        let s3 = std.simd.f32x8.fma(w3, std.simd.f32x8.load_slice(x, base + 24), s1)
+        total += d * std.simd.f32x8.reduce_add(std.simd.f32x8.add(s2, s3))
+    }
+    total
+}
+
+@overflow(wrap)
+pub fn dot_nvfp4(row_bytes: [u8], x: [f32]) -> f32 {
+    let nb = x.len() / 64
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let boff = b * 36
+        let base = b * 64
+        for s in 0..4 {
+            let d = ue4m3_to_f32(row_bytes[boff + s])
+            if d == 0.0 {
+                continue
+            }
+            let q = boff + 4 + s * 8
+            let sbase = base + s * 16
+            let b0 = row_bytes[q]
+            let b1 = row_bytes[q + 1]
+            let b2 = row_bytes[q + 2]
+            let b3 = row_bytes[q + 3]
+            let b4 = row_bytes[q + 4]
+            let b5 = row_bytes[q + 5]
+            let b6 = row_bytes[q + 6]
+            let b7 = row_bytes[q + 7]
+
+            let wlo = std.simd.f32x8.from_array([
+                E2M1_LUT[(b0 & 0x0F).to_u64()],
+                E2M1_LUT[(b1 & 0x0F).to_u64()],
+                E2M1_LUT[(b2 & 0x0F).to_u64()],
+                E2M1_LUT[(b3 & 0x0F).to_u64()],
+                E2M1_LUT[(b4 & 0x0F).to_u64()],
+                E2M1_LUT[(b5 & 0x0F).to_u64()],
+                E2M1_LUT[(b6 & 0x0F).to_u64()],
+                E2M1_LUT[(b7 & 0x0F).to_u64()],
+            ])
+            let whi = std.simd.f32x8.from_array([
+                E2M1_LUT[(b0 >> 4).to_u64()],
+                E2M1_LUT[(b1 >> 4).to_u64()],
+                E2M1_LUT[(b2 >> 4).to_u64()],
+                E2M1_LUT[(b3 >> 4).to_u64()],
+                E2M1_LUT[(b4 >> 4).to_u64()],
+                E2M1_LUT[(b5 >> 4).to_u64()],
+                E2M1_LUT[(b6 >> 4).to_u64()],
+                E2M1_LUT[(b7 >> 4).to_u64()],
+            ])
+            let xlo = std.simd.f32x8.load_slice(x, sbase)
+            let xhi = std.simd.f32x8.load_slice(x, sbase + 8)
+            let acc = std.simd.f32x8.fma(wlo, xlo, std.simd.f32x8.mul(whi, xhi))
+            total += d * std.simd.f32x8.reduce_add(acc)
+        }
+    }
+    total
+}
+
+pub fn dot_row(dtype: redquill_core.dtype.TensorDtype, row_bytes: [u8], x: [f32]) -> f32 {
+    match dtype {
+        .F32 => dot_f32(row_bytes, x)
+        .Bf16 => dot_bf16(row_bytes, x)
+        .Q8_0 => dot_q8_0(row_bytes, x)
+        .Nvfp4 => dot_nvfp4(row_bytes, x)
+    }
+}
+
+priv fn choose_chunk_len(n_out: u64, width: u64) -> u64 {
+    let target_chunks = width * 4
+    if n_out <= target_chunks {
+        1
+    } else {
+        (n_out + target_chunks - 1) / target_chunks
+    }
+}
+
+@overflow(wrap)
+pub fn gemv(
+    dtype: redquill_core.dtype.TensorDtype,
+    w_bytes: [u8],
+    n_in: u64,
+    x: [f32],
+    mut out: [f32],
+    scale: f32,
+) needs { std.tasks.Tasks } {
+    let n_out = out.len()
+    if n_out == 0 {
+        return
+    }
+    let row_bytes = (n_in / dtype.block_elements()) * dtype.block_bytes()
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || n_out < 64 {
+        for r in 0..n_out {
+            let start = r * row_bytes
+            out[r] = dot_row(dtype, w_bytes[start..start + row_bytes], x) * scale
+        }
+        return
+    }
+    let chunk_len = choose_chunk_len(n_out, width)
+    std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut dst =>
+        let r0 = chunk_idx * chunk_len
+        for j in 0..dst.len() {
+            let start = (r0 + j) * row_bytes
+            dst[j] = dot_row(dtype, w_bytes[start..start + row_bytes], x) * scale
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn gemv_add(
+    dtype: redquill_core.dtype.TensorDtype,
+    w_bytes: [u8],
+    n_in: u64,
+    x: [f32],
+    mut out: [f32],
+    scale: f32,
+) needs { std.tasks.Tasks } {
+    let n_out = out.len()
+    if n_out == 0 {
+        return
+    }
+    let row_bytes = (n_in / dtype.block_elements()) * dtype.block_bytes()
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || n_out < 64 {
+        for r in 0..n_out {
+            let start = r * row_bytes
+            out[r] += dot_row(dtype, w_bytes[start..start + row_bytes], x) * scale
+        }
+        return
+    }
+    let chunk_len = choose_chunk_len(n_out, width)
+    std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut dst =>
+        let r0 = chunk_idx * chunk_len
+        for j in 0..dst.len() {
+            let start = (r0 + j) * row_bytes
+            dst[j] += dot_row(dtype, w_bytes[start..start + row_bytes], x) * scale
+        }
+    }
+}
