@@ -149,6 +149,13 @@ pub fn InferenceState.reset(mut s: InferenceState) {
     }
 }
 
+@derive(Copy, Eq)
+pub struct PrefixCheckpointMeta {
+    pub pos: u32
+    pub max_written_pos: u32
+    pub has_swa_snapshot: bool
+}
+
 pub fn swa_prefix_checkpoint_safe(checkpoint_pos: u32, max_written_pos: u32, swa_cap: u32) -> bool {
     if checkpoint_pos == 0 || swa_cap == 0 || max_written_pos < checkpoint_pos {
         return false
@@ -157,6 +164,82 @@ pub fn swa_prefix_checkpoint_safe(checkpoint_pos: u32, max_written_pos: u32, swa
         max_written_pos <= swa_cap
     } else {
         max_written_pos - checkpoint_pos <= 1
+    }
+}
+
+pub fn prefix_checkpoint_restorable(cp: PrefixCheckpointMeta, swa_cap: u32) -> bool {
+    if cp.pos == 0 || swa_cap == 0 || cp.max_written_pos < cp.pos {
+        return false
+    }
+    cp.has_swa_snapshot || swa_prefix_checkpoint_safe(cp.pos, cp.max_written_pos, swa_cap)
+}
+
+pub fn prefix_checkpoint_needs_swa_restore(cp: PrefixCheckpointMeta, swa_cap: u32) -> bool {
+    cp.has_swa_snapshot && !swa_prefix_checkpoint_safe(cp.pos, cp.max_written_pos, swa_cap)
+}
+
+pub fn prefix_checkpoint_survives_restore(cp_pos: u32, restore_pos: u32) -> bool {
+    cp_pos <= restore_pos
+}
+
+pub fn adaptive_swa_checkpoint_limit(
+    gpu_free_bytes: u64,
+    swa_snap_bytes: u64,
+    max_limit: u64,
+    headroom_bytes: u64,
+) -> u64 {
+    if swa_snap_bytes == 0 || max_limit == 0 || gpu_free_bytes <= headroom_bytes {
+        return 0
+    }
+    let fit = (gpu_free_bytes - headroom_bytes) / swa_snap_bytes
+    if fit < max_limit { fit } else { max_limit }
+}
+
+pub fn select_checkpoint_eviction(
+    metas: [PrefixCheckpointMeta],
+    swa_cap: u32,
+    require_swa: bool,
+) -> Option<u64> {
+    if metas.is_empty() {
+        return .None
+    }
+    if !require_swa {
+        for i in 0..metas.len() {
+            if !prefix_checkpoint_restorable(metas[i], swa_cap) {
+                return .Some(i)
+            }
+        }
+    }
+    let cand_count: u64 = 0
+    let min_idx: u64 = 0
+    let min_pos: u32 = std.u32.MAX
+    let second_idx: u64 = 0
+    let second_pos: u32 = std.u32.MAX
+    for i in 0..metas.len() {
+        if require_swa && !metas[i].has_swa_snapshot {
+            continue
+        }
+        let p = metas[i].pos
+        if cand_count == 0 {
+            min_idx = i
+            min_pos = p
+        } else if p < min_pos {
+            second_idx = min_idx
+            second_pos = min_pos
+            min_idx = i
+            min_pos = p
+        } else if cand_count == 1 || p < second_pos {
+            second_idx = i
+            second_pos = p
+        }
+        cand_count += 1
+    }
+    if cand_count == 0 {
+        .None
+    } else if cand_count == 1 {
+        .Some(min_idx)
+    } else {
+        .Some(second_idx)
     }
 }
 

@@ -40,3 +40,62 @@ test "matches strict token prefixes only" {
     assert !prefix_tokens_match(a, c)
     assert !prefix_tokens_match(a, d)
 }
+
+test "restores SWA-backed checkpoints across SWA ring wraparound" {
+    let no_snap = PrefixCheckpointMeta { pos: 200, max_written_pos: 1400, has_swa_snapshot: false }
+    let with_snap_wrapped = PrefixCheckpointMeta { pos: 200, max_written_pos: 1400, has_swa_snapshot: true }
+    let with_snap_unwrapped = PrefixCheckpointMeta { pos: 200, max_written_pos: 800, has_swa_snapshot: true }
+    let with_snap_at_tip = PrefixCheckpointMeta { pos: 1400, max_written_pos: 1400, has_swa_snapshot: true }
+    let with_snap_past_tip = PrefixCheckpointMeta { pos: 1400, max_written_pos: 1450, has_swa_snapshot: true }
+    let invalid_zero = PrefixCheckpointMeta { pos: 0, max_written_pos: 10, has_swa_snapshot: true }
+
+    assert !prefix_checkpoint_restorable(no_snap, 1024)
+    assert prefix_checkpoint_restorable(with_snap_wrapped, 1024)
+    assert prefix_checkpoint_needs_swa_restore(with_snap_wrapped, 1024)
+
+    assert prefix_checkpoint_restorable(with_snap_unwrapped, 1024)
+    assert !prefix_checkpoint_needs_swa_restore(with_snap_unwrapped, 1024)
+
+    assert prefix_checkpoint_restorable(with_snap_at_tip, 1024)
+    assert !prefix_checkpoint_needs_swa_restore(with_snap_at_tip, 1024)
+
+    assert prefix_checkpoint_restorable(with_snap_past_tip, 1024)
+    assert prefix_checkpoint_needs_swa_restore(with_snap_past_tip, 1024)
+
+    assert !prefix_checkpoint_restorable(invalid_zero, 1024)
+}
+
+test "invalidates checkpoints strictly after restore divergence point" {
+    assert prefix_checkpoint_survives_restore(200, 200)
+    assert prefix_checkpoint_survives_restore(200, 1400)
+    assert !prefix_checkpoint_survives_restore(1400, 200)
+    assert !prefix_checkpoint_survives_restore(201, 200)
+}
+
+test "computes adaptive SWA checkpoint budget without OOM" {
+    let snap: u64 = 160 * 1024 * 1024
+    let reserve: u64 = 1536 * 1024 * 1024
+    assert adaptive_swa_checkpoint_limit(reserve, snap, 4, reserve) == 0
+    assert adaptive_swa_checkpoint_limit(reserve + snap - 1, snap, 4, reserve) == 0
+    assert adaptive_swa_checkpoint_limit(reserve + snap, snap, 4, reserve) == 1
+    assert adaptive_swa_checkpoint_limit(reserve + 3 * snap, snap, 4, reserve) == 3
+    assert adaptive_swa_checkpoint_limit(reserve + 20 * snap, snap, 4, reserve) == 4
+}
+
+test "evicts oldest non-root SWA checkpoint to preserve root and latest turns" {
+    let ring: [PrefixCheckpointMeta; 4] = [
+        PrefixCheckpointMeta { pos: 200, max_written_pos: 2800, has_swa_snapshot: true },
+        PrefixCheckpointMeta { pos: 1400, max_written_pos: 2800, has_swa_snapshot: true },
+        PrefixCheckpointMeta { pos: 1600, max_written_pos: 2800, has_swa_snapshot: true },
+        PrefixCheckpointMeta { pos: 2800, max_written_pos: 2800, has_swa_snapshot: true },
+    ]
+    assert select_checkpoint_eviction(ring, 1024, true) == .Some(1)
+
+    let mixed: [PrefixCheckpointMeta; 3] = [
+        PrefixCheckpointMeta { pos: 200, max_written_pos: 1400, has_swa_snapshot: false },
+        PrefixCheckpointMeta { pos: 800, max_written_pos: 1400, has_swa_snapshot: true },
+        PrefixCheckpointMeta { pos: 1400, max_written_pos: 1400, has_swa_snapshot: true },
+    ]
+    assert select_checkpoint_eviction(mixed, 1024, false) == .Some(0)
+    assert select_checkpoint_eviction(mixed, 1024, true) == .Some(2)
+}
