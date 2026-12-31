@@ -100,6 +100,8 @@ typedef struct {
     rq_hip_stream_t stream;
     rq_hip_module_t module;
     rq_hip_function_t fn_set_step_params;
+    rq_hip_function_t fn_set_key_pos_batch;
+    rq_hip_function_t fn_compact_full_kv_drop;
     rq_hip_function_t fn_store_tap_single;
     rq_hip_function_t fn_copy_f32;
     rq_hip_function_t fn_embed_norm_q8_0;
@@ -334,6 +336,8 @@ int32_t rq_hip_ctx_create(
 
     if (
         rq_load_fn(ctx->module, "set_step_params", &ctx->fn_set_step_params, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "set_key_pos_batch", &ctx->fn_set_key_pos_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "compact_full_kv_drop", &ctx->fn_compact_full_kv_drop, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "store_tap_single", &ctx->fn_store_tap_single, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "copy_f32", &ctx->fn_copy_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "embed_norm_q8_0", &ctx->fn_embed_norm_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -679,15 +683,53 @@ int32_t rq_hip_graph_destroy(uint64_t graph_exec) {
 int32_t rq_hip_launch_set_step_params(
     uint64_t ctx_handle,
     uint64_t params_ptr,
+    uint64_t key_pos_ptr,
     uint32_t token_id,
     uint32_t pos,
+    uint32_t full_idx,
     float full_tau,
     uint32_t tap_slot
 ) {
     rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
     void *p_params = (void *)(uintptr_t)params_ptr;
-    void *args[] = { &p_params, &token_id, &pos, &full_tau, &tap_slot };
+    void *p_kp = (void *)(uintptr_t)key_pos_ptr;
+    void *args[] = { &p_params, &p_kp, &token_id, &pos, &full_idx, &full_tau, &tap_slot };
     return g_api.module_launch(ctx->fn_set_step_params, 1u, 1u, 1u, 1u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_set_key_pos_batch(
+    uint64_t ctx_handle,
+    uint64_t key_pos_ptr,
+    uint32_t full_pos0,
+    uint32_t logical_pos0,
+    uint32_t m_tokens
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_kp = (void *)(uintptr_t)key_pos_ptr;
+    void *args[] = { &p_kp, &full_pos0, &logical_pos0, &m_tokens };
+    uint32_t gx = (m_tokens + 255u) / 256u;
+    return g_api.module_launch(ctx->fn_set_key_pos_batch, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_compact_full_kv_drop(
+    uint64_t ctx_handle,
+    uint64_t full_kv_base,
+    uint64_t one_full_cache_bytes,
+    uint32_t n_full_bufs,
+    uint64_t key_pos_ptr,
+    uint32_t start_idx,
+    uint32_t end_idx,
+    uint32_t tail_len,
+    uint32_t kv_dim
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_base = (void *)(uintptr_t)full_kv_base;
+    void *p_kp = (void *)(uintptr_t)key_pos_ptr;
+    void *args[] = { &p_base, &one_full_cache_bytes, &n_full_bufs, &p_kp, &start_idx, &end_idx, &tail_len, &kv_dim };
+    uint32_t row_u4 = kv_dim >> 3;
+    uint32_t gx = (row_u4 + 63u) / 64u;
+    uint32_t gy = n_full_bufs + 1u;
+    return g_api.module_launch(ctx->fn_compact_full_kv_drop, gx, gy, 1u, 64u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_store_tap_single(
@@ -1137,6 +1179,7 @@ int32_t rq_hip_launch_relbias_sink_attn_gate(
     uint64_t v_cache,
     uint64_t gate_vec,
     uint64_t step_params,
+    uint64_t key_pos,
     uint32_t is_swa,
     uint32_t sliding_window,
     uint32_t swa_cap,
@@ -1156,10 +1199,11 @@ int32_t rq_hip_launch_relbias_sink_attn_gate(
     void *p_vc = (void *)(uintptr_t)v_cache;
     void *p_g = (void *)(uintptr_t)gate_vec;
     void *p_sp = (void *)(uintptr_t)step_params;
+    void *p_kp = (void *)(uintptr_t)key_pos;
     void *p_o = (void *)(uintptr_t)attn_o;
     void *args[] = {
         &p_q, &p_r, &p_s, &p_rb, &p_kc, &p_vc, &p_g,
-        &p_sp, &is_swa, &sliding_window, &swa_cap, &rel_extent,
+        &p_sp, &p_kp, &is_swa, &sliding_window, &swa_cap, &rel_extent,
         &n_head, &n_head_kv, &head_dim, &d_rel, &p_o
     };
     uint32_t gx = (n_head == 3u * n_head_kv) ? n_head_kv : n_head;
@@ -1553,6 +1597,7 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store_batch(
     uint64_t k_cache,
     uint64_t v_cache,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t swa_cap,
@@ -1585,7 +1630,7 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store_batch(
         &p_q, &p_kr, &p_vr, &p_r,
         &p_kcw, &p_vcw, &p_kcs, &p_vcs, &p_kd, &p_vd,
         &p_qc, &p_rc, &p_kc, &p_vc,
-        &pos0, &m_tokens, &is_swa, &swa_cap,
+        &pos0, &full_pos0, &m_tokens, &is_swa, &swa_cap,
         &n_head, &n_head_kv, &head_dim, &d_rel,
         &qk_clip_thr, &rel_clip_thr, &eps, &log_scale_floor, &log_scale_alpha
     };
@@ -1615,7 +1660,9 @@ int32_t rq_hip_launch_relbias_sink_attn_gate_batch(
     uint64_t k_cache,
     uint64_t v_cache,
     uint64_t gate_vec,
+    uint64_t key_pos,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t sliding_window,
@@ -1635,10 +1682,11 @@ int32_t rq_hip_launch_relbias_sink_attn_gate_batch(
     void *p_kc = (void *)(uintptr_t)k_cache;
     void *p_vc = (void *)(uintptr_t)v_cache;
     void *p_g = (void *)(uintptr_t)gate_vec;
+    void *p_kp = (void *)(uintptr_t)key_pos;
     void *p_o = (void *)(uintptr_t)attn_o;
     void *args[] = {
-        &p_q, &p_r, &p_s, &p_rb, &p_kc, &p_vc, &p_g,
-        &pos0, &m_tokens, &is_swa, &sliding_window, &swa_cap, &rel_extent,
+        &p_q, &p_r, &p_s, &p_rb, &p_kc, &p_vc, &p_g, &p_kp,
+        &pos0, &full_pos0, &m_tokens, &is_swa, &sliding_window, &swa_cap, &rel_extent,
         &n_head, &n_head_kv, &head_dim, &d_rel, &p_o
     };
     if (m_tokens <= 8u) {

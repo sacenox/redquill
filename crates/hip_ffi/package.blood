@@ -30,6 +30,8 @@ Package {
             "rq_hip_graph_launch"
             "rq_hip_graph_destroy"
             "rq_hip_launch_set_step_params"
+            "rq_hip_launch_set_key_pos_batch"
+            "rq_hip_launch_compact_full_kv_drop"
             "rq_hip_launch_store_tap_single"
             "rq_hip_launch_copy_f32"
             "rq_hip_launch_embed_norm_q8_0"

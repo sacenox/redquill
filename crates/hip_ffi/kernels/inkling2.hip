@@ -98,8 +98,10 @@ extern "C" __global__ void copy_f32(const float *src, float *dst, uint32_t n) {
 
 extern "C" __global__ void set_step_params(
     uint32_t *params,
+    uint32_t *key_pos,
     uint32_t token_id,
     uint32_t pos,
+    uint32_t full_idx,
     float full_tau,
     uint32_t tap_slot
 ) {
@@ -108,6 +110,66 @@ extern "C" __global__ void set_step_params(
         params[1] = pos;
         params[2] = __float_as_uint(full_tau);
         params[3] = tap_slot;
+        params[4] = full_idx;
+        if (key_pos != nullptr) {
+            key_pos[full_idx] = pos;
+        }
+    }
+}
+
+extern "C" __global__ void set_key_pos_batch(
+    uint32_t *key_pos,
+    uint32_t full_pos0,
+    uint32_t logical_pos0,
+    uint32_t m_tokens
+) {
+    uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < m_tokens) {
+        key_pos[full_pos0 + t] = logical_pos0 + t;
+    }
+}
+
+extern "C" __global__ void compact_full_kv_drop(
+    uint8_t *full_kv_base,
+    uint64_t one_full_cache_bytes,
+    uint32_t n_full_bufs,
+    uint32_t *key_pos,
+    uint32_t start_idx,
+    uint32_t end_idx,
+    uint32_t tail_len,
+    uint32_t kv_dim
+) {
+    uint32_t b = blockIdx.y;
+    if (b == n_full_bufs) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u && key_pos != nullptr) {
+            for (uint32_t i = 0u; i < tail_len; i++) {
+                key_pos[start_idx + i] = key_pos[end_idx + i];
+            }
+        }
+        return;
+    }
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t row_u4 = kv_dim >> 3;
+    if (col >= row_u4) {
+        return;
+    }
+    uint4 *buf = (uint4 *)(full_kv_base + (uint64_t)b * one_full_cache_bytes);
+    uint32_t drop_len = end_idx - start_idx;
+    uint32_t i = 0u;
+    if (drop_len >= 4u) {
+        for (; i + 4u <= tail_len; i += 4u) {
+            uint4 r0 = buf[(uint64_t)(end_idx + i) * row_u4 + col];
+            uint4 r1 = buf[(uint64_t)(end_idx + i + 1u) * row_u4 + col];
+            uint4 r2 = buf[(uint64_t)(end_idx + i + 2u) * row_u4 + col];
+            uint4 r3 = buf[(uint64_t)(end_idx + i + 3u) * row_u4 + col];
+            buf[(uint64_t)(start_idx + i) * row_u4 + col] = r0;
+            buf[(uint64_t)(start_idx + i + 1u) * row_u4 + col] = r1;
+            buf[(uint64_t)(start_idx + i + 2u) * row_u4 + col] = r2;
+            buf[(uint64_t)(start_idx + i + 3u) * row_u4 + col] = r3;
+        }
+    }
+    for (; i < tail_len; i++) {
+        buf[(uint64_t)(start_idx + i) * row_u4 + col] = buf[(uint64_t)(end_idx + i) * row_u4 + col];
     }
 }
 
@@ -1260,7 +1322,8 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store(
     uint32_t bid = blockIdx.x;
     uint32_t tid = threadIdx.x;
     uint32_t pos = step_params[1];
-    uint32_t kv_slot_idx = (is_swa != 0u) ? (pos % swa_cap) : pos;
+    uint32_t full_idx = step_params[4];
+    uint32_t kv_slot_idx = (is_swa != 0u) ? (pos % swa_cap) : full_idx;
     float tau = (is_swa != 0u) ? 1.0f : __uint_as_float(step_params[2]);
 
     if (bid < n_head) {
@@ -1360,6 +1423,7 @@ extern "C" __global__ void relbias_sink_attn_gate(
     const __half *v_cache,
     const float *gate_vec,
     const uint32_t *step_params,
+    const uint32_t *key_pos,
     uint32_t is_swa,
     uint32_t sliding_window,
     uint32_t swa_cap,
@@ -1383,6 +1447,7 @@ extern "C" __global__ void relbias_sink_attn_gate(
     uint32_t g_cnt = grouped3 ? 3u : 1u;
     uint32_t kv_h = grouped3 ? blockIdx.x : (h0 / (n_head / n_head_kv));
     uint32_t pos = step_params[1];
+    uint32_t full_idx = step_params[4];
     uint32_t tid = threadIdx.x;
     uint32_t wid = tid >> 5;
     uint32_t lane = tid & 31u;
@@ -1408,7 +1473,7 @@ extern "C" __global__ void relbias_sink_attn_gate(
     }
 
     uint32_t start_pos = (is_swa != 0u && pos >= sliding_window) ? (pos + 1u - sliding_window) : 0u;
-    uint32_t n_attend = pos - start_pos + 1u;
+    uint32_t n_attend = (is_swa != 0u) ? (pos - start_pos + 1u) : (full_idx + 1u);
 
     float m0 = -INFINITY, l0 = 0.0f, o00 = 0.0f, o01 = 0.0f, o02 = 0.0f, o03 = 0.0f;
     float m1 = -INFINITY, l1 = 0.0f, o10 = 0.0f, o11 = 0.0f, o12 = 0.0f, o13 = 0.0f;
@@ -1417,8 +1482,8 @@ extern "C" __global__ void relbias_sink_attn_gate(
     uint64_t kv_stride = (uint64_t)n_head_kv * head_dim;
 
     for (uint32_t idx = wid; idx < n_attend; idx += 16u) {
-        uint32_t p = start_pos + idx;
-        uint32_t slot = (is_swa != 0u) ? (p % swa_cap) : p;
+        uint32_t p = (is_swa != 0u) ? (start_pos + idx) : key_pos[idx];
+        uint32_t slot = (is_swa != 0u) ? (p % swa_cap) : idx;
         uint32_t dist = pos - p;
 
         uint64_t kv_base = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim + (uint64_t)lane * 4u;
@@ -3451,6 +3516,7 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store_batch(
     __half *k_cache,
     __half *v_cache,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t swa_cap,
@@ -3474,6 +3540,7 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store_batch(
     uint32_t kv_dim = n_head_kv * head_dim;
     uint32_t rel_dim = n_head * d_rel;
     uint32_t pos = pos0 + t;
+    uint32_t full_slot = full_pos0 + t;
 
     if (bid < n_head_kv) {
         uint32_t c0 = bid * head_dim + lane * 4u;
@@ -3508,7 +3575,7 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store_batch(
         float sq = fmaf(val.x, val.x, fmaf(val.y, val.y, fmaf(val.z, val.z, val.w * val.w)));
         float norm = sqrtf(warp_reduce_sum(sq));
         float factor = (norm > qk_clip_thr) ? (qk_clip_thr / norm) : 1.0f;
-        uint32_t slot = (is_swa != 0u) ? (pos % swa_cap) : pos;
+        uint32_t slot = (is_swa != 0u) ? (pos % swa_cap) : full_slot;
         uint64_t dst = ((uint64_t)slot * n_head_kv + bid) * head_dim + lane * 4u;
         store_f4_as_h4_base((__fp16 *)(k_cache + dst), make_float4(val.x * factor, val.y * factor, val.z * factor, val.w * factor));
         return;
@@ -3547,7 +3614,7 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store_batch(
         }
         float sq = fmaf(val.x, val.x, fmaf(val.y, val.y, fmaf(val.z, val.z, val.w * val.w)));
         float inv = rsqrtf(warp_reduce_sum(sq) / (float)head_dim + eps);
-        uint32_t slot = (is_swa != 0u) ? (pos % swa_cap) : pos;
+        uint32_t slot = (is_swa != 0u) ? (pos % swa_cap) : full_slot;
         uint64_t dst = ((uint64_t)slot * n_head_kv + bid) * head_dim + lane * 4u;
         store_f4_as_h4_base((__fp16 *)(v_cache + dst), make_float4(val.x * inv, val.y * inv, val.z * inv, val.w * inv));
         return;
@@ -3588,7 +3655,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
     const __half *k_cache,
     const __half *v_cache,
     const float *gate_vec,
+    const uint32_t *key_pos,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t sliding_window,
@@ -3605,6 +3674,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
     __shared__ __fp16 sK[16][136];
     __shared__ __fp16 sVt[128][16];
     __shared__ __fp16 sP[4][16][16];
+    __shared__ uint32_t sKeyPos[16];
 
     uint32_t h = blockIdx.x;
     if (h >= n_head) {
@@ -3675,10 +3745,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
     uint32_t t_last = (t_base + 63u < m_tokens) ? (t_base + 63u) : (m_tokens - 1u);
     uint32_t p_first = pos0 + t_base;
     uint32_t blk_start = (is_swa != 0u && p_first >= sliding_window) ? ((p_first + 1u - sliding_window) & ~15u) : 0u;
-    uint32_t blk_end = pos0 + t_last;
+    uint32_t blk_end = ((is_swa != 0u) ? pos0 : full_pos0) + t_last;
     uint64_t kv_stride = (uint64_t)n_head_kv * head_dim;
 
     for (uint32_t p0 = blk_start; p0 <= blk_end; p0 += 16u) {
+        if (is_swa == 0u && tid < 16u) {
+            uint32_t k_idx = p0 + tid;
+            sKeyPos[tid] = (k_idx <= blk_end) ? key_pos[k_idx] : 0u;
+        }
         for (uint32_t idx = tid; idx < 16u * 32u; idx += 128u) {
             uint32_t j = idx >> 5;
             uint32_t l = idx & 31u;
@@ -3702,7 +3776,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
         }
         lds_barrier();
 
-        if (t_base + wm < m_tokens && p0 <= pos0 + t_base + wm + 15u) {
+        uint32_t q_key_base = ((is_swa != 0u) ? pos0 : full_pos0) + t_base + wm;
+        if (t_base + wm < m_tokens && p0 <= q_key_base + 15u) {
             float8_v s_frag = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll
             for (uint32_t ds = 0u; ds < 128u; ds += 16u) {
@@ -3711,13 +3786,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
                 s_frag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qf, kf, s_frag);
             }
 
-            uint32_t p = p0 + lr;
+            uint32_t k_idx = p0 + lr;
+            uint32_t kp = (is_swa != 0u) ? k_idx : sKeyPos[lr];
             uint32_t pos_w0 = pos0 + t_base + wm;
             uint32_t pos_w15 = pos_w0 + 15u;
             uint32_t max_start = (is_swa != 0u && pos_w15 >= sliding_window) ? (pos_w15 + 1u - sliding_window) : 0u;
-            bool full_valid = (t_base + wm + 15u < m_tokens) && (p0 + 15u <= pos_w0) && (p0 >= max_start);
+            bool full_valid = (t_base + wm + 15u < m_tokens) && (p0 + 15u <= q_key_base) && (is_swa == 0u || p0 >= max_start);
             if (full_valid) {
-                uint32_t dist_base = pos_w0 + half_id - p;
+                uint32_t dist_base = pos_w0 + half_id - kp;
                 #pragma unroll 1
                 for (int i = 0; i < 8; i++) {
                     uint32_t local_m = (uint32_t)i * 2u + half_id;
@@ -3754,11 +3830,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
                     uint32_t qm = wm + local_m;
                     uint32_t t = t_base + qm;
                     uint32_t my_pos = pos0 + t;
+                    uint32_t my_k_lim = (is_swa != 0u) ? my_pos : (full_pos0 + t);
                     uint32_t my_start = (is_swa != 0u && my_pos >= sliding_window) ? (my_pos + 1u - sliding_window) : 0u;
-                    bool valid = (t < m_tokens) && (p <= my_pos) && (p >= my_start);
+                    bool valid = (t < m_tokens) && (k_idx <= my_k_lim) && (is_swa == 0u || k_idx >= my_start);
                     float score = -INFINITY;
                     if (valid) {
-                        uint32_t dist = my_pos - p;
+                        uint32_t dist = my_pos - kp;
                         float bias = 0.0f;
                         if (dist < rel_extent) {
                             const float4 *rb4 = (const float4 *)(rel_bias + (uint64_t)dist * d_rel);
@@ -5670,7 +5747,9 @@ extern "C" __global__ void relbias_sink_attn_gate_mb(
     const __half *k_cache,
     const __half *v_cache,
     const float *gate_vec,
+    const uint32_t *key_pos,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t sliding_window,
@@ -5699,6 +5778,7 @@ extern "C" __global__ void relbias_sink_attn_gate_mb(
     uint32_t g_cnt = grouped3 ? 3u : 1u;
     uint32_t kv_h = grouped3 ? blockIdx.x : (h0 / (n_head / n_head_kv));
     uint32_t pos = pos0 + t;
+    uint32_t full_q = full_pos0 + t;
     uint32_t tid = threadIdx.x;
     uint32_t wid = tid >> 5;
     uint32_t lane = tid & 31u;
@@ -5732,7 +5812,7 @@ extern "C" __global__ void relbias_sink_attn_gate_mb(
     }
 
     uint32_t start_pos = (is_swa != 0u && pos >= sliding_window) ? (pos + 1u - sliding_window) : 0u;
-    uint32_t n_attend = pos - start_pos + 1u;
+    uint32_t n_attend = (is_swa != 0u) ? (pos - start_pos + 1u) : (full_q + 1u);
 
     float m0 = -INFINITY, l0 = 0.0f, o00 = 0.0f, o01 = 0.0f, o02 = 0.0f, o03 = 0.0f;
     float m1 = -INFINITY, l1 = 0.0f, o10 = 0.0f, o11 = 0.0f, o12 = 0.0f, o13 = 0.0f;
@@ -5741,8 +5821,8 @@ extern "C" __global__ void relbias_sink_attn_gate_mb(
     uint64_t kv_stride = (uint64_t)n_head_kv * head_dim;
 
     for (uint32_t idx = wid; idx < n_attend; idx += 16u) {
-        uint32_t p = start_pos + idx;
-        uint32_t slot = (is_swa != 0u) ? (p % swa_cap) : p;
+        uint32_t p = (is_swa != 0u) ? (start_pos + idx) : key_pos[idx];
+        uint32_t slot = (is_swa != 0u) ? (p % swa_cap) : idx;
         uint32_t dist = pos - p;
 
         uint64_t kv_base = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim + (uint64_t)lane * 4u;
