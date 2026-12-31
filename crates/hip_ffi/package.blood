@@ -20,6 +20,7 @@ Package {
             "rq_hip_weights_upload"
             "rq_hip_memcpy_h2d_bytes"
             "rq_hip_memcpy_h2d_u32"
+            "rq_hip_memcpy_h2d_f32"
             "rq_hip_memcpy_d2h_u32"
             "rq_hip_memcpy_d2h_u32_slice"
             "rq_hip_memcpy_d2h_f32"
@@ -75,6 +76,13 @@ Package {
             "rq_hip_launch_dspark_markov_rnn_step"
             "rq_hip_launch_dspark_markov_argmax_q8_0"
             "rq_hip_launch_dspark_markov_sample_top64_q8_0"
+            "rq_hip_vision_init"
+            "rq_hip_launch_vision_patch_conv2d_pos_cls"
+            "rq_hip_launch_vision_layernorm"
+            "rq_hip_launch_vision_gemm_bf16_wmma"
+            "rq_hip_launch_vision_rope_2d_qk"
+            "rq_hip_launch_vision_flash_attn_bidir_hd64"
+            "rq_hip_launch_vision_spatial_merge_2x2_to_bf16"
         ]
         linux: Link {
             c_sources: ["c/hip_probe.c", "c/hip_runtime.c"]

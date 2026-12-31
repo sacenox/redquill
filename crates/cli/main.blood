@@ -981,6 +981,8 @@ priv enum RunBackend {
 priv struct RunArgs {
     model_path: str
     prompt: str
+    mmproj_path: Option<str>
+    image_paths: Vec<str>
     steps: u32
     max_ctx: u32
     mode: PromptMode
@@ -994,6 +996,8 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
     }
     let model_path = args[1].clone()
     let prompt = args[2].clone()
+    let mmproj_path: Option<str> = .None
+    let image_paths: Vec<str> = []
     let use_hip = true
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let has_weight_mode = false
@@ -1035,6 +1039,14 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
         } else if flag == "--hsaco" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
             hsaco_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--mmproj" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            mmproj_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--image" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            image_paths.push(args[i + 1].clone())
             i += 2
         } else if flag == "--draft" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
@@ -1153,6 +1165,10 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
         .Cpu
     }
 
+    if !image_paths.is_empty() && mmproj_path is .None {
+        fail CliArgError.Message { text: "--image requires --mmproj <mmproj.gguf>" }
+    }
+
     let sampler = redquill_core.sampler.SamplerConfig.new(temp, top_k, top_p, min_p, seed) catch {
         err => fail CliArgError.Message { text: err.describe() }
     }
@@ -1160,6 +1176,8 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
     RunArgs {
         model_path
         prompt
+        mmproj_path
+        image_paths
         steps
         max_ctx
         mode
@@ -1171,14 +1189,58 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
 priv fn encode_prompt(
     prompt: str,
     mode: PromptMode,
+    n_images: u64,
     tok: redquill_core.tokenizer.Tokenizer,
 ) -> Vec<u32> fails { redquill_core.chat.ChatError } {
+    if n_images == 0 {
+        return match mode {
+            .Raw => tok.encode(prompt, true)
+            .Chat { effort } => {
+                let msgs: Vec<redquill_core.chat.ChatMessage> = [
+                    redquill_core.chat.ChatMessage.text(.User, prompt),
+                ]
+                let opts = redquill_core.chat.RenderOptions {
+                    reasoning_effort: effort.clone()
+                    emit_effort: true
+                }
+                redquill_core.chat.render_prompt_tokens(msgs.view_of(), [], opts, tok)?
+            }
+        }
+    }
     match mode {
-        .Raw => tok.encode(prompt, true)
+        .Raw => {
+            let out: Vec<u32> = []
+            for _ in 0..n_images {
+                out.push(redquill_core.chat.ID_MESSAGE_USER)
+                out.push(redquill_core.chat.ID_CONTENT_IMAGE)
+                out.push(redquill_core.chat.ID_IMAGE_PLACEHOLDER)
+                out.push(redquill_core.chat.ID_END_MESSAGE)
+            }
+            let text_ids = tok.encode(prompt, true)
+            for i in 0..text_ids.len() {
+                out.push(text_ids[i])
+            }
+            out
+        }
         .Chat { effort } => {
-            let msgs: Vec<redquill_core.chat.ChatMessage> = [
-                redquill_core.chat.ChatMessage.text(.User, prompt),
-            ]
+            let parts: Vec<redquill_core.chat.ContentPart> = Vec.with_capacity(n_images + 1)
+            for _ in 0..n_images {
+                parts.push(.Image)
+            }
+            if !prompt.is_empty() {
+                parts.push(.Text { text: prompt.clone() })
+            }
+            let msg = redquill_core.chat.ChatMessage {
+                role: .User
+                name: .None
+                content: .None
+                parts
+                reasoning_content: .None
+                tool_calls: []
+                tool_call_id: .None
+                is_tool_error: false
+            }
+            let msgs: Vec<redquill_core.chat.ChatMessage> = [msg]
             let opts = redquill_core.chat.RenderOptions {
                 reasoning_effort: effort.clone()
                 emit_effort: true
@@ -1186,6 +1248,42 @@ priv fn encode_prompt(
             redquill_core.chat.render_prompt_tokens(msgs.view_of(), [], opts, tok)?
         }
     }
+}
+
+priv fn free_owned_vision_list(imgs: [redquill_hip_ffi.vision.EncodedVisionDev]) needs { redquill_hip_ffi.runtime.HipRtRaw } {
+    for i in 0..imgs.len() {
+        redquill_hip_ffi.vision.free_vision_dev(imgs[i])
+    }
+}
+
+priv fn build_hip_prompt_chunks(
+    template_ids: [u32],
+    img_descs: [(u64, u32)],
+) -> (Vec<redquill_hip_ffi.engine.PromptChunk>, u64) {
+    let chunks: Vec<redquill_hip_ffi.engine.PromptChunk> = []
+    let cur_text: Vec<u32> = []
+    let img_idx: u64 = 0
+    let total_tokens: u64 = 0
+    for i in 0..template_ids.len() {
+        let tid = template_ids[i]
+        if tid == redquill_core.chat.ID_IMAGE_PLACEHOLDER && img_idx < img_descs.len() {
+            if !cur_text.is_empty() {
+                chunks.push(.Text { token_ids: cur_text })
+                cur_text = []
+            }
+            let (dev_ptr, n_tok) = img_descs[img_idx]
+            chunks.push(.ImageDev { dev_ptr, n_tokens: n_tok })
+            total_tokens += n_tok.to_u64()
+            img_idx += 1
+        } else {
+            cur_text.push(tid)
+            total_tokens += 1
+        }
+    }
+    if !cur_text.is_empty() {
+        chunks.push(.Text { token_ids: cur_text })
+    }
+    (chunks, total_tokens)
 }
 
 priv fn stream_token(tok: redquill_core.tokenizer.Tokenizer, id: u32) -> bool needs { std.sys.Stdio } {
@@ -1246,7 +1344,7 @@ priv fn run_generate_hip(
         }
     }
 
-    let prompt_ids = encode_prompt(cfg_args.prompt, cfg_args.mode, tok) catch {
+    let prompt_ids = encode_prompt(cfg_args.prompt, cfg_args.mode, cfg_args.image_paths.len(), tok) catch {
         err => {
             std.sys.Stdio.eprintln("error: chat prompt render failed: ${err.describe()}")
             let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1298,6 +1396,145 @@ priv fn run_generate_hip(
     }
     let load_ms = load_timer.elapsed_ms()
 
+    let owned_imgs: Vec<redquill_hip_ffi.vision.EncodedVisionDev> = []
+    let img_descs: Vec<(u64, u32)> = []
+    let vision_ns: u64 = 0
+    if !cfg_args.image_paths.is_empty() {
+        let .Some(mpath) = cfg_args.mmproj_path else {
+            std.sys.Stdio.eprintln("error: --image requires --mmproj")
+            engine.close()
+            let _ = close_draft_gguf(move draft_gguf, draft_path)
+            let _ = close_gguf(move gguf, cfg_args.model_path)
+            return 1
+        }
+        let vmap = std.os.mmap_ro(mpath) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: mmap mmproj '$mpath' failed (${err.name()}: ${err.message()})")
+                engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+        let mmproj = redquill_core.vision.MmprojModel.from_map(move vmap) catch {
+            std.os.Errno { code } => {
+                let e = std.os.Errno { code }
+                std.sys.Stdio.eprintln("error: munmap mmproj '$mpath' failed (${e.name()}: ${e.message()})")
+                engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+            err => {
+                std.sys.Stdio.eprintln("error: parse mmproj '$mpath' failed: ${err.describe()}")
+                engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+        let venc_res = try redquill_hip_ffi.vision.HipVisionEncoder.new_on_ctx(engine.ctx_handle(), mmproj, weight_mode)
+        let venc = match move venc_res {
+            .Ok(v) => v
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP vision encoder init failed: ${err.describe()}")
+                let _ = close_mmproj(move mmproj, mpath)
+                engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+        let vt0 = std.perf.now_ns()
+        for ii in 0..cfg_args.image_paths.len() {
+            let ipath = cfg_args.image_paths[ii]
+            let ibytes = std.sys.Fs.read(ipath) catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("error: failed to read image '$path'")
+                    venc.close()
+                    let _ = close_mmproj(move mmproj, mpath)
+                    free_owned_vision_list(owned_imgs.view_of())
+                    engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            let rgb = redquill_core.vision.decode_image_rgb(ibytes.view_of()) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: decode image '$ipath' failed: ${err.describe()}")
+                    venc.close()
+                    let _ = close_mmproj(move mmproj, mpath)
+                    free_owned_vision_list(owned_imgs.view_of())
+                    engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            let vinp = redquill_core.vision.preprocess_rgb_with_config(
+                rgb.rgb.view_of(),
+                rgb.width,
+                rgb.height,
+                mmproj.parsed.config,
+                redquill_core.vision.DEFAULT_MAX_PIXELS,
+            ) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: preprocess image '$ipath' failed: ${err.describe()}")
+                    venc.close()
+                    let _ = close_mmproj(move mmproj, mpath)
+                    free_owned_vision_list(owned_imgs.view_of())
+                    engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            let enc_res = try venc.encode_owned(vinp)
+            match move enc_res {
+                .Ok(ov) => {
+                    img_descs.push((ov.dev_ptr, ov.n_tokens))
+                    owned_imgs.push(move ov)
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: HIP vision encode '$ipath' failed: ${err.describe()}")
+                    venc.close()
+                    let _ = close_mmproj(move mmproj, mpath)
+                    free_owned_vision_list(owned_imgs.view_of())
+                    engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+        }
+        let sync_res = try venc.sync()
+        match sync_res {
+            .Ok(_) => {}
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP vision sync failed: ${err.describe()}")
+                venc.close()
+                let _ = close_mmproj(move mmproj, mpath)
+                free_owned_vision_list(owned_imgs.view_of())
+                engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+        vision_ns = std.perf.now_ns() - vt0
+        venc.close()
+        let _ = close_mmproj(move mmproj, mpath)
+    }
+
+    let (prompt_chunks, total_prompt_tokens) = if !img_descs.is_empty() {
+        build_hip_prompt_chunks(prompt_ids.view_of(), img_descs.view_of())
+    } else {
+        let empty_chunks: Vec<redquill_hip_ffi.engine.PromptChunk> = []
+        (empty_chunks, n_prompt)
+    }
+    let has_images = !img_descs.is_empty()
+
     let eos_id: u32 = match tok.eos_token_id {
         .Some(id) => id
         .None => DEFAULT_EOS_TOKEN_ID
@@ -1320,11 +1557,16 @@ priv fn run_generate_hip(
 
         let prefill_timer = std.time.Timer.start()
         let first_tok: u32 = if cfg_args.sampler.is_greedy() {
-            let first_res = try engine.prefill_batch_argmax(prompt_ids.view_of())
+            let first_res = if has_images {
+                try engine.prefill_chunks_argmax(prompt_chunks.view_of())
+            } else {
+                try engine.prefill_batch_argmax(prompt_ids.view_of())
+            }
             match move first_res {
                 .Ok(id) => id
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                    free_owned_vision_list(owned_imgs.view_of())
                     engine.close()
                     let _ = close_draft_gguf(move draft_gguf, draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1332,11 +1574,16 @@ priv fn run_generate_hip(
                 }
             }
         } else {
-            let first_res = try engine.prefill_batch_logits(prompt_ids.view_of(), mut logits.slice_mut(0, n_vocab))
+            let first_res = if has_images {
+                try engine.prefill_chunks_logits(prompt_chunks.view_of(), mut logits.slice_mut(0, n_vocab))
+            } else {
+                try engine.prefill_batch_logits(prompt_ids.view_of(), mut logits.slice_mut(0, n_vocab))
+            }
             match move first_res {
                 .Ok(_) => redquill_core.sampler.sample_next_token(logits.view_of(), cfg_args.sampler, mut rng)
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                    free_owned_vision_list(owned_imgs.view_of())
                     engine.close()
                     let _ = close_draft_gguf(move draft_gguf, draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1345,6 +1592,8 @@ priv fn run_generate_hip(
             }
         }
         prefill_ns = prefill_timer.elapsed_ns()
+        free_owned_vision_list(owned_imgs.view_of())
+        owned_imgs = []
 
         let decode_timer = std.time.Timer.start()
         if cfg_args.steps > 0 {
@@ -1353,6 +1602,7 @@ priv fn run_generate_hip(
                 stopped_eos = true
             } else {
                 if !stream_token(tok, cur_tok) {
+                    free_owned_vision_list(owned_imgs.view_of())
                     engine.close()
                     let _ = close_draft_gguf(move draft_gguf, draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1381,6 +1631,7 @@ priv fn run_generate_hip(
                                     break
                                 }
                                 if !stream_token(tok, tid) {
+                                    free_owned_vision_list(owned_imgs.view_of())
                                     engine.close()
                                     let _ = close_draft_gguf(move draft_gguf, draft_path)
                                     let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1395,6 +1646,7 @@ priv fn run_generate_hip(
                         }
                         .Err(err) => {
                             std.sys.Stdio.eprintln("error: HIP speculative decode failed: ${err.describe()}")
+                            free_owned_vision_list(owned_imgs.view_of())
                             engine.close()
                             let _ = close_draft_gguf(move draft_gguf, draft_path)
                             let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1407,11 +1659,16 @@ priv fn run_generate_hip(
         decode_ns = decode_timer.elapsed_ns()
     } else if cfg_args.sampler.is_greedy() {
         let prefill_timer = std.time.Timer.start()
-        let first_res = try engine.prefill_batch_argmax(prompt_ids.view_of())
+        let first_res = if has_images {
+            try engine.prefill_chunks_argmax(prompt_chunks.view_of())
+        } else {
+            try engine.prefill_batch_argmax(prompt_ids.view_of())
+        }
         let first_tok = match move first_res {
             .Ok(id) => id
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                free_owned_vision_list(owned_imgs.view_of())
                 engine.close()
                 let _ = close_draft_gguf(move draft_gguf, draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1419,6 +1676,8 @@ priv fn run_generate_hip(
             }
         }
         prefill_ns = prefill_timer.elapsed_ns()
+        free_owned_vision_list(owned_imgs.view_of())
+        owned_imgs = []
 
         let decode_timer = std.time.Timer.start()
         if cfg_args.steps > 0 {
@@ -1427,6 +1686,7 @@ priv fn run_generate_hip(
                 stopped_eos = true
             } else {
                 if !stream_token(tok, cur_tok) {
+                    free_owned_vision_list(owned_imgs.view_of())
                     engine.close()
                     let _ = close_draft_gguf(move draft_gguf, draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1445,6 +1705,7 @@ priv fn run_generate_hip(
                                 break
                             }
                             if !stream_token(tok, cur_tok) {
+                                free_owned_vision_list(owned_imgs.view_of())
                                 engine.close()
                                 let _ = close_draft_gguf(move draft_gguf, draft_path)
                                 let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1454,6 +1715,7 @@ priv fn run_generate_hip(
                         }
                         .Err(err) => {
                             std.sys.Stdio.eprintln("error: HIP decode failed at step $s: ${err.describe()}")
+                            free_owned_vision_list(owned_imgs.view_of())
                             engine.close()
                             let _ = close_draft_gguf(move draft_gguf, draft_path)
                             let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1471,11 +1733,16 @@ priv fn run_generate_hip(
         let rng = redquill_core.sampler.SamplerRng.from_seed(cfg_args.sampler.seed)
 
         let prefill_timer = std.time.Timer.start()
-        let first_res = try engine.prefill_batch_logits(prompt_ids.view_of(), mut logits.slice_mut(0, n_vocab))
+        let first_res = if has_images {
+            try engine.prefill_chunks_logits(prompt_chunks.view_of(), mut logits.slice_mut(0, n_vocab))
+        } else {
+            try engine.prefill_batch_logits(prompt_ids.view_of(), mut logits.slice_mut(0, n_vocab))
+        }
         match move first_res {
             .Ok(_) => {}
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                free_owned_vision_list(owned_imgs.view_of())
                 engine.close()
                 let _ = close_draft_gguf(move draft_gguf, draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1483,6 +1750,8 @@ priv fn run_generate_hip(
             }
         }
         prefill_ns = prefill_timer.elapsed_ns()
+        free_owned_vision_list(owned_imgs.view_of())
+        owned_imgs = []
 
         let decode_timer = std.time.Timer.start()
         if cfg_args.steps > 0 {
@@ -1491,6 +1760,7 @@ priv fn run_generate_hip(
                 stopped_eos = true
             } else {
                 if !stream_token(tok, cur_tok) {
+                    free_owned_vision_list(owned_imgs.view_of())
                     engine.close()
                     let _ = close_draft_gguf(move draft_gguf, draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1509,6 +1779,7 @@ priv fn run_generate_hip(
                                 break
                             }
                             if !stream_token(tok, cur_tok) {
+                                free_owned_vision_list(owned_imgs.view_of())
                                 engine.close()
                                 let _ = close_draft_gguf(move draft_gguf, draft_path)
                                 let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1518,6 +1789,7 @@ priv fn run_generate_hip(
                         }
                         .Err(err) => {
                             std.sys.Stdio.eprintln("error: HIP decode failed at step $s: ${err.describe()}")
+                            free_owned_vision_list(owned_imgs.view_of())
                             engine.close()
                             let _ = close_draft_gguf(move draft_gguf, draft_path)
                             let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1531,6 +1803,7 @@ priv fn run_generate_hip(
         decode_ns = decode_timer.elapsed_ns()
     }
 
+    free_owned_vision_list(owned_imgs.view_of())
     engine.close()
     let d_ok = close_draft_gguf(move draft_gguf, draft_path)
     if !close_gguf(move gguf, cfg_args.model_path) || !d_ok {
@@ -1540,14 +1813,19 @@ priv fn run_generate_hip(
     let prefill_ms = prefill_ns / 1_000_000
     let decode_ms = decode_ns / 1_000_000
     let stop_reason = if stopped_eos { "eos" } else { "steps" }
-    std.sys.Stdio.eprintln("stats: backend=hip | prompt_tokens=$n_prompt | generated_tokens=$generated | load_ms=$load_ms | prefill_ms=$prefill_ms (${format_tok_per_s(n_prompt, prefill_ns)} tok/s) | decode_ms=$decode_ms (${format_tok_per_s(decode_forwards, decode_ns)} tok/s) | stop=$stop_reason")
+    if has_images {
+        let vision_ms = vision_ns.to_f64() / 1_000_000.0
+        std.sys.Stdio.eprintln("stats: backend=hip | prompt_tokens=$total_prompt_tokens | generated_tokens=$generated | load_ms=$load_ms | vision_ms=${format_f64_2(vision_ms)} | prefill_ms=$prefill_ms (${format_tok_per_s(total_prompt_tokens, prefill_ns)} tok/s) | decode_ms=$decode_ms (${format_tok_per_s(decode_forwards, decode_ns)} tok/s) | stop=$stop_reason")
+    } else {
+        std.sys.Stdio.eprintln("stats: backend=hip | prompt_tokens=$total_prompt_tokens | generated_tokens=$generated | load_ms=$load_ms | prefill_ms=$prefill_ms (${format_tok_per_s(total_prompt_tokens, prefill_ns)} tok/s) | decode_ms=$decode_ms (${format_tok_per_s(decode_forwards, decode_ns)} tok/s) | stop=$stop_reason")
+    }
     if use_spec {
         std.sys.Stdio.eprintln("spec: ${format_spec_stats(draft_mode, spec_stats)}")
     }
     0
 }
 
-priv fn run_generate_cpu(cfg_args: RunArgs) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_generate_cpu(cfg_args: RunArgs) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let load_timer = std.time.Timer.start()
     let map = std.os.mmap_ro(cfg_args.model_path) catch {
         err => {
@@ -1587,7 +1865,7 @@ priv fn run_generate_cpu(cfg_args: RunArgs) -> u8 needs { std.os.Libc, std.sys.S
         }
     }
 
-    let prompt_ids = encode_prompt(cfg_args.prompt, cfg_args.mode, tok) catch {
+    let prompt_ids = encode_prompt(cfg_args.prompt, cfg_args.mode, cfg_args.image_paths.len(), tok) catch {
         err => {
             std.sys.Stdio.eprintln("error: chat prompt render failed: ${err.describe()}")
             let _ = close_gguf(move gguf, cfg_args.model_path)
@@ -1601,6 +1879,78 @@ priv fn run_generate_cpu(cfg_args: RunArgs) -> u8 needs { std.os.Libc, std.sys.S
         return 1
     }
 
+    let cpu_imgs: Vec<redquill_core.vision.VisionEmbeddings> = []
+    if !cfg_args.image_paths.is_empty() {
+        let .Some(mpath) = cfg_args.mmproj_path else {
+            std.sys.Stdio.eprintln("error: --image requires --mmproj")
+            let _ = close_gguf(move gguf, cfg_args.model_path)
+            return 1
+        }
+        let vmap = std.os.mmap_ro(mpath) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: mmap mmproj '$mpath' failed (${err.name()}: ${err.message()})")
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+        let mmproj = redquill_core.vision.MmprojModel.from_map(move vmap) catch {
+            std.os.Errno { code } => {
+                let e = std.os.Errno { code }
+                std.sys.Stdio.eprintln("error: munmap mmproj '$mpath' failed (${e.name()}: ${e.message()})")
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+            err => {
+                std.sys.Stdio.eprintln("error: parse mmproj '$mpath' failed: ${err.describe()}")
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+        }
+        for ii in 0..cfg_args.image_paths.len() {
+            let ipath = cfg_args.image_paths[ii]
+            let ibytes = std.sys.Fs.read(ipath) catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("error: failed to read image '$path'")
+                    let _ = close_mmproj(move mmproj, mpath)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            let rgb = redquill_core.vision.decode_image_rgb(ibytes.view_of()) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: decode image '$ipath' failed: ${err.describe()}")
+                    let _ = close_mmproj(move mmproj, mpath)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            let vinp = redquill_core.vision.preprocess_rgb_with_config(
+                rgb.rgb.view_of(),
+                rgb.width,
+                rgb.height,
+                mmproj.parsed.config,
+                redquill_core.vision.DEFAULT_MAX_PIXELS,
+            ) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: preprocess image '$ipath' failed: ${err.describe()}")
+                    let _ = close_mmproj(move mmproj, mpath)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            let emb = redquill_core.vision.encode_vision_cpu(mmproj, vinp) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: vision encode '$ipath' failed: ${err.describe()}")
+                    let _ = close_mmproj(move mmproj, mpath)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+            cpu_imgs.push(move emb)
+        }
+        let _ = close_mmproj(move mmproj, mpath)
+    }
+
     let eos_id: u32 = match tok.eos_token_id {
         .Some(id) => id
         .None => DEFAULT_EOS_TOKEN_ID
@@ -1609,22 +1959,61 @@ priv fn run_generate_cpu(cfg_args: RunArgs) -> u8 needs { std.os.Libc, std.sys.S
     let state = redquill_core.state.InferenceState.new(gguf.parsed.config, cfg_args.max_ctx)
     let load_ms = load_timer.elapsed_ms()
 
+    let total_prompt_tokens: u64 = 0
+    let count_img: u64 = 0
+    for i in 0..n_prompt {
+        if prompt_ids[i] == redquill_core.chat.ID_IMAGE_PLACEHOLDER && count_img < cpu_imgs.len() {
+            total_prompt_tokens += cpu_imgs[count_img].n_tokens.to_u64()
+            count_img += 1
+        } else {
+            total_prompt_tokens += 1
+        }
+    }
+
     let prefill_timer = std.time.Timer.start()
     let last_logits: Vec<f32> = []
+    let fed: u64 = 0
+    let cur_img: u64 = 0
     for i in 0..n_prompt {
-        let is_last = i + 1 == n_prompt
-        let mode: redquill_core.model.ForwardMode = if is_last { .ComputeLogits } else { .PrefillOnly }
-        let step_res = try redquill_core.model.forward_token(gguf, weights, prompt_ids[i], mode, false, mut state)
-        match move step_res {
-            .Ok(res) => {
-                if is_last {
-                    last_logits = res.logits
+        if prompt_ids[i] == redquill_core.chat.ID_IMAGE_PLACEHOLDER && cur_img < cpu_imgs.len() {
+            let emb = cpu_imgs[cur_img]
+            let pdim = emb.proj_dim.to_u64()
+            for ti in 0..emb.n_tokens.to_u64() {
+                fed += 1
+                let is_last = fed == total_prompt_tokens
+                let mode: redquill_core.model.ForwardMode = if is_last { .ComputeLogits } else { .PrefillOnly }
+                let slice = emb.data.view_of()[ti * pdim..(ti + 1) * pdim]
+                let step_res = try redquill_core.model.forward_embedding_cpu(gguf, weights, slice, mode, false, mut state)
+                match move step_res {
+                    .Ok(res) => {
+                        if is_last {
+                            last_logits = res.logits
+                        }
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: prefill failed at image token $ti: ${err.describe()}")
+                        let _ = close_gguf(move gguf, cfg_args.model_path)
+                        return 1
+                    }
                 }
             }
-            .Err(err) => {
-                std.sys.Stdio.eprintln("error: prefill failed at token $i: ${err.describe()}")
-                let _ = close_gguf(move gguf, cfg_args.model_path)
-                return 1
+            cur_img += 1
+        } else {
+            fed += 1
+            let is_last = fed == total_prompt_tokens
+            let mode: redquill_core.model.ForwardMode = if is_last { .ComputeLogits } else { .PrefillOnly }
+            let step_res = try redquill_core.model.forward_token(gguf, weights, prompt_ids[i], mode, false, mut state)
+            match move step_res {
+                .Ok(res) => {
+                    if is_last {
+                        last_logits = res.logits
+                    }
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: prefill failed at token $i: ${err.describe()}")
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
             }
         }
     }
@@ -1681,7 +2070,7 @@ priv fn run_generate_cpu(cfg_args: RunArgs) -> u8 needs { std.os.Libc, std.sys.S
     let prefill_ms = prefill_ns / 1_000_000
     let decode_ms = decode_ns / 1_000_000
     let stop_reason = if stopped_eos { "eos" } else { "steps" }
-    std.sys.Stdio.eprintln("stats: backend=cpu | prompt_tokens=$n_prompt | generated_tokens=$generated | load_ms=$load_ms | prefill_ms=$prefill_ms (${format_tok_per_s(n_prompt, prefill_ns)} tok/s) | decode_ms=$decode_ms (${format_tok_per_s(decode_forwards, decode_ns)} tok/s) | stop=$stop_reason")
+    std.sys.Stdio.eprintln("stats: backend=cpu | prompt_tokens=$total_prompt_tokens | generated_tokens=$generated | load_ms=$load_ms | prefill_ms=$prefill_ms (${format_tok_per_s(total_prompt_tokens, prefill_ns)} tok/s) | decode_ms=$decode_ms (${format_tok_per_s(decode_forwards, decode_ns)} tok/s) | stop=$stop_reason")
     0
 }
 
@@ -2164,6 +2553,9 @@ priv struct VisionCheckArgs {
     image_path: str
     oracle_path: Option<str>
     max_pixels: u32
+    use_hip: bool
+    weight_mode: redquill_hip_ffi.runtime.WeightMode
+    hsaco_path: Option<str>
 }
 
 priv fn parse_vision_check_args(args: [str]) -> VisionCheckArgs fails { CliArgError } {
@@ -2174,6 +2566,9 @@ priv fn parse_vision_check_args(args: [str]) -> VisionCheckArgs fails { CliArgEr
     let image_path = args[2].clone()
     let oracle_path: Option<str> = .None
     let max_pixels: u32 = redquill_core.vision.DEFAULT_MAX_PIXELS
+    let use_hip = true
+    let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
+    let hsaco_path: Option<str> = .None
     let i: u64 = 3
     while i < args.len() {
         let a = args[i]
@@ -2192,11 +2587,39 @@ priv fn parse_vision_check_args(args: [str]) -> VisionCheckArgs fails { CliArgEr
             }
             max_pixels = v
             i += 2
+        } else if a == "--backend" {
+            if i + 1 >= args.len() {
+                fail CliArgError.Message { text: "missing value after --backend" }
+            }
+            let val = args[i + 1]
+            if val == "hip" {
+                use_hip = true
+            } else if val == "cpu" {
+                use_hip = false
+            } else {
+                fail CliArgError.Message { text: "invalid --backend '$val' (expected 'hip' or 'cpu')" }
+            }
+            i += 2
+        } else if a == "--weight-mode" {
+            if i + 1 >= args.len() {
+                fail CliArgError.Message { text: "missing value after --weight-mode" }
+            }
+            let .Some(wm) = parse_weight_mode(args[i + 1]) else {
+                fail CliArgError.Message { text: "invalid --weight-mode '${args[i + 1]}' (expected 'auto', 'copy', or 'mapped')" }
+            }
+            weight_mode = wm
+            i += 2
+        } else if a == "--hsaco" {
+            if i + 1 >= args.len() {
+                fail CliArgError.Message { text: "missing path after --hsaco" }
+            }
+            hsaco_path = .Some(args[i + 1].clone())
+            i += 2
         } else {
             fail CliArgError.Message { text: "unknown vision-check flag '$a'" }
         }
     }
-    VisionCheckArgs { mmproj_path, image_path, oracle_path, max_pixels }
+    VisionCheckArgs { mmproj_path, image_path, oracle_path, max_pixels, use_hip, weight_mode, hsaco_path }
 }
 
 priv fn format_f64_6(v: f64) -> str {
@@ -2235,7 +2658,7 @@ priv fn close_mmproj(move mmproj: redquill_core.vision.MmprojModel, path: str) -
     true
 }
 
-priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
     let map = std.os.mmap_ro(cfg_args.mmproj_path) catch {
         err => {
             std.sys.Stdio.eprintln("error: mmap '${cfg_args.mmproj_path}' failed (${err.name()}: ${err.message()})")
@@ -2282,16 +2705,95 @@ priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, s
         }
     }
 
-    let t0 = std.perf.now_ns()
-    let emb = redquill_core.vision.encode_vision_cpu(mmproj, inp) catch {
-        err => {
-            std.sys.Stdio.eprintln("error: vision encode failed: ${err.describe()}")
+    let backend_label = if cfg_args.use_hip { "hip" } else { "cpu" }
+    let cold_ms: f64 = 0.0
+    let warm_ms: f64 = 0.0
+    let emb = if cfg_args.use_hip {
+        let .Some(hsaco) = load_hsaco_image(cfg_args.hsaco_path) else {
             let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
             return 1
         }
+        let enc_res = try redquill_hip_ffi.vision.HipVisionEncoder.new_standalone(mmproj, hsaco, cfg_args.weight_mode)
+        let enc = match move enc_res {
+            .Ok(e) => e
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP vision init failed: ${err.describe()}")
+                let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+                return 1
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let ev0_res = try enc.encode(inp)
+        match ev0_res {
+            .Ok(_) => {}
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP vision encode failed: ${err.describe()}")
+                enc.close()
+                let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+                return 1
+            }
+        }
+        let s0_res = try enc.sync()
+        match s0_res {
+            .Ok(_) => {}
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP vision sync failed: ${err.describe()}")
+                enc.close()
+                let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+                return 1
+            }
+        }
+        cold_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+
+        let t1 = std.perf.now_ns()
+        let ev1_res = try enc.encode(inp)
+        let ev = match ev1_res {
+            .Ok(v) => v
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP vision warm encode failed: ${err.describe()}")
+                enc.close()
+                let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+                return 1
+            }
+        }
+        let s1_res = try enc.sync()
+        match s1_res {
+            .Ok(_) => {}
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP vision warm sync failed: ${err.describe()}")
+                enc.close()
+                let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+                return 1
+            }
+        }
+        warm_ms = (std.perf.now_ns() - t1).to_f64() / 1_000_000.0
+
+        let host_res = try enc.copy_to_host(ev)
+        let host_emb = match move host_res {
+            .Ok(v) => v
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: HIP vision D2H copy failed: ${err.describe()}")
+                enc.close()
+                let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+                return 1
+            }
+        }
+        enc.close()
+        host_emb
+    } else {
+        let t0 = std.perf.now_ns()
+        let cpu_emb = redquill_core.vision.encode_vision_cpu(mmproj, inp) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: vision encode failed: ${err.describe()}")
+                let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+                return 1
+            }
+        }
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        cold_ms = ms
+        warm_ms = ms
+        cpu_emb
     }
-    let elapsed_ns = std.perf.now_ns() - t0
-    let elapsed_ms = elapsed_ns.to_f64() / 1_000_000.0
 
     let mc = mmproj.parsed.config
     let dc = mmproj.parsed.dtype_counts
@@ -2324,9 +2826,9 @@ priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, s
     let std_v = if n > 0 { std.f64.sqrt(var_sum / n.to_f64()) } else { 0.0 }
 
     let out = std.bytes.Bytes.new()
-    out.push_str("mmproj: ${cfg_args.mmproj_path} | tensors=$total_tensors (F32=${dc.f32}, BF16=${dc.bf16}) | d_vit=${mc.embedding_length} | layers=${mc.block_count} | proj_dim=${mc.projection_dim}\n")
+    out.push_str("mmproj: ${cfg_args.mmproj_path} | backend=$backend_label | tensors=$total_tensors (F32=${dc.f32}, BF16=${dc.bf16}) | d_vit=${mc.embedding_length} | layers=${mc.block_count} | proj_dim=${mc.projection_dim}\n")
     out.push_str("image: ${cfg_args.image_path} | orig=${inp.orig_width}x${inp.orig_height} -> aligned=${inp.width}x${inp.height} | patches=${inp.patch_w}x${inp.patch_h} | merged=${emb.merged_w}x${emb.merged_h} (${emb.n_tokens} tokens)\n")
-    out.push_str("encode: ${format_f64_2(elapsed_ms)} ms | floats=$n | nan=$nan_count | min=${format_f64_6(min_v.to_f64())} | max=${format_f64_6(max_v.to_f64())} | mean=${format_f64_6(mean_v)} | std=${format_f64_6(std_v)}\n")
+    out.push_str("encode: warm=${format_f64_2(warm_ms)} ms (cold=${format_f64_2(cold_ms)} ms) | floats=$n | nan=$nan_count | min=${format_f64_6(min_v.to_f64())} | max=${format_f64_6(max_v.to_f64())} | mean=${format_f64_6(mean_v)} | std=${format_f64_6(std_v)}\n")
     out.push_str("first_8: [")
     let f8 = if n < 8 { n } else { 8 }
     for i in 0..f8 {
@@ -2415,11 +2917,11 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  inspect      <model.gguf>")
     std.sys.Stdio.eprintln("  probe")
     std.sys.Stdio.eprintln("  tokenize     <model.gguf> <text> [--no-parse-special]")
-    std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--image PATH]... [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  eval-ids     <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  bench        <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  vision-check <mmproj.gguf> <image> [--oracle <embd.f32>] [--max-pixels N]")
+    std.sys.Stdio.eprintln("  vision-check <mmproj.gguf> <image> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--oracle <embd.f32>] [--max-pixels N] [--hsaco PATH]")
     2
 }
 

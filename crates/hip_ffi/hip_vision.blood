@@ -1,0 +1,474 @@
+namespace redquill_hip_ffi.vision
+
+priv fn align_up_256(n: u64) -> u64 {
+    ((n + 255) / 256) * 256
+}
+
+priv fn bump(mut off: u64, bytes: u64) -> u64 {
+    let p = off
+    off = align_up_256(off + bytes)
+    p
+}
+
+priv fn tref_ptr(base: u64, tref: redquill_core.gguf.TensorRef) -> u64 {
+    base + tref.start
+}
+
+@derive(Copy, Eq)
+pub struct EncodedVisionDev {
+    pub dev_ptr: u64
+    pub n_tokens: u32
+    pub proj_dim: u32
+    pub merged_w: u32
+    pub merged_h: u32
+}
+
+pub fn free_vision_dev(img: EncodedVisionDev) needs { redquill_hip_ffi.runtime.HipRtRaw } {
+    if img.dev_ptr != 0 {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(img.dev_ptr)
+    }
+}
+
+priv struct HipVisionScratch {
+    base: u64
+    total_bytes: u64
+    cap_pixels: u64
+    cap_n_pos: u64
+    pixels_chw: u64
+    x_raw: u64
+    x: u64
+    h_bf16: u64
+    q: u64
+    k: u64
+    v: u64
+    attn_bf16: u64
+    ffn_bf16: u64
+    merged_bf16: u64
+    mm1_bf16: u64
+    projected: u64
+}
+
+pub linear struct HipVisionEncoder {
+    priv ctx: u64
+    priv owns_ctx: bool
+    priv weights_map: redquill_hip_ffi.runtime.WeightMapping
+    priv scratch: Option<HipVisionScratch>
+    pub config: redquill_core.vision.MmprojConfig
+    pub weights: redquill_core.vision.MmprojWeights
+    pub weight_kind: redquill_hip_ffi.runtime.WeightStorageKind
+    pub weight_bytes: u64
+}
+
+priv fn validate_vision_gpu_config(
+    cfg: redquill_core.vision.MmprojConfig,
+    weights: redquill_core.vision.MmprojWeights,
+) fails { redquill_hip_ffi.runtime.HipError } {
+    if cfg.head_dim != 64 {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_validate"
+            message: "HIP vision encoder requires head_dim == 64 (got ${cfg.head_dim})"
+        }
+    }
+    if cfg.spatial_merge_size != 2 {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_validate"
+            message: "HIP vision encoder requires spatial_merge_size == 2 (got ${cfg.spatial_merge_size})"
+        }
+    }
+    if weights.mm_1_weight.dtype != .Bf16 {
+        fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "mm.1.weight", dtype: weights.mm_1_weight.dtype }
+    }
+    if weights.mm_2_weight.dtype != .Bf16 {
+        fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "mm.2.weight", dtype: weights.mm_2_weight.dtype }
+    }
+    for i in 0..weights.layers.len() {
+        let l = weights.layers[i]
+        if l.attn_q_weight.dtype != .Bf16 {
+            fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "v.blk.$i.attn_q.weight", dtype: l.attn_q_weight.dtype }
+        }
+        if l.attn_k_weight.dtype != .Bf16 {
+            fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "v.blk.$i.attn_k.weight", dtype: l.attn_k_weight.dtype }
+        }
+        if l.attn_v_weight.dtype != .Bf16 {
+            fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "v.blk.$i.attn_v.weight", dtype: l.attn_v_weight.dtype }
+        }
+        if l.attn_out_weight.dtype != .Bf16 {
+            fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "v.blk.$i.attn_out.weight", dtype: l.attn_out_weight.dtype }
+        }
+        if l.ffn_up_weight.dtype != .Bf16 {
+            fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "v.blk.$i.ffn_up.weight", dtype: l.ffn_up_weight.dtype }
+        }
+        if l.ffn_down_weight.dtype != .Bf16 {
+            fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "v.blk.$i.ffn_down.weight", dtype: l.ffn_down_weight.dtype }
+        }
+    }
+}
+
+priv fn build_encoder_with_ctx(
+    ctx: u64,
+    owns_ctx: bool,
+    mmproj: redquill_core.vision.MmprojModel,
+    weight_mode: redquill_hip_ffi.runtime.WeightMode,
+) -> HipVisionEncoder needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let cfg = mmproj.parsed.config.clone()
+    let weights = mmproj.parsed.weights.clone()
+    validate_vision_gpu_config(cfg, weights) catch {
+        err => {
+            if owns_ctx {
+                redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
+            }
+            fail err
+        }
+    }
+    redquill_hip_ffi.runtime.init_vision_module(ctx) catch {
+        err => {
+            if owns_ctx {
+                redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
+            }
+            fail err
+        }
+    }
+    let weights_map = redquill_hip_ffi.runtime.map_weights(mmproj.bytes(), weight_mode) catch {
+        err => {
+            if owns_ctx {
+                redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
+            }
+            fail err
+        }
+    }
+    let weight_kind = weights_map.kind
+    let weight_bytes = weights_map.byte_size
+    HipVisionEncoder {
+        ctx
+        owns_ctx
+        weights_map
+        scratch: .None
+        config: cfg
+        weights
+        weight_kind
+        weight_bytes
+    }
+}
+
+pub fn HipVisionEncoder.new_on_ctx(
+    ctx: u64,
+    mmproj: redquill_core.vision.MmprojModel,
+    weight_mode: redquill_hip_ffi.runtime.WeightMode,
+) -> HipVisionEncoder needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    build_encoder_with_ctx(ctx, false, mmproj, weight_mode)?
+}
+
+pub fn HipVisionEncoder.new_standalone(
+    mmproj: redquill_core.vision.MmprojModel,
+    hsaco: redquill_hip_ffi.runtime.HsacoImage,
+    weight_mode: redquill_hip_ffi.runtime.WeightMode,
+) -> HipVisionEncoder needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let ctx = redquill_hip_ffi.runtime.create_ctx(0, hsaco)?
+    build_encoder_with_ctx(ctx, true, mmproj, weight_mode)?
+}
+
+priv fn ensure_vision_scratch(
+    mut enc: HipVisionEncoder,
+    need_pixels: u64,
+    need_n_pos: u64,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let have_enough = match enc.scratch {
+        .Some(sc) => sc.cap_pixels >= need_pixels && sc.cap_n_pos >= need_n_pos
+        .None => false
+    }
+    if have_enough {
+        return
+    }
+    let old_base: u64 = match enc.scratch {
+        .Some(sc) => sc.base
+        .None => 0
+    }
+    if old_base != 0 {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(enc.ctx)
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(old_base)
+        enc.scratch = .None
+    }
+
+    let cfg = enc.config
+    let d_vit = cfg.embedding_length.to_u64()
+    let d_ff = cfg.feed_forward_length.to_u64()
+    let proj_dim = cfg.projection_dim.to_u64()
+    let merged_dim = d_vit * 4
+    let cap_n_merged = (need_n_pos - 1) / 4 + 1
+
+    let off: u64 = 0
+    let o_pixels = bump(mut off, need_pixels * 4)
+    let o_x_raw = bump(mut off, need_n_pos * d_vit * 4)
+    let o_x = bump(mut off, need_n_pos * d_vit * 4)
+    let o_h_bf16 = bump(mut off, need_n_pos * d_vit * 2)
+    let o_q = bump(mut off, need_n_pos * d_vit * 4)
+    let o_k = bump(mut off, need_n_pos * d_vit * 4)
+    let o_v = bump(mut off, need_n_pos * d_vit * 4)
+    let o_attn_bf16 = bump(mut off, need_n_pos * d_vit * 2)
+    let o_ffn_bf16 = bump(mut off, need_n_pos * d_ff * 2)
+    let o_merged_bf16 = bump(mut off, cap_n_merged * merged_dim * 2)
+    let o_mm1_bf16 = bump(mut off, cap_n_merged * merged_dim * 2)
+    let o_projected = bump(mut off, cap_n_merged * proj_dim * 4)
+
+    let base = redquill_hip_ffi.runtime.alloc_dev(off, "vision_scratch")?
+    enc.scratch = .Some(HipVisionScratch {
+        base
+        total_bytes: off
+        cap_pixels: need_pixels
+        cap_n_pos: need_n_pos
+        pixels_chw: base + o_pixels
+        x_raw: base + o_x_raw
+        x: base + o_x
+        h_bf16: base + o_h_bf16
+        q: base + o_q
+        k: base + o_k
+        v: base + o_v
+        attn_bf16: base + o_attn_bf16
+        ffn_bf16: base + o_ffn_bf16
+        merged_bf16: base + o_merged_bf16
+        mm1_bf16: base + o_mm1_bf16
+        projected: base + o_projected
+    })
+}
+
+priv fn run_encode_into(
+    mut enc: HipVisionEncoder,
+    inp: redquill_core.vision.VisionInput,
+    dst_override: u64,
+) -> EncodedVisionDev needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let cfg = enc.config
+    let align = cfg.patch_size * cfg.spatial_merge_size
+    if inp.width == 0 || inp.height == 0 || inp.width % align != 0 || inp.height % align != 0 {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_encode"
+            message: "VisionInput dimensions ${inp.width}x${inp.height} must be positive multiples of $align"
+        }
+    }
+    let need_pixels = 3 * inp.width.to_u64() * inp.height.to_u64()
+    if inp.pixels_chw.len() != need_pixels {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_encode"
+            message: "VisionInput pixels_chw length ${inp.pixels_chw.len()} != $need_pixels"
+        }
+    }
+
+    let patch_w = inp.width / cfg.patch_size
+    let patch_h = inp.height / cfg.patch_size
+    let n_patches = patch_w * patch_h
+    let n_pos = n_patches + 1
+    let merged_w = patch_w / cfg.spatial_merge_size
+    let merged_h = patch_h / cfg.spatial_merge_size
+    let n_img_tokens = merged_w * merged_h
+
+    ensure_vision_scratch(mut enc, need_pixels, n_pos.to_u64())?
+    let .Some(sc) = enc.scratch else {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_scratch"
+            message: "vision scratch not allocated"
+        }
+    }
+
+    let ctx = enc.ctx
+    let wbase = enc.weights_map.dev_base
+    let w = enc.weights
+    let d_vit = cfg.embedding_length
+    let d_ff = cfg.feed_forward_length
+    let n_heads = cfg.head_count
+    let head_dim = cfg.head_dim
+    let proj_dim = cfg.projection_dim
+    let merged_dim = d_vit * 4
+    let base_side = cfg.image_size / cfg.patch_size
+    let eps = cfg.layer_norm_eps
+
+    let st_px = redquill_hip_ffi.runtime.HipRtRaw.memcpy_h2d_f32(ctx, sc.pixels_chw, inp.pixels_chw.view_of())
+    redquill_hip_ffi.runtime.check_status(st_px, "vision_memcpy_h2d_pixels")?
+
+    let st_conv = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_patch_conv2d_pos_cls(
+        ctx,
+        sc.pixels_chw,
+        tref_ptr(wbase, w.patch_embd_weight),
+        tref_ptr(wbase, w.position_embd_weight),
+        tref_ptr(wbase, w.class_embd),
+        tref_ptr(wbase, w.class_position_embd_weight),
+        inp.width,
+        inp.height,
+        cfg.patch_size,
+        base_side,
+        d_vit,
+        sc.x_raw,
+    )
+    redquill_hip_ffi.runtime.check_status(st_conv, "vision_patch_conv2d_pos_cls")?
+
+    let st_pre = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_layernorm(
+        ctx,
+        sc.x_raw,
+        tref_ptr(wbase, w.pre_ln_weight),
+        tref_ptr(wbase, w.pre_ln_bias),
+        n_pos,
+        d_vit,
+        eps,
+        sc.x,
+        0,
+    )
+    redquill_hip_ffi.runtime.check_status(st_pre, "vision_pre_ln")?
+
+    for il in 0..cfg.block_count.to_u64() {
+        let layer = w.layers[il]
+
+        let st_ln1 = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_layernorm(
+            ctx,
+            sc.x,
+            tref_ptr(wbase, layer.ln1_weight),
+            tref_ptr(wbase, layer.ln1_bias),
+            n_pos,
+            d_vit,
+            eps,
+            0,
+            sc.h_bf16,
+        )
+        redquill_hip_ffi.runtime.check_status(st_ln1, "vision_ln1")?
+
+        let st_q = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_gemm_bf16_wmma(
+            ctx, tref_ptr(wbase, layer.attn_q_weight), sc.h_bf16, tref_ptr(wbase, layer.attn_q_bias), 0, n_pos, d_vit, d_vit, 0, sc.q, 0, 0,
+        )
+        redquill_hip_ffi.runtime.check_status(st_q, "vision_attn_q")?
+
+        let st_k = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_gemm_bf16_wmma(
+            ctx, tref_ptr(wbase, layer.attn_k_weight), sc.h_bf16, tref_ptr(wbase, layer.attn_k_bias), 0, n_pos, d_vit, d_vit, 0, sc.k, 0, 0,
+        )
+        redquill_hip_ffi.runtime.check_status(st_k, "vision_attn_k")?
+
+        let st_v = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_gemm_bf16_wmma(
+            ctx, tref_ptr(wbase, layer.attn_v_weight), sc.h_bf16, tref_ptr(wbase, layer.attn_v_bias), 0, n_pos, d_vit, d_vit, 0, sc.v, 0, 0,
+        )
+        redquill_hip_ffi.runtime.check_status(st_v, "vision_attn_v")?
+
+        let st_rope = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_rope_2d_qk(
+            ctx, sc.q, sc.k, n_pos, patch_w, n_heads, head_dim, cfg.rope_theta,
+        )
+        redquill_hip_ffi.runtime.check_status(st_rope, "vision_rope_2d_qk")?
+
+        let st_attn = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_flash_attn_bidir_hd64(
+            ctx, sc.q, sc.k, sc.v, n_pos, n_heads, sc.attn_bf16,
+        )
+        redquill_hip_ffi.runtime.check_status(st_attn, "vision_flash_attn_bidir")?
+
+        let st_ao = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_gemm_bf16_wmma(
+            ctx, tref_ptr(wbase, layer.attn_out_weight), sc.attn_bf16, tref_ptr(wbase, layer.attn_out_bias), tref_ptr(wbase, layer.ls1_weight), n_pos, d_vit, d_vit, 0, 0, 0, sc.x,
+        )
+        redquill_hip_ffi.runtime.check_status(st_ao, "vision_attn_out")?
+
+        let st_ln2 = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_layernorm(
+            ctx,
+            sc.x,
+            tref_ptr(wbase, layer.ln2_weight),
+            tref_ptr(wbase, layer.ln2_bias),
+            n_pos,
+            d_vit,
+            eps,
+            0,
+            sc.h_bf16,
+        )
+        redquill_hip_ffi.runtime.check_status(st_ln2, "vision_ln2")?
+
+        let st_up = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_gemm_bf16_wmma(
+            ctx, tref_ptr(wbase, layer.ffn_up_weight), sc.h_bf16, tref_ptr(wbase, layer.ffn_up_bias), 0, n_pos, d_ff, d_vit, 1, 0, sc.ffn_bf16, 0,
+        )
+        redquill_hip_ffi.runtime.check_status(st_up, "vision_ffn_up")?
+
+        let st_dn = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_gemm_bf16_wmma(
+            ctx, tref_ptr(wbase, layer.ffn_down_weight), sc.ffn_bf16, tref_ptr(wbase, layer.ffn_down_bias), tref_ptr(wbase, layer.ls2_weight), n_pos, d_vit, d_ff, 0, 0, 0, sc.x,
+        )
+        redquill_hip_ffi.runtime.check_status(st_dn, "vision_ffn_down")?
+    }
+
+    let st_merge = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_spatial_merge_2x2_to_bf16(
+        ctx, sc.x, patch_w, patch_h, d_vit, sc.merged_bf16,
+    )
+    redquill_hip_ffi.runtime.check_status(st_merge, "vision_spatial_merge_2x2")?
+
+    let st_mm1 = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_gemm_bf16_wmma(
+        ctx, tref_ptr(wbase, w.mm_1_weight), sc.merged_bf16, 0, 0, n_img_tokens, merged_dim, merged_dim, 1, 0, sc.mm1_bf16, 0,
+    )
+    redquill_hip_ffi.runtime.check_status(st_mm1, "vision_mm_1")?
+
+    let out_ptr = if dst_override != 0 { dst_override } else { sc.projected }
+    let st_mm2 = redquill_hip_ffi.runtime.HipRtRaw.launch_vision_gemm_bf16_wmma(
+        ctx, tref_ptr(wbase, w.mm_2_weight), sc.mm1_bf16, 0, 0, n_img_tokens, proj_dim, merged_dim, 0, out_ptr, 0, 0,
+    )
+    redquill_hip_ffi.runtime.check_status(st_mm2, "vision_mm_2")?
+
+    EncodedVisionDev {
+        dev_ptr: out_ptr
+        n_tokens: n_img_tokens
+        proj_dim
+        merged_w
+        merged_h
+    }
+}
+
+pub fn HipVisionEncoder.encode(
+    mut enc: HipVisionEncoder,
+    inp: redquill_core.vision.VisionInput,
+) -> EncodedVisionDev needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    run_encode_into(mut enc, inp, 0)?
+}
+
+pub fn HipVisionEncoder.encode_owned(
+    mut enc: HipVisionEncoder,
+    inp: redquill_core.vision.VisionInput,
+) -> EncodedVisionDev needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let cfg = enc.config
+    let merged_w = (inp.width / cfg.patch_size) / cfg.spatial_merge_size
+    let merged_h = (inp.height / cfg.patch_size) / cfg.spatial_merge_size
+    let n_tokens = merged_w * merged_h
+    let out_bytes = n_tokens.to_u64() * cfg.projection_dim.to_u64() * 4
+    let dst = redquill_hip_ffi.runtime.alloc_dev(out_bytes, "vision_owned_embd")?
+    let res = try run_encode_into(mut enc, inp, dst)
+    match move res {
+        .Ok(ev) => ev
+        .Err(err) => {
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(dst)
+            fail err
+        }
+    }
+}
+
+pub fn HipVisionEncoder.sync(enc: HipVisionEncoder) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let st = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(enc.ctx)
+    redquill_hip_ffi.runtime.check_status(st, "vision_stream_sync")?
+}
+
+pub fn HipVisionEncoder.copy_to_host(
+    enc: HipVisionEncoder,
+    dev: EncodedVisionDev,
+) -> redquill_core.vision.VisionEmbeddings needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let n = dev.n_tokens.to_u64() * dev.proj_dim.to_u64()
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let st = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_f32(enc.ctx, dev.dev_ptr, mut data.slice_mut(0, n))
+    redquill_hip_ffi.runtime.check_status(st, "vision_memcpy_d2h")?
+    redquill_core.vision.VisionEmbeddings {
+        n_tokens: dev.n_tokens
+        proj_dim: dev.proj_dim
+        merged_w: dev.merged_w
+        merged_h: dev.merged_h
+        data
+    }
+}
+
+pub fn HipVisionEncoder.close(move enc: HipVisionEncoder) needs { redquill_hip_ffi.runtime.HipRtRaw } {
+    let HipVisionEncoder { ctx, owns_ctx, weights_map, scratch, .. } = enc
+    let _ = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(ctx)
+    if scratch is .Some(sc) {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(sc.base)
+    }
+    redquill_hip_ffi.runtime.release_weights(move weights_map)
+    if owns_ctx {
+        redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
+    }
+}

@@ -2438,41 +2438,27 @@ priv enum BatchHeadMode {
     AllLogits
 }
 
-priv fn enqueue_batch_chunk_impl(
+pub enum PromptChunk {
+    Text { token_ids: Vec<u32> }
+    ImageDev { dev_ptr: u64, n_tokens: u32 }
+    ImageHost { data: Vec<f32>, n_tokens: u32 }
+}
+
+pub fn HipEngine.ctx_handle(e: HipEngine) -> u64 {
+    e.ctx
+}
+
+priv fn enqueue_cur_batch_impl(
     mut e: HipEngine,
-    token_ids: [u32],
+    pa: PrefillArena,
+    m_tokens: u32,
     head_mode: BatchHeadMode,
     capture_taps: bool,
     capture_snaps: bool,
     auto_inject: bool,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
-    let m_u64 = token_ids.len()
-    if m_u64 == 0 {
-        return
-    }
-    if m_u64 == 1 && !(head_mode is .AllArgmax) && !(head_mode is .AllLogits) {
-        let hm: HeadMode = match head_mode {
-            .None => .None
-            .LastArgmax => .ArgmaxOnly
-            .LastLogits => .FullLogits
-            _ => .None
-        }
-        enqueue_forward(mut e, token_ids[0], hm)?
-        return
-    }
-    let m_tokens = m_u64.to_u32()
+    let m_u64 = m_tokens.to_u64()
     let cfg = e.config
-    for i in 0..m_u64 {
-        if token_ids[i] >= cfg.vocab_size {
-            fail redquill_hip_ffi.runtime.HipError.TokenOutOfRange { token_id: token_ids[i], vocab_size: cfg.vocab_size }
-        }
-    }
-    if e.full_kv_len + m_tokens > e.max_ctx {
-        fail redquill_hip_ffi.runtime.HipError.ContextFull { pos: e.full_kv_len + m_tokens - 1, max_ctx: e.max_ctx }
-    }
-
-    ensure_prefill_arena(mut e)?
-    let .Some(pa) = e.prefill else { return }
     let ctx = e.ctx
     let wbase = e.weights_map.dev_base
     let s = e.scratch
@@ -2507,21 +2493,6 @@ priv fn enqueue_batch_chunk_impl(
         v_logits = d.verify_logits
     }
     let tap_plane_bytes = PREFILL_MAX_BATCH.to_u64() * d_model.to_u64() * 4
-
-    let st_cp = redquill_hip_ffi.runtime.HipRtRaw.memcpy_h2d_u32(ctx, pa.token_ids, token_ids)
-    redquill_hip_ffi.runtime.check_status(st_cp, "memcpy_h2d_token_ids")?
-
-    let st_emb = redquill_hip_ffi.runtime.HipRtRaw.launch_embed_norm_q8_0_batch(
-        ctx,
-        tref_ptr(wbase, e.weights.token_embd),
-        tref_ptr(wbase, e.weights.token_embd_norm),
-        pa.token_ids,
-        m_tokens,
-        d_model,
-        eps,
-        pa.cur,
-    )
-    redquill_hip_ffi.runtime.check_status(st_emb, "embed_norm_q8_0_batch")?
 
     let n_blocks: u32 = 0
     for ip in 0..cfg.loop_start {
@@ -2710,6 +2681,219 @@ priv fn enqueue_batch_chunk_impl(
             redquill_hip_ffi.runtime.check_status(st_out, "gemm_output_logits_mb")?
         }
     }
+}
+
+priv fn enqueue_batch_chunk_impl(
+    mut e: HipEngine,
+    token_ids: [u32],
+    head_mode: BatchHeadMode,
+    capture_taps: bool,
+    capture_snaps: bool,
+    auto_inject: bool,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let m_u64 = token_ids.len()
+    if m_u64 == 0 {
+        return
+    }
+    if m_u64 == 1 && !(head_mode is .AllArgmax) && !(head_mode is .AllLogits) {
+        let hm: HeadMode = match head_mode {
+            .None => .None
+            .LastArgmax => .ArgmaxOnly
+            .LastLogits => .FullLogits
+            _ => .None
+        }
+        enqueue_forward(mut e, token_ids[0], hm)?
+        return
+    }
+    let m_tokens = m_u64.to_u32()
+    let cfg = e.config
+    for i in 0..m_u64 {
+        if token_ids[i] >= cfg.vocab_size {
+            fail redquill_hip_ffi.runtime.HipError.TokenOutOfRange { token_id: token_ids[i], vocab_size: cfg.vocab_size }
+        }
+    }
+    if e.full_kv_len + m_tokens > e.max_ctx {
+        fail redquill_hip_ffi.runtime.HipError.ContextFull { pos: e.full_kv_len + m_tokens - 1, max_ctx: e.max_ctx }
+    }
+
+    ensure_prefill_arena(mut e)?
+    let .Some(pa) = e.prefill else { return }
+    let ctx = e.ctx
+    let wbase = e.weights_map.dev_base
+    let d_model = cfg.embedding_length
+    let eps = cfg.rms_norm_eps
+
+    let st_cp = redquill_hip_ffi.runtime.HipRtRaw.memcpy_h2d_u32(ctx, pa.token_ids, token_ids)
+    redquill_hip_ffi.runtime.check_status(st_cp, "memcpy_h2d_token_ids")?
+
+    let st_emb = redquill_hip_ffi.runtime.HipRtRaw.launch_embed_norm_q8_0_batch(
+        ctx,
+        tref_ptr(wbase, e.weights.token_embd),
+        tref_ptr(wbase, e.weights.token_embd_norm),
+        pa.token_ids,
+        m_tokens,
+        d_model,
+        eps,
+        pa.cur,
+    )
+    redquill_hip_ffi.runtime.check_status(st_emb, "embed_norm_q8_0_batch")?
+
+    enqueue_cur_batch_impl(mut e, pa, m_tokens, head_mode, capture_taps, capture_snaps, auto_inject)?
+}
+
+priv fn chunk_len(c: PromptChunk) -> u64 {
+    match c {
+        .Text { token_ids } => token_ids.len()
+        .ImageDev { n_tokens, .. } => n_tokens.to_u64()
+        .ImageHost { n_tokens, .. } => n_tokens.to_u64()
+    }
+}
+
+priv fn prefill_chunks_impl(
+    mut e: HipEngine,
+    chunks: [PromptChunk],
+    final_head: BatchHeadMode,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let cfg = e.config
+    let d_model = cfg.embedding_length
+    let d_u64 = d_model.to_u64()
+    let total: u64 = 0
+    for ci in 0..chunks.len() {
+        match chunks[ci] {
+            .Text { token_ids } => {
+                for j in 0..token_ids.len() {
+                    if token_ids[j] >= cfg.vocab_size {
+                        fail redquill_hip_ffi.runtime.HipError.TokenOutOfRange { token_id: token_ids[j], vocab_size: cfg.vocab_size }
+                    }
+                }
+                total += token_ids.len()
+            }
+            .ImageDev { n_tokens, .. } => {
+                total += n_tokens.to_u64()
+            }
+            .ImageHost { data, n_tokens } => {
+                let need = n_tokens.to_u64() * d_u64
+                if data.len() != need {
+                    fail redquill_hip_ffi.runtime.HipError.Runtime {
+                        code: -1
+                        op: "prefill_chunks"
+                        message: "ImageHost buffer length ${data.len()} != $need"
+                    }
+                }
+                total += n_tokens.to_u64()
+            }
+        }
+    }
+    if total == 0 {
+        return
+    }
+    if e.full_kv_len.to_u64() + total > e.max_ctx.to_u64() {
+        fail redquill_hip_ffi.runtime.HipError.ContextFull { pos: (e.full_kv_len.to_u64() + total - 1).to_u32(), max_ctx: e.max_ctx }
+    }
+
+    ensure_prefill_arena(mut e)?
+    let .Some(pa) = e.prefill else { return }
+    let ctx = e.ctx
+    let wbase = e.weights_map.dev_base
+    let eps = cfg.rms_norm_eps
+    let cap = e.drafter is .Some(_)
+    let max_b = PREFILL_MAX_BATCH.to_u64()
+
+    let ci: u64 = 0
+    let sub_off: u64 = 0
+    let processed: u64 = 0
+
+    while processed < total {
+        let rem_total = total - processed
+        let batch_n = if rem_total < max_b { rem_total } else { max_b }
+        let slot: u64 = 0
+
+        while slot < batch_n {
+            let clen = chunk_len(chunks[ci])
+            if sub_off >= clen {
+                ci += 1
+                sub_off = 0
+                continue
+            }
+            let avail = clen - sub_off
+            let need = batch_n - slot
+            let take = if avail < need { avail } else { need }
+            let dst_cur = pa.cur + slot * d_u64 * 4
+
+            match chunks[ci] {
+                .Text { token_ids } => {
+                    let dst_ids = pa.token_ids + slot * 4
+                    let st_cp = redquill_hip_ffi.runtime.HipRtRaw.memcpy_h2d_u32(ctx, dst_ids, token_ids.view_of()[sub_off..sub_off + take])
+                    redquill_hip_ffi.runtime.check_status(st_cp, "memcpy_h2d_chunk_token_ids")?
+                    let st_emb = redquill_hip_ffi.runtime.HipRtRaw.launch_embed_norm_q8_0_batch(
+                        ctx,
+                        tref_ptr(wbase, e.weights.token_embd),
+                        tref_ptr(wbase, e.weights.token_embd_norm),
+                        dst_ids,
+                        take.to_u32(),
+                        d_model,
+                        eps,
+                        dst_cur,
+                    )
+                    redquill_hip_ffi.runtime.check_status(st_emb, "embed_norm_q8_0_chunk")?
+                }
+                .ImageDev { dev_ptr, .. } => {
+                    let src_ptr = dev_ptr + sub_off * d_u64 * 4
+                    let st_img = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, src_ptr, dst_cur, (take * d_u64).to_u32())
+                    redquill_hip_ffi.runtime.check_status(st_img, "copy_image_embd_dev")?
+                }
+                .ImageHost { data, .. } => {
+                    let src_start = sub_off * d_u64
+                    let src_end = (sub_off + take) * d_u64
+                    let st_img = redquill_hip_ffi.runtime.HipRtRaw.memcpy_h2d_f32(ctx, dst_cur, data.view_of()[src_start..src_end])
+                    redquill_hip_ffi.runtime.check_status(st_img, "memcpy_h2d_image_embd")?
+                }
+            }
+
+            slot += take
+            sub_off += take
+            if sub_off >= clen {
+                ci += 1
+                sub_off = 0
+            }
+        }
+
+        processed += batch_n
+        let hm: BatchHeadMode = if processed == total { final_head } else { .None }
+        enqueue_cur_batch_impl(mut e, pa, batch_n.to_u32(), hm, cap, false, cap)?
+    }
+}
+
+pub fn HipEngine.prefill_chunks(
+    mut e: HipEngine,
+    chunks: [PromptChunk],
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    prefill_chunks_impl(mut e, chunks, .None)?
+}
+
+pub fn HipEngine.prefill_chunks_argmax(
+    mut e: HipEngine,
+    chunks: [PromptChunk],
+) -> u32 needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    prefill_chunks_impl(mut e, chunks, .LastArgmax)?
+    let out_id: u32 = 0
+    let st = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_u32(e.ctx, e.scratch.argmax_out, mut out_id)
+    redquill_hip_ffi.runtime.check_status(st, "memcpy_d2h_argmax")?
+    out_id
+}
+
+pub fn HipEngine.prefill_chunks_logits(
+    mut e: HipEngine,
+    chunks: [PromptChunk],
+    mut logits_out: [f32],
+) -> u32 needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    prefill_chunks_impl(mut e, chunks, .LastLogits)?
+    let st_l = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_f32(e.ctx, e.scratch.logits, mut logits_out)
+    redquill_hip_ffi.runtime.check_status(st_l, "memcpy_d2h_logits")?
+    let out_id: u32 = 0
+    let st_id = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_u32(e.ctx, e.scratch.argmax_out, mut out_id)
+    redquill_hip_ffi.runtime.check_status(st_id, "memcpy_d2h_argmax")?
+    out_id
 }
 
 pub fn HipEngine.prefill_batch(

@@ -9,10 +9,18 @@
 #include "inkling2_hsaco.inc"
 #define RQ_HAS_EMBEDDED_HSACO 1
 #endif
+#if __has_include("vision_hsaco.inc")
+#include "vision_hsaco.inc"
+#define RQ_HAS_EMBEDDED_VISION_HSACO 1
+#endif
 #endif
 #ifndef RQ_HAS_EMBEDDED_HSACO
 static const uint8_t g_embedded_hsaco[1] = {0};
 static const size_t g_embedded_hsaco_len = 0;
+#endif
+#ifndef RQ_HAS_EMBEDDED_VISION_HSACO
+static const uint8_t g_embedded_vision_hsaco[1] = {0};
+static const size_t g_embedded_vision_hsaco_len = 0;
 #endif
 
 typedef void *rq_hip_stream_t;
@@ -179,6 +187,13 @@ typedef struct {
     rq_hip_function_t fn_dspark_markov_bias_logits_q8_0;
     rq_hip_function_t fn_dspark_top64_stage1;
     rq_hip_function_t fn_dspark_top64_sample_stage2;
+    rq_hip_module_t vision_module;
+    rq_hip_function_t fn_vision_patch_conv2d_pos_cls;
+    rq_hip_function_t fn_vision_layernorm;
+    rq_hip_function_t fn_vision_gemm_bf16_wmma;
+    rq_hip_function_t fn_vision_rope_2d_qk;
+    rq_hip_function_t fn_vision_flash_attn_bidir_hd64;
+    rq_hip_function_t fn_vision_spatial_merge_2x2_to_bf16;
 } rq_hip_ctx_t;
 
 static uint32_t rq_rt_copy_cstr(uint8_t *dst, size_t cap, const char *src) {
@@ -436,6 +451,9 @@ void rq_hip_ctx_destroy(uint64_t ctx_handle) {
             g_api.stream_sync(ctx->stream);
             g_api.stream_destroy(ctx->stream);
         }
+        if (ctx->vision_module != NULL) {
+            g_api.module_unload(ctx->vision_module);
+        }
         if (ctx->module != NULL) {
             g_api.module_unload(ctx->module);
         }
@@ -596,6 +614,11 @@ int32_t rq_hip_memcpy_h2d_bytes(uint64_t ctx_handle, uint64_t dst_dev_ptr, const
 int32_t rq_hip_memcpy_h2d_u32(uint64_t ctx_handle, uint64_t dst_dev_ptr, const uint32_t *src, size_t count) {
     rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
     return g_api.memcpy_async((void *)(uintptr_t)dst_dev_ptr, src, count * sizeof(uint32_t), RQ_HIP_MEMCPY_H2D, ctx->stream);
+}
+
+int32_t rq_hip_memcpy_h2d_f32(uint64_t ctx_handle, uint64_t dst_dev_ptr, const float *src, size_t count) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    return g_api.memcpy_async((void *)(uintptr_t)dst_dev_ptr, src, count * sizeof(float), RQ_HIP_MEMCPY_H2D, ctx->stream);
 }
 
 int32_t rq_hip_memcpy_d2h_u32(uint64_t ctx_handle, uint64_t src_dev_ptr, uint32_t *dst_val) {
@@ -2309,4 +2332,176 @@ int32_t rq_hip_launch_dspark_markov_sample_top64_q8_0(
     void *p_cp = (void *)(uintptr_t)out_cand_probs;
     void *args3[] = { &p_pv, &p_pi, &total_cands, &inv_temp, &uniform_u, &p_ot, &p_pt, &p_ci, &p_cp };
     return g_api.module_launch(ctx->fn_dspark_top64_sample_stage2, 1u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args3, NULL);
+}
+
+int32_t rq_hip_vision_init(
+    uint64_t ctx_handle,
+    int32_t *out_status,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint32_t *out_err_len
+) {
+    *out_status = 0;
+    *out_err_len = 0;
+    if (!g_api_loaded || ctx_handle == 0) {
+        *out_err_len = rq_rt_copy_cstr(err_buf, err_cap, "HIP runtime context not initialized");
+        return RQ_RT_UNAVAILABLE;
+    }
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    if (ctx->vision_module != NULL) {
+        return RQ_RT_OK;
+    }
+    if (g_embedded_vision_hsaco_len == 0) {
+        *out_err_len = rq_rt_copy_cstr(err_buf, err_cap, "no embedded vision HSACO available; run ./scripts/build_kernels.sh");
+        return RQ_RT_ERROR;
+    }
+    rq_hip_module_t vmod = NULL;
+    int32_t st = g_api.module_load_data(&vmod, g_embedded_vision_hsaco);
+    if (st != 0) {
+        *out_status = st;
+        rq_rt_set_hip_err(st, err_buf, err_cap, out_err_len);
+        return RQ_RT_ERROR;
+    }
+    if (
+        rq_load_fn(vmod, "vision_patch_conv2d_pos_cls", &ctx->fn_vision_patch_conv2d_pos_cls, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(vmod, "vision_layernorm", &ctx->fn_vision_layernorm, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(vmod, "vision_gemm_bf16_wmma", &ctx->fn_vision_gemm_bf16_wmma, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(vmod, "vision_rope_2d_qk", &ctx->fn_vision_rope_2d_qk, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(vmod, "vision_flash_attn_bidir_hd64", &ctx->fn_vision_flash_attn_bidir_hd64, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(vmod, "vision_spatial_merge_2x2_to_bf16", &ctx->fn_vision_spatial_merge_2x2_to_bf16, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK
+    ) {
+        g_api.module_unload(vmod);
+        return RQ_RT_ERROR;
+    }
+    ctx->vision_module = vmod;
+    return RQ_RT_OK;
+}
+
+int32_t rq_hip_launch_vision_patch_conv2d_pos_cls(
+    uint64_t ctx_handle,
+    uint64_t pixels_chw,
+    uint64_t patch_w,
+    uint64_t pos_embd,
+    uint64_t cls_embd,
+    uint64_t cls_pos_embd,
+    uint32_t width,
+    uint32_t height,
+    uint32_t patch_size,
+    uint32_t base_side,
+    uint32_t d_vit,
+    uint64_t out
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_px = (void *)(uintptr_t)pixels_chw;
+    void *p_pw = (void *)(uintptr_t)patch_w;
+    void *p_pe = (void *)(uintptr_t)pos_embd;
+    void *p_ce = (void *)(uintptr_t)cls_embd;
+    void *p_cp = (void *)(uintptr_t)cls_pos_embd;
+    void *p_out = (void *)(uintptr_t)out;
+    uint32_t n_pos = (width / patch_size) * (height / patch_size) + 1u;
+    uint32_t smem_bytes = 3u * patch_size * patch_size * (uint32_t)sizeof(float);
+    void *args[] = { &p_px, &p_pw, &p_pe, &p_ce, &p_cp, &width, &height, &patch_size, &base_side, &d_vit, &p_out };
+    return g_api.module_launch(ctx->fn_vision_patch_conv2d_pos_cls, n_pos, 1u, 1u, 256u, 1u, 1u, smem_bytes, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_vision_layernorm(
+    uint64_t ctx_handle,
+    uint64_t x,
+    uint64_t w,
+    uint64_t b,
+    uint32_t n_pos,
+    uint32_t d_vit,
+    float eps,
+    uint64_t out_f32,
+    uint64_t out_bf16
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_x = (void *)(uintptr_t)x;
+    void *p_w = (void *)(uintptr_t)w;
+    void *p_b = (void *)(uintptr_t)b;
+    void *p_of = (void *)(uintptr_t)out_f32;
+    void *p_ob = (void *)(uintptr_t)out_bf16;
+    void *args[] = { &p_x, &p_w, &p_b, &n_pos, &d_vit, &eps, &p_of, &p_ob };
+    return g_api.module_launch(ctx->fn_vision_layernorm, n_pos, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_vision_gemm_bf16_wmma(
+    uint64_t ctx_handle,
+    uint64_t w,
+    uint64_t x,
+    uint64_t bias,
+    uint64_t ls_w,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t apply_gelu,
+    uint64_t out_f32,
+    uint64_t out_bf16,
+    uint64_t residual_f32
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_w = (void *)(uintptr_t)w;
+    void *p_x = (void *)(uintptr_t)x;
+    void *p_b = (void *)(uintptr_t)bias;
+    void *p_ls = (void *)(uintptr_t)ls_w;
+    void *p_of = (void *)(uintptr_t)out_f32;
+    void *p_ob = (void *)(uintptr_t)out_bf16;
+    void *p_res = (void *)(uintptr_t)residual_f32;
+    uint32_t gx = (m + 63u) / 64u;
+    uint32_t gy = (n + 63u) / 64u;
+    void *args[] = { &p_w, &p_x, &p_b, &p_ls, &m, &n, &k, &apply_gelu, &p_of, &p_ob, &p_res };
+    return g_api.module_launch(ctx->fn_vision_gemm_bf16_wmma, gx, gy, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_vision_rope_2d_qk(
+    uint64_t ctx_handle,
+    uint64_t q,
+    uint64_t k,
+    uint32_t n_pos,
+    uint32_t patch_w,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    float theta
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_q = (void *)(uintptr_t)q;
+    void *p_k = (void *)(uintptr_t)k;
+    void *args[] = { &p_q, &p_k, &n_pos, &patch_w, &n_heads, &head_dim, &theta };
+    return g_api.module_launch(ctx->fn_vision_rope_2d_qk, n_pos, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_vision_flash_attn_bidir_hd64(
+    uint64_t ctx_handle,
+    uint64_t q,
+    uint64_t k,
+    uint64_t v,
+    uint32_t n_pos,
+    uint32_t n_heads,
+    uint64_t out_bf16
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_q = (void *)(uintptr_t)q;
+    void *p_k = (void *)(uintptr_t)k;
+    void *p_v = (void *)(uintptr_t)v;
+    void *p_ob = (void *)(uintptr_t)out_bf16;
+    uint32_t gx = (n_pos + 63u) / 64u;
+    void *args[] = { &p_q, &p_k, &p_v, &n_pos, &n_heads, &p_ob };
+    return g_api.module_launch(ctx->fn_vision_flash_attn_bidir_hd64, gx, n_heads, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_vision_spatial_merge_2x2_to_bf16(
+    uint64_t ctx_handle,
+    uint64_t x_with_cls,
+    uint32_t patch_w,
+    uint32_t patch_h,
+    uint32_t d_vit,
+    uint64_t out_bf16
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_x = (void *)(uintptr_t)x_with_cls;
+    void *p_ob = (void *)(uintptr_t)out_bf16;
+    uint32_t gx = (d_vit + 255u) / 256u;
+    uint32_t gy = (patch_w >> 1) * (patch_h >> 1);
+    void *args[] = { &p_x, &patch_w, &patch_h, &d_vit, &p_ob };
+    return g_api.module_launch(ctx->fn_vision_spatial_merge_2x2_to_bf16, gx, gy, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }

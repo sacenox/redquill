@@ -93,6 +93,7 @@ pub extern service HipRtRaw {
     ) -> i32 = "rq_hip_weights_upload"
     fn memcpy_h2d_bytes(ctx_handle: u64, dst_dev_ptr: u64, src: [u8]) -> i32 = "rq_hip_memcpy_h2d_bytes"
     fn memcpy_h2d_u32(ctx_handle: u64, dst_dev_ptr: u64, src: [u32]) -> i32 = "rq_hip_memcpy_h2d_u32"
+    fn memcpy_h2d_f32(ctx_handle: u64, dst_dev_ptr: u64, src: [f32]) -> i32 = "rq_hip_memcpy_h2d_f32"
     fn memcpy_d2h_u32(ctx_handle: u64, src_dev_ptr: u64, mut dst_val: u32) -> i32 = "rq_hip_memcpy_d2h_u32"
     fn memcpy_d2h_u32_slice(ctx_handle: u64, src_dev_ptr: u64, mut dst: [u32]) -> i32 = "rq_hip_memcpy_d2h_u32_slice"
     fn memcpy_d2h_f32(ctx_handle: u64, src_dev_ptr: u64, mut dst: [f32]) -> i32 = "rq_hip_memcpy_d2h_f32"
@@ -808,6 +809,78 @@ pub extern service HipRtRaw {
         out_cand_ids: u64,
         out_cand_probs: u64,
     ) -> i32 = "rq_hip_launch_dspark_markov_sample_top64_q8_0"
+    fn vision_init(
+        ctx_handle: u64,
+        mut out_status: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u32,
+    ) -> i32 = "rq_hip_vision_init"
+    fn launch_vision_patch_conv2d_pos_cls(
+        ctx_handle: u64,
+        pixels_chw: u64,
+        patch_w: u64,
+        pos_embd: u64,
+        cls_embd: u64,
+        cls_pos_embd: u64,
+        width: u32,
+        height: u32,
+        patch_size: u32,
+        base_side: u32,
+        d_vit: u32,
+        out: u64,
+    ) -> i32 = "rq_hip_launch_vision_patch_conv2d_pos_cls"
+    fn launch_vision_layernorm(
+        ctx_handle: u64,
+        x: u64,
+        w: u64,
+        b: u64,
+        n_pos: u32,
+        d_vit: u32,
+        eps: f32,
+        out_f32: u64,
+        out_bf16: u64,
+    ) -> i32 = "rq_hip_launch_vision_layernorm"
+    fn launch_vision_gemm_bf16_wmma(
+        ctx_handle: u64,
+        w: u64,
+        x: u64,
+        bias: u64,
+        ls_w: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        apply_gelu: u32,
+        out_f32: u64,
+        out_bf16: u64,
+        residual_f32: u64,
+    ) -> i32 = "rq_hip_launch_vision_gemm_bf16_wmma"
+    fn launch_vision_rope_2d_qk(
+        ctx_handle: u64,
+        q: u64,
+        k: u64,
+        n_pos: u32,
+        patch_w: u32,
+        n_heads: u32,
+        head_dim: u32,
+        theta: f32,
+    ) -> i32 = "rq_hip_launch_vision_rope_2d_qk"
+    fn launch_vision_flash_attn_bidir_hd64(
+        ctx_handle: u64,
+        q: u64,
+        k: u64,
+        v: u64,
+        n_pos: u32,
+        n_heads: u32,
+        out_bf16: u64,
+    ) -> i32 = "rq_hip_launch_vision_flash_attn_bidir_hd64"
+    fn launch_vision_spatial_merge_2x2_to_bf16(
+        ctx_handle: u64,
+        x_with_cls: u64,
+        patch_w: u32,
+        patch_h: u32,
+        d_vit: u32,
+        out_bf16: u64,
+    ) -> i32 = "rq_hip_launch_vision_spatial_merge_2x2_to_bf16"
 }
 
 pub fn decode_err_buf(buf: [u8], len: u32) -> str {
@@ -846,6 +919,23 @@ pub fn alloc_dev(size: u64, op: str) -> u64 needs { HipRtRaw } fails { HipError 
         }
     }
     ptr
+}
+
+pub fn init_vision_module(ctx: u64) needs { HipRtRaw } fails { HipError } {
+    let status: i32 = 0
+    let err_buf: [u8; 512] = [0; 512]
+    let err_len: u32 = 0
+    let rc = HipRtRaw.vision_init(ctx, mut status, mut err_buf, mut err_len)
+    if rc == RT_UNAVAILABLE {
+        fail HipError.Unavailable { reason: decode_err_buf(err_buf, err_len) }
+    }
+    if rc != RT_OK {
+        fail HipError.Runtime {
+            code: status
+            op: "vision_init"
+            message: decode_err_buf(err_buf, err_len)
+        }
+    }
 }
 
 pub fn create_ctx(device_idx: i32, hsaco: HsacoImage) -> u64 needs { HipRtRaw } fails { HipError } {
