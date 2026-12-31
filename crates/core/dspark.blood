@@ -1,0 +1,1289 @@
+namespace redquill_core.dspark
+
+const GGUF_MAGIC: [u8; 4] = b"GGUF"
+const GGUF_VERSION_3: u32 = 3
+const DEFAULT_ALIGNMENT: u64 = 32
+const MAX_TENSOR_DIMS: u32 = 4
+
+const KV_UINT8: u32 = 0
+const KV_INT8: u32 = 1
+const KV_UINT16: u32 = 2
+const KV_INT16: u32 = 3
+const KV_UINT32: u32 = 4
+const KV_INT32: u32 = 5
+const KV_FLOAT32: u32 = 6
+const KV_BOOL: u32 = 7
+const KV_STRING: u32 = 8
+const KV_ARRAY: u32 = 9
+const KV_UINT64: u32 = 10
+const KV_INT64: u32 = 11
+const KV_FLOAT64: u32 = 12
+
+const EXP_FLOOR_SIGMA: f32 = 87.0
+
+pub const MAX_DRAFT_K: u32 = 7
+pub const DEFAULT_AUTO_MAX_K: u32 = 3
+pub const AUTO_EWMA_ALPHA: f64 = 0.25
+pub const AUTO_HIGH_THRESHOLD: f64 = 0.62
+pub const AUTO_LOW_THRESHOLD: f64 = 0.38
+pub const AUTO_COOLDOWN_TOKENS: u32 = 24
+pub const AUTO_PROBE_K: u32 = 2
+
+priv enum KvValue {
+    U8(u8)
+    I8(i8)
+    U16(u16)
+    I16(i16)
+    U32(u32)
+    I32(i32)
+    F32(f32)
+    Bool(bool)
+    Str(str)
+    U64(u64)
+    I64(i64)
+    F64(f64)
+    Array { elem_type: u32, len: u64, data_offset: u64, data_end: u64 }
+}
+
+pub struct DsparkConfig {
+    pub name: str
+    pub architecture: str
+    pub block_count: u32
+    pub context_length: u32
+    pub embedding_length: u32
+    pub feed_forward_length: u32
+    pub head_count: u32
+    pub head_count_kv: u32
+    pub key_length: u32
+    pub value_length: u32
+    pub rope_dimension_count: u32
+    pub rope_freq_base: f32
+    pub rms_norm_eps: f32
+    pub sliding_window: u32
+    pub sliding_window_pattern: Vec<bool>
+    pub final_logit_softcapping: f32
+    pub block_size: u32
+    pub target_layers: Vec<u32>
+    pub sample_from_anchor: bool
+    pub has_markov_context: bool
+    pub has_confidence_head: bool
+    pub markov_rank: u32
+    pub vocab_size: u32
+}
+
+pub struct DsparkLayerWeights {
+    pub attn_norm: redquill_core.gguf.TensorRef
+    pub wq: redquill_core.gguf.TensorRef
+    pub wk: redquill_core.gguf.TensorRef
+    pub wv: redquill_core.gguf.TensorRef
+    pub wo: redquill_core.gguf.TensorRef
+    pub attn_q_norm: redquill_core.gguf.TensorRef
+    pub attn_k_norm: redquill_core.gguf.TensorRef
+    pub ctx_mix: redquill_core.gguf.TensorRef
+    pub ctx_norm: redquill_core.gguf.TensorRef
+    pub wk_ctx: redquill_core.gguf.TensorRef
+    pub wv_ctx: redquill_core.gguf.TensorRef
+    pub attn_k_ctx_norm: redquill_core.gguf.TensorRef
+    pub ffn_norm: redquill_core.gguf.TensorRef
+    pub ffn_gate: redquill_core.gguf.TensorRef
+    pub ffn_up: redquill_core.gguf.TensorRef
+    pub ffn_down: redquill_core.gguf.TensorRef
+}
+
+pub struct DsparkWeights {
+    pub token_embd_norm: redquill_core.gguf.TensorRef
+    pub output_norm: redquill_core.gguf.TensorRef
+    pub mask_embd: redquill_core.gguf.TensorRef
+    pub markov_ctx_mix: redquill_core.gguf.TensorRef
+    pub markov_ctx_norm: redquill_core.gguf.TensorRef
+    pub markov_w1: redquill_core.gguf.TensorRef
+    pub markov_w2: redquill_core.gguf.TensorRef
+    pub markov_w2_bias: redquill_core.gguf.TensorRef
+    pub joint_proj_weight: redquill_core.gguf.TensorRef
+    pub joint_proj_bias: redquill_core.gguf.TensorRef
+    pub layers: Vec<DsparkLayerWeights>
+}
+
+pub struct ParsedDsparkGguf {
+    pub version: u32
+    pub alignment: u64
+    pub file_size: u64
+    pub data_offset: u64
+    pub kv_count: u64
+    pub config: DsparkConfig
+    pub weights: DsparkWeights
+    pub tensors: Vec<redquill_core.gguf.TensorInfo>
+    pub tensor_index: Map<str, u64>
+    pub dtype_counts: redquill_core.gguf.DtypeCounts
+    pub total_weight_bytes: u64
+}
+
+pub linear struct MappedDsparkGguf {
+    priv map: std.ReadMap
+    pub parsed: ParsedDsparkGguf
+}
+
+pub fn MappedDsparkGguf.from_map(move map: std.ReadMap) -> MappedDsparkGguf fails { redquill_core.gguf.GgufError, std.os.Errno } {
+    let res = try parse_dspark_bytes(map.view_of())
+    match move res {
+        .Ok(parsed) => MappedDsparkGguf { map, parsed }
+        .Err(err) => {
+            map.close()?
+            fail err
+        }
+    }
+}
+
+pub fn MappedDsparkGguf.bytes(m: MappedDsparkGguf) -> [u8] {
+    m.map.view_of()
+}
+
+pub fn MappedDsparkGguf.tensor_slice(m: MappedDsparkGguf, tref: redquill_core.gguf.TensorRef) -> [u8] {
+    m.map.view_of()[tref.start..tref.end]
+}
+
+pub fn MappedDsparkGguf.close(move m: MappedDsparkGguf) fails { std.os.Errno } {
+    let MappedDsparkGguf { map, .. } = m
+    map.close()?
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u8() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 1 } }
+    v
+}
+
+priv fn read_i8(mut r: std.bytes.Reader) -> i8 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i8() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 1 } }
+    v
+}
+
+priv fn read_u16(mut r: std.bytes.Reader) -> u16 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u16_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 2 } }
+    v
+}
+
+priv fn read_i16(mut r: std.bytes.Reader) -> i16 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i16_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 2 } }
+    v
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u32_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 4 } }
+    v
+}
+
+priv fn read_i32(mut r: std.bytes.Reader) -> i32 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i32_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 4 } }
+    v
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u64_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 8 } }
+    v
+}
+
+priv fn read_i64(mut r: std.bytes.Reader) -> i64 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i64_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 8 } }
+    v
+}
+
+priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let raw = read_u8(mut r)?
+    if raw == 0 { false }
+    else if raw == 1 { true }
+    else { fail redquill_core.gguf.GgufError.InvalidBool { at, raw } }
+}
+
+priv fn read_gguf_str(mut r: std.bytes.Reader) -> str fails { redquill_core.gguf.GgufError } {
+    let n = read_u64(mut r)?
+    let at = r.pos()
+    let .Some(slice) = r.take(n) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: n } }
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail redquill_core.gguf.GgufError.InvalidUtf8 { at }
+    }
+}
+
+priv fn scalar_fixed_width(vtype: u32) -> Option<u64> {
+    match vtype {
+        0 | 1 | 7 => .Some(1)
+        2 | 3 => .Some(2)
+        4 | 5 | 6 => .Some(4)
+        10 | 11 | 12 => .Some(8)
+        _ => .None
+    }
+}
+
+priv fn skip_value(mut r: std.bytes.Reader, vtype: u32) fails { redquill_core.gguf.GgufError } {
+    if scalar_fixed_width(vtype) is .Some(w) {
+        let at = r.pos()
+        let .Some(_) = r.skip(w) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: w } }
+        return
+    }
+    if vtype == KV_STRING {
+        let n = read_u64(mut r)?
+        let at = r.pos()
+        let .Some(_) = r.skip(n) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: n } }
+        return
+    }
+    if vtype == KV_ARRAY {
+        let elem_type = read_u32(mut r)?
+        let len = read_u64(mut r)?
+        skip_array_elements(mut r, elem_type, len)?
+        return
+    }
+    fail redquill_core.gguf.GgufError.UnknownValueType { at: r.pos(), raw: vtype }
+}
+
+priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64) fails { redquill_core.gguf.GgufError } {
+    if scalar_fixed_width(elem_type) is .Some(w) {
+        let at = r.pos()
+        if w > 0 && len > std.u64.MAX / w {
+            fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: std.u64.MAX }
+        }
+        let total = len * w
+        let .Some(_) = r.skip(total) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: total } }
+        return
+    }
+    if elem_type == KV_STRING {
+        for _ in 0..len {
+            let n = read_u64(mut r)?
+            let at = r.pos()
+            let .Some(_) = r.skip(n) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: n } }
+        }
+        return
+    }
+    if elem_type == KV_ARRAY {
+        for _ in 0..len {
+            skip_value(mut r, KV_ARRAY)?
+        }
+        return
+    }
+    fail redquill_core.gguf.GgufError.UnknownValueType { at: r.pos(), raw: elem_type }
+}
+
+priv fn read_kv_value(mut r: std.bytes.Reader) -> KvValue fails { redquill_core.gguf.GgufError } {
+    let type_at = r.pos()
+    let vtype = read_u32(mut r)?
+    match vtype {
+        0 => .U8(read_u8(mut r)?)
+        1 => .I8(read_i8(mut r)?)
+        2 => .U16(read_u16(mut r)?)
+        3 => .I16(read_i16(mut r)?)
+        4 => .U32(read_u32(mut r)?)
+        5 => .I32(read_i32(mut r)?)
+        6 => .F32(std.f32.from_bits(read_u32(mut r)?))
+        7 => .Bool(read_bool(mut r)?)
+        8 => .Str(read_gguf_str(mut r)?)
+        9 => {
+            let elem_type = read_u32(mut r)?
+            let len = read_u64(mut r)?
+            let data_offset = r.pos()
+            skip_array_elements(mut r, elem_type, len)?
+            let data_end = r.pos()
+            .Array { elem_type, len, data_offset, data_end }
+        }
+        10 => .U64(read_u64(mut r)?)
+        11 => .I64(read_i64(mut r)?)
+        12 => .F64(std.f64.from_bits(read_u64(mut r)?))
+        _ => fail redquill_core.gguf.GgufError.UnknownValueType { at: type_at, raw: vtype }
+    }
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+priv fn align_up(offset: u64, alignment: u64) -> u64 fails { redquill_core.gguf.GgufError } {
+    let rem = offset % alignment
+    if rem == 0 { return offset }
+    let pad = alignment - rem
+    if offset > std.u64.MAX - pad {
+        fail redquill_core.gguf.GgufError.UnexpectedEof { at: offset, need: pad }
+    }
+    offset + pad
+}
+
+priv fn kv_str(kvs: Map<str, KvValue>, key: str) -> str fails { redquill_core.gguf.GgufError } {
+    let .Some(v) = kvs.get_view(key) else { fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() } }
+    match v {
+        .Str(s) => s.clone()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "string" }
+    }
+}
+
+priv fn kv_str_opt(kvs: Map<str, KvValue>, key: str, fallback: str) -> str fails { redquill_core.gguf.GgufError } {
+    let .Some(v) = kvs.get_view(key) else { return fallback.clone() }
+    match v {
+        .Str(s) => s.clone()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "string" }
+    }
+}
+
+priv fn kv_u32(kvs: Map<str, KvValue>, key: str) -> u32 fails { redquill_core.gguf.GgufError } {
+    let .Some(v) = kvs.get_view(key) else { fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() } }
+    match v {
+        .U32(n) => n
+        .I32(n) if n >= 0 => n.to_u32()
+        .U64(n) if n <= std.u32.MAX.to_u64() => n.to_u32()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "u32" }
+    }
+}
+
+priv fn kv_u64_opt(kvs: Map<str, KvValue>, key: str, fallback: u64) -> u64 fails { redquill_core.gguf.GgufError } {
+    let .Some(v) = kvs.get_view(key) else { return fallback }
+    match v {
+        .U32(n) => n.to_u64()
+        .U64(n) => n
+        .I32(n) if n >= 0 => n.to_u64()
+        .I64(n) if n >= 0 => n.to_u64()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "u64" }
+    }
+}
+
+priv fn kv_f32(kvs: Map<str, KvValue>, key: str) -> f32 fails { redquill_core.gguf.GgufError } {
+    let .Some(v) = kvs.get_view(key) else { fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() } }
+    match v {
+        .F32(x) => x
+        .F64(x) => x.to_f32()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "f32" }
+    }
+}
+
+priv fn kv_bool_opt(kvs: Map<str, KvValue>, key: str, fallback: bool) -> bool fails { redquill_core.gguf.GgufError } {
+    let .Some(v) = kvs.get_view(key) else { return fallback }
+    match v {
+        .Bool(b) => b
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "bool" }
+    }
+}
+
+priv fn kv_bool_array(kvs: Map<str, KvValue>, bytes: [u8], key: str, expected_len: u32) -> Vec<bool> fails { redquill_core.gguf.GgufError } {
+    let .Some(v) = kvs.get_view(key) else { fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() } }
+    match v {
+        .Array { elem_type, len, data_offset, data_end } => {
+            if elem_type != KV_BOOL {
+                fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "array<bool>" }
+            }
+            if len != expected_len.to_u64() {
+                fail redquill_core.gguf.GgufError.InvalidConfig { reason: "key '$key' array length $len does not match block_count $expected_len" }
+            }
+            let r = std.bytes.Reader.new(bytes[data_offset..data_end])
+            let out: Vec<bool> = Vec.with_capacity(len)
+            for _ in 0..len {
+                out.push(read_bool(mut r)?)
+            }
+            out
+        }
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "array<bool>" }
+    }
+}
+
+priv fn kv_u32_array(kvs: Map<str, KvValue>, bytes: [u8], key: str) -> Vec<u32> fails { redquill_core.gguf.GgufError } {
+    let .Some(v) = kvs.get_view(key) else { fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() } }
+    match v {
+        .Array { elem_type, len, data_offset, data_end } => {
+            if elem_type != KV_INT32 && elem_type != KV_UINT32 {
+                fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "array<i32|u32>" }
+            }
+            let r = std.bytes.Reader.new(bytes[data_offset..data_end])
+            let out: Vec<u32> = Vec.with_capacity(len)
+            for _ in 0..len {
+                if elem_type == KV_UINT32 {
+                    out.push(read_u32(mut r)?)
+                } else {
+                    let s = read_i32(mut r)?
+                    if s < 0 {
+                        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "key '$key' contains negative value $s" }
+                    }
+                    out.push(s.to_u32())
+                }
+            }
+            out
+        }
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "array<i32|u32>" }
+    }
+}
+
+priv fn format_dims(dims: [u64]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0..dims.len() {
+        if i > 0 {
+            b.push_str(", ")
+        }
+        b.push_u64(dims[i])
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+priv fn describe_shape_error(err: redquill_core.dtype.ShapeError) -> str {
+    match err {
+        .EmptyShape => "empty tensor shape"
+        .ZeroDim { dim_index } => "zero dimension at axis $dim_index"
+        .UnalignedInnerDim { inner_dim, block_elements, dtype } => "inner dim $inner_dim not divisible by ${dtype.name()} block size $block_elements"
+        .ByteSizeOverflow => "tensor byte size overflow"
+    }
+}
+
+priv fn lookup_tensor_typed(
+    tensors: [redquill_core.gguf.TensorInfo],
+    tensor_index: Map<str, u64>,
+    data_offset: u64,
+    name: str,
+    expected_dtype: redquill_core.dtype.TensorDtype,
+    expected_dims: [u64],
+) -> redquill_core.gguf.TensorRef fails { redquill_core.gguf.GgufError } {
+    let .Some(idx) = tensor_index.get_view(name) else {
+        fail redquill_core.gguf.GgufError.MissingTensor { name: name.clone() }
+    }
+    let info = tensors[idx]
+    let n_dims = info.n_dims.to_u64()
+    let matches = if n_dims == expected_dims.len() {
+        let ok = true
+        for d in 0..n_dims {
+            if info.dims[d] != expected_dims[d] {
+                ok = false
+            }
+        }
+        ok
+    } else {
+        false
+    }
+    if !matches {
+        fail redquill_core.gguf.GgufError.TensorShapeMismatch {
+            name: name.clone()
+            expected: format_dims(expected_dims)
+            got: format_dims(info.dims[0..n_dims])
+        }
+    }
+    if info.dtype != expected_dtype {
+        fail redquill_core.gguf.GgufError.TensorDtypeMismatch {
+            name: name.clone()
+            expected: expected_dtype
+            got: info.dtype
+        }
+    }
+    let start = data_offset + info.offset
+    let end = start + info.byte_size
+    redquill_core.gguf.TensorRef {
+        index: idx
+        dtype: info.dtype
+        start
+        end
+        n_dims: info.n_dims
+        dims: info.dims
+    }
+}
+
+priv fn validate_dspark_config(
+    kvs: Map<str, KvValue>,
+    bytes: [u8],
+    tensors: [redquill_core.gguf.TensorInfo],
+    tensor_index: Map<str, u64>,
+) -> DsparkConfig fails { redquill_core.gguf.GgufError } {
+    let architecture = kv_str(kvs, "general.architecture")?
+    if architecture != "dflash" {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "unsupported draft architecture '$architecture' (expected 'dflash')" }
+    }
+    let name = kv_str_opt(kvs, "general.name", "dspark-Inkling-2-Mini")?
+    let block_count = kv_u32(kvs, "dflash.block_count")?
+    let context_length = kv_u32(kvs, "dflash.context_length")?
+    let embedding_length = kv_u32(kvs, "dflash.embedding_length")?
+    let feed_forward_length = kv_u32(kvs, "dflash.feed_forward_length")?
+    let head_count = kv_u32(kvs, "dflash.attention.head_count")?
+    let head_count_kv = kv_u32(kvs, "dflash.attention.head_count_kv")?
+    let key_length = kv_u32(kvs, "dflash.attention.key_length")?
+    let value_length = kv_u32(kvs, "dflash.attention.value_length")?
+    let rope_dimension_count = kv_u32(kvs, "dflash.rope.dimension_count")?
+    let rope_freq_base = kv_f32(kvs, "dflash.rope.freq_base")?
+    let rms_norm_eps = kv_f32(kvs, "dflash.attention.layer_norm_rms_epsilon")?
+    let sliding_window = kv_u32(kvs, "dflash.attention.sliding_window")?
+    let sliding_window_pattern = kv_bool_array(kvs, bytes, "dflash.attention.sliding_window_pattern", block_count)?
+    let final_logit_softcapping = kv_f32(kvs, "dflash.final_logit_softcapping")?
+    let block_size = kv_u32(kvs, "dflash.block_size")?
+    let target_layers = kv_u32_array(kvs, bytes, "dflash.target_layers")?
+    let sample_from_anchor = kv_bool_opt(kvs, "dflash.sample_from_anchor", false)?
+    let has_markov_context = kv_bool_opt(kvs, "dflash.has_markov_context", false)?
+    let has_confidence_head = kv_bool_opt(kvs, "dflash.has_confidence_head", false)?
+
+    if block_count != 3 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected dflash.block_count == 3, got $block_count" }
+    }
+    if embedding_length != 2304 || feed_forward_length != 9216 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected d_model=2304 and d_ff=9216, got ($embedding_length, $feed_forward_length)" }
+    }
+    if head_count != 24 || head_count_kv != 8 || key_length != 128 || value_length != 128 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected GQA 24/8 with d_h=128" }
+    }
+    if rope_dimension_count != 128 || !std.f32.is_finite(rope_freq_base) || !(rope_freq_base > 0.0) {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected NeoX RoPE dim=128 with positive freq_base" }
+    }
+    if !std.f32.is_finite(rms_norm_eps) || !(rms_norm_eps > 0.0) {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "rms_norm_eps must be positive finite" }
+    }
+    if sliding_window != 1025 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected dflash.attention.sliding_window == 1025, got $sliding_window" }
+    }
+    if sliding_window_pattern.len() != 3 || !sliding_window_pattern[0] || sliding_window_pattern[1] || !sliding_window_pattern[2] {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected sliding_window_pattern == [true, false, true]" }
+    }
+    if !std.f32.is_finite(final_logit_softcapping) || !(final_logit_softcapping > 0.0) {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "final_logit_softcapping must be positive finite" }
+    }
+    if block_size != 8 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected dflash.block_size == 8, got $block_size" }
+    }
+    if target_layers.len() != 4 || target_layers[0] != 5 || target_layers[1] != 23 || target_layers[2] != 41 || target_layers[3] != 48 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected target_layers == [5, 23, 41, 48]" }
+    }
+    if sample_from_anchor {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected dflash.sample_from_anchor == false for Inkling 2 DSpark" }
+    }
+    if !has_markov_context {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected dflash.has_markov_context == true" }
+    }
+    if has_confidence_head {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "confidence head is not supported in this DSpark variant" }
+    }
+
+    let .Some(w1_idx) = tensor_index.get_view("markov_w1.weight") else {
+        fail redquill_core.gguf.GgufError.MissingTensor { name: "markov_w1.weight" }
+    }
+    let w1_info = tensors[w1_idx]
+    if w1_info.n_dims != 2 || w1_info.dims[0] == 0 || w1_info.dims[1] == 0 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "markov_w1.weight must be a non-empty 2D tensor" }
+    }
+    if w1_info.dims[0] > std.u32.MAX.to_u64() || w1_info.dims[1] > std.u32.MAX.to_u64() {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "markov_w1.weight dimensions exceed u32" }
+    }
+    let markov_rank = w1_info.dims[0].to_u32()
+    let vocab_size = w1_info.dims[1].to_u32()
+    if markov_rank != 256 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected markov_rank == 256, got $markov_rank" }
+    }
+
+    DsparkConfig {
+        name
+        architecture
+        block_count
+        context_length
+        embedding_length
+        feed_forward_length
+        head_count
+        head_count_kv
+        key_length
+        value_length
+        rope_dimension_count
+        rope_freq_base
+        rms_norm_eps
+        sliding_window
+        sliding_window_pattern
+        final_logit_softcapping
+        block_size
+        target_layers
+        sample_from_anchor
+        has_markov_context
+        has_confidence_head
+        markov_rank
+        vocab_size
+    }
+}
+
+priv fn validate_dspark_weights(
+    cfg: DsparkConfig,
+    tensors: [redquill_core.gguf.TensorInfo],
+    tensor_index: Map<str, u64>,
+    data_offset: u64,
+) -> DsparkWeights fails { redquill_core.gguf.GgufError } {
+    let d_model = cfg.embedding_length.to_u64()
+    let d_ff = cfg.feed_forward_length.to_u64()
+    let q_dim = cfg.head_count.to_u64() * cfg.key_length.to_u64()
+    let kv_dim = cfg.head_count_kv.to_u64() * cfg.key_length.to_u64()
+    let d_h = cfg.key_length.to_u64()
+    let rank = cfg.markov_rank.to_u64()
+    let vocab = cfg.vocab_size.to_u64()
+    let n_taps = cfg.target_layers.len()
+    let n_masks = (cfg.block_size - 1).to_u64()
+
+    let d_1_dmodel: [u64; 1] = [d_model]
+    let d_1_dh: [u64; 1] = [d_h]
+    let d_1_taps: [u64; 1] = [n_taps]
+    let d_1_vocab: [u64; 1] = [vocab]
+    let d_1_3r: [u64; 1] = [3 * rank]
+    let d_mask: [u64; 2] = [d_model, n_masks]
+    let d_markov: [u64; 2] = [rank, vocab]
+    let d_joint: [u64; 2] = [2 * d_model + 2 * rank, 3 * rank]
+    let d_q: [u64; 2] = [d_model, q_dim]
+    let d_kv: [u64; 2] = [d_model, kv_dim]
+    let d_o: [u64; 2] = [q_dim, d_model]
+    let d_gu: [u64; 2] = [d_model, d_ff]
+    let d_dn: [u64; 2] = [d_ff, d_model]
+
+    let token_embd_norm = lookup_tensor_typed(tensors, tensor_index, data_offset, "token_embd_norm.weight", .F32, d_1_dmodel)?
+    let output_norm = lookup_tensor_typed(tensors, tensor_index, data_offset, "output_norm.weight", .F32, d_1_dmodel)?
+    let mask_embd = lookup_tensor_typed(tensors, tensor_index, data_offset, "mask_embd.weight", .F32, d_mask)?
+    let markov_ctx_mix = lookup_tensor_typed(tensors, tensor_index, data_offset, "markov_ctx_mix.weight", .F32, d_1_taps)?
+    let markov_ctx_norm = lookup_tensor_typed(tensors, tensor_index, data_offset, "markov_ctx_norm.weight", .F32, d_1_dmodel)?
+    let markov_w1 = lookup_tensor_typed(tensors, tensor_index, data_offset, "markov_w1.weight", .Bf16, d_markov)?
+    let markov_w2 = lookup_tensor_typed(tensors, tensor_index, data_offset, "markov_w2.weight", .Bf16, d_markov)?
+    let markov_w2_bias = lookup_tensor_typed(tensors, tensor_index, data_offset, "markov_w2.bias", .F32, d_1_vocab)?
+    let joint_proj_weight = lookup_tensor_typed(tensors, tensor_index, data_offset, "joint_proj.weight", .Bf16, d_joint)?
+    let joint_proj_bias = lookup_tensor_typed(tensors, tensor_index, data_offset, "joint_proj.bias", .F32, d_1_3r)?
+
+    let layers: Vec<DsparkLayerWeights> = Vec.with_capacity(cfg.block_count.to_u64())
+    for i in 0..cfg.block_count {
+        layers.push(DsparkLayerWeights {
+            attn_norm: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_norm.weight", .F32, d_1_dmodel)?
+            wq: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_q.weight", .Q8_0, d_q)?
+            wk: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_k.weight", .Q8_0, d_kv)?
+            wv: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_v.weight", .Q8_0, d_kv)?
+            wo: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_output.weight", .Q8_0, d_o)?
+            attn_q_norm: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_q_norm.weight", .F32, d_1_dh)?
+            attn_k_norm: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_k_norm.weight", .F32, d_1_dh)?
+            ctx_mix: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.ctx_mix.weight", .F32, d_1_taps)?
+            ctx_norm: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.ctx_norm.weight", .F32, d_1_dmodel)?
+            wk_ctx: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_k_ctx.weight", .Q8_0, d_kv)?
+            wv_ctx: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_v_ctx.weight", .Q8_0, d_kv)?
+            attn_k_ctx_norm: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.attn_k_ctx_norm.weight", .F32, d_1_dh)?
+            ffn_norm: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.ffn_norm.weight", .F32, d_1_dmodel)?
+            ffn_gate: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.ffn_gate.weight", .Q8_0, d_gu)?
+            ffn_up: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.ffn_up.weight", .Q8_0, d_gu)?
+            ffn_down: lookup_tensor_typed(tensors, tensor_index, data_offset, "blk.$i.ffn_down.weight", .Q8_0, d_dn)?
+        })
+    }
+
+    DsparkWeights {
+        token_embd_norm
+        output_norm
+        mask_embd
+        markov_ctx_mix
+        markov_ctx_norm
+        markov_w1
+        markov_w2
+        markov_w2_bias
+        joint_proj_weight
+        joint_proj_bias
+        layers
+    }
+}
+
+pub fn parse_dspark_bytes(bytes: [u8]) -> ParsedDsparkGguf fails { redquill_core.gguf.GgufError } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.take(4) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at: 0, need: 4 } }
+    if !magic.eq(GGUF_MAGIC) {
+        fail redquill_core.gguf.GgufError.BadMagic
+    }
+    let version = read_u32(mut r)?
+    if version != GGUF_VERSION_3 {
+        fail redquill_core.gguf.GgufError.UnsupportedVersion { version }
+    }
+    let tensor_count = read_u64(mut r)?
+    let kv_count = read_u64(mut r)?
+
+    let kvs: Map<str, KvValue> = Map.new()
+    for _ in 0..kv_count {
+        let key = read_gguf_str(mut r)?
+        let val = read_kv_value(mut r)?
+        kvs.insert(move key, move val)
+    }
+
+    let alignment = kv_u64_opt(kvs, "general.alignment", DEFAULT_ALIGNMENT)?
+    if !is_power_of_two(alignment) {
+        fail redquill_core.gguf.GgufError.InvalidAlignment { alignment }
+    }
+
+    let tensors: Vec<redquill_core.gguf.TensorInfo> = Vec.with_capacity(tensor_count)
+    let tensor_index: Map<str, u64> = Map.new()
+    let counts = redquill_core.gguf.DtypeCounts { f32: 0, q8_0: 0, bf16: 0, nvfp4: 0 }
+    let total_weight_bytes: u64 = 0
+
+    for t_idx in 0..tensor_count {
+        let name = read_gguf_str(mut r)?
+        let n_dims = read_u32(mut r)?
+        if n_dims == 0 || n_dims > MAX_TENSOR_DIMS {
+            fail redquill_core.gguf.GgufError.InvalidTensorRank { name, n_dims }
+        }
+        let dims: [u64; 4] = [1, 1, 1, 1]
+        for d in 0..n_dims.to_u64() {
+            dims[d] = read_u64(mut r)?
+        }
+        let raw_dtype = read_u32(mut r)?
+        let dtype = redquill_core.dtype.TensorDtype.from_ggml_id(raw_dtype) catch {
+            redquill_core.dtype.UnsupportedDtype { raw_id } => fail redquill_core.gguf.GgufError.UnsupportedDtype { name, raw_id }
+        }
+        let offset = read_u64(mut r)?
+        if offset % alignment != 0 {
+            fail redquill_core.gguf.GgufError.UnalignedTensorOffset { name, offset, alignment }
+        }
+        let byte_size = dtype.byte_size(dims[0..n_dims.to_u64()]) catch {
+            err => fail redquill_core.gguf.GgufError.InvalidTensorShape { name, reason: describe_shape_error(err) }
+        }
+        match dtype {
+            .F32 => counts.f32 += 1
+            .Q8_0 => counts.q8_0 += 1
+            .Bf16 => counts.bf16 += 1
+            .Nvfp4 => counts.nvfp4 += 1
+        }
+        if total_weight_bytes > std.u64.MAX - byte_size {
+            fail redquill_core.gguf.GgufError.InvalidTensorShape { name, reason: "total weight bytes overflow" }
+        }
+        total_weight_bytes += byte_size
+        tensor_index.insert(name.clone(), t_idx)
+        tensors.push(redquill_core.gguf.TensorInfo { name, n_dims, dims, dtype, offset, byte_size })
+    }
+
+    let data_offset = align_up(r.pos(), alignment)?
+    let file_size = bytes.len()
+    if data_offset > file_size {
+        fail redquill_core.gguf.GgufError.UnexpectedEof { at: r.pos(), need: data_offset - r.pos() }
+    }
+    for i in 0..tensors.len() {
+        let off = tensors[i].offset
+        let sz = tensors[i].byte_size
+        if data_offset > std.u64.MAX - off || data_offset + off > std.u64.MAX - sz {
+            fail redquill_core.gguf.GgufError.TensorOutOfBounds { name: tensors[i].name.clone(), end: std.u64.MAX, file_size }
+        }
+        let end = data_offset + off + sz
+        if end > file_size {
+            fail redquill_core.gguf.GgufError.TensorOutOfBounds { name: tensors[i].name.clone(), end, file_size }
+        }
+    }
+
+    let config = validate_dspark_config(kvs, bytes, tensors.view_of(), tensor_index)?
+    let weights = validate_dspark_weights(config, tensors.view_of(), tensor_index, data_offset)?
+
+    ParsedDsparkGguf {
+        version
+        alignment
+        file_size
+        data_offset
+        kv_count
+        config
+        weights
+        tensors
+        tensor_index
+        dtype_counts: counts
+        total_weight_bytes
+    }
+}
+
+pub fn validate_target_compatibility(
+    draft: DsparkConfig,
+    target: redquill_core.gguf.Inkling2Config,
+) fails { redquill_core.gguf.GgufError } {
+    if draft.embedding_length != target.embedding_length {
+        fail redquill_core.gguf.GgufError.InvalidConfig {
+            reason: "draft embedding_length (${draft.embedding_length}) does not match target (${target.embedding_length})"
+        }
+    }
+    if draft.vocab_size != target.vocab_size_unpadded {
+        fail redquill_core.gguf.GgufError.InvalidConfig {
+            reason: "draft vocab_size (${draft.vocab_size}) does not match target vocab_size_unpadded (${target.vocab_size_unpadded})"
+        }
+    }
+    for i in 0..draft.target_layers.len() {
+        let tap = draft.target_layers[i]
+        if tap > target.effective_visits {
+            fail redquill_core.gguf.GgufError.InvalidConfig {
+                reason: "draft target_layers[$i] ($tap) exceeds target effective_visits (${target.effective_visits})"
+            }
+        }
+    }
+}
+
+@derive(Eq)
+pub enum DraftModeError {
+    InvalidSpec { raw: str }
+    OutOfRange { value: u32 }
+}
+
+pub fn DraftModeError.describe(e: DraftModeError) -> str {
+    match e {
+        .InvalidSpec { raw } => "invalid --draft-k value '$raw' (expected 'auto', 'off', or integer 0..7)"
+        .OutOfRange { value } => "invalid --draft-k value $value (expected 0..7)"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DraftMode {
+    Off
+    Fixed { k: u32 }
+    Auto { max_k: u32 }
+}
+
+pub fn DraftMode.parse(raw: str) -> DraftMode fails { DraftModeError } {
+    let trimmed = raw.trim()
+    if trimmed == "auto" {
+        return .Auto { max_k: DEFAULT_AUTO_MAX_K }
+    }
+    if trimmed == "off" {
+        return .Off
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+    let .Some(v) = parsed else {
+        fail DraftModeError.InvalidSpec { raw: raw.clone() }
+    }
+    if v > MAX_DRAFT_K.to_u64() {
+        fail DraftModeError.OutOfRange { value: if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() } }
+    }
+    let k = v.to_u32()
+    if k == 0 {
+        .Off
+    } else {
+        .Fixed { k }
+    }
+}
+
+pub fn DraftMode.describe(m: DraftMode) -> str {
+    match m {
+        .Off => "0"
+        .Fixed { k } => "$k"
+        .Auto { max_k } => "auto(max=$max_k)"
+    }
+}
+
+pub fn DraftMode.max_k(m: DraftMode) -> u32 {
+    match m {
+        .Off => 0
+        .Fixed { k } => k
+        .Auto { max_k } => max_k
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AutoPhase {
+    Active { current_k: u32, steps_in_active: u32 }
+    Cooldown { tokens_until_probe: u32 }
+    Probing { probe_k: u32 }
+}
+
+@derive(Copy)
+pub struct AdaptiveKController {
+    pub mode: DraftMode
+    pub phase: AutoPhase
+    pub ewma_accept: f64
+}
+
+priv fn clamp_k(k: u32, max_k: u32) -> u32 {
+    let lim = if max_k > MAX_DRAFT_K { MAX_DRAFT_K } else { max_k }
+    if k > lim { lim } else { k }
+}
+
+pub fn AdaptiveKController.new(mode: DraftMode) -> AdaptiveKController {
+    let init_k = match mode {
+        .Off => 0
+        .Fixed { k } => clamp_k(k, MAX_DRAFT_K)
+        .Auto { max_k } => clamp_k(DEFAULT_AUTO_MAX_K, max_k)
+    }
+    let phase: AutoPhase = if init_k == 0 {
+        .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
+    } else {
+        .Active { current_k: init_k, steps_in_active: 0 }
+    }
+    AdaptiveKController {
+        mode
+        phase
+        ewma_accept: 0.65
+    }
+}
+
+pub fn AdaptiveKController.next_k(ctrl: AdaptiveKController) -> u32 {
+    match ctrl.mode {
+        .Off => 0
+        .Fixed { k } => clamp_k(k, MAX_DRAFT_K)
+        .Auto { .. } => match ctrl.phase {
+            .Active { current_k, .. } => current_k
+            .Cooldown { .. } => 0
+            .Probing { probe_k } => probe_k
+        }
+    }
+}
+
+pub fn AdaptiveKController.record_direct_token(mut ctrl: AdaptiveKController) {
+    let .Auto { max_k } = ctrl.mode else { return }
+    if max_k == 0 {
+        return
+    }
+    match ctrl.phase {
+        .Cooldown { tokens_until_probe } => {
+            if tokens_until_probe <= 1 {
+                ctrl.phase = .Probing { probe_k: clamp_k(AUTO_PROBE_K, max_k) }
+            } else {
+                ctrl.phase = .Cooldown { tokens_until_probe: tokens_until_probe - 1 }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn AdaptiveKController.record_verify(mut ctrl: AdaptiveKController, drafted: u32, accepted: u32) {
+    let .Auto { max_k } = ctrl.mode else { return }
+    if drafted == 0 || max_k == 0 {
+        return
+    }
+    let acc_clamped = if accepted > drafted { drafted } else { accepted }
+    let rate = acc_clamped.to_f64() / drafted.to_f64()
+    ctrl.ewma_accept = (1.0 - AUTO_EWMA_ALPHA) * ctrl.ewma_accept + AUTO_EWMA_ALPHA * rate
+
+    match ctrl.phase {
+        .Probing { .. } => {
+            if acc_clamped >= 1 {
+                if rate > ctrl.ewma_accept {
+                    ctrl.ewma_accept = rate
+                }
+                let next_k = if acc_clamped == drafted && max_k >= 3 {
+                    clamp_k(3, max_k)
+                } else {
+                    clamp_k(2, max_k)
+                }
+                ctrl.phase = .Active { current_k: next_k, steps_in_active: 1 }
+            } else {
+                ctrl.phase = .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
+            }
+        }
+        .Active { steps_in_active, .. } => {
+            let next_steps = steps_in_active + 1
+            if ctrl.ewma_accept < AUTO_LOW_THRESHOLD && next_steps >= 2 {
+                ctrl.phase = .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
+            } else if ctrl.ewma_accept >= AUTO_HIGH_THRESHOLD {
+                ctrl.phase = .Active { current_k: clamp_k(3, max_k), steps_in_active: next_steps }
+            } else {
+                ctrl.phase = .Active { current_k: clamp_k(2, max_k), steps_in_active: next_steps }
+            }
+        }
+        .Cooldown { .. } => {}
+    }
+}
+
+@derive(Eq)
+pub struct SpecStats {
+    pub draft_steps: u64
+    pub direct_steps: u64
+    pub draft_total: u64
+    pub draft_accepted: u64
+    pub tokens_emitted: u64
+    pub draft_ns: u64
+    pub inject_ns: u64
+    pub verify_ns: u64
+    pub direct_ns: u64
+}
+
+pub fn SpecStats.zero() -> SpecStats {
+    SpecStats {
+        draft_steps: 0
+        direct_steps: 0
+        draft_total: 0
+        draft_accepted: 0
+        tokens_emitted: 0
+        draft_ns: 0
+        inject_ns: 0
+        verify_ns: 0
+        direct_ns: 0
+    }
+}
+
+pub fn SpecStats.accept_rate_pct(s: SpecStats) -> f64 {
+    if s.draft_total == 0 {
+        return 0.0
+    }
+    s.draft_accepted.to_f64() * 100.0 / s.draft_total.to_f64()
+}
+
+pub fn SpecStats.avg_tokens_per_step(s: SpecStats) -> f64 {
+    let steps = s.draft_steps + s.direct_steps
+    if steps == 0 {
+        return 0.0
+    }
+    s.tokens_emitted.to_f64() / steps.to_f64()
+}
+
+pub fn SpecStats.draft_ms_per_step(s: SpecStats) -> f64 {
+    if s.draft_steps == 0 {
+        return 0.0
+    }
+    (s.draft_ns.to_f64() / 1_000_000.0) / s.draft_steps.to_f64()
+}
+
+pub fn SpecStats.verify_ms_per_step(s: SpecStats) -> f64 {
+    if s.draft_steps == 0 {
+        return 0.0
+    }
+    (s.verify_ns.to_f64() / 1_000_000.0) / s.draft_steps.to_f64()
+}
+
+pub fn SpecStats.inject_ms_per_step(s: SpecStats) -> f64 {
+    if s.draft_steps == 0 {
+        return 0.0
+    }
+    (s.inject_ns.to_f64() / 1_000_000.0) / s.draft_steps.to_f64()
+}
+
+pub fn SpecStats.direct_ms_per_step(s: SpecStats) -> f64 {
+    if s.direct_steps == 0 {
+        return 0.0
+    }
+    (s.direct_ns.to_f64() / 1_000_000.0) / s.direct_steps.to_f64()
+}
+
+pub fn swa_rewind_safe(pos0: u32, accepted: u32, k: u32, sliding_window: u32, swa_cap: u32) -> bool {
+    if accepted > k || sliding_window == 0 || swa_cap == 0 {
+        return false
+    }
+    let last_written = pos0.to_u64() + k.to_u64()
+    let keep_end = pos0.to_u64() + accepted.to_u64()
+    let keep_start: u64 = if keep_end + 1 >= sliding_window.to_u64() {
+        keep_end + 1 - sliding_window.to_u64()
+    } else {
+        0
+    }
+    last_written - keep_start < swa_cap.to_u64()
+}
+
+@derive(Copy)
+pub struct DraftProbEntry {
+    pub id: u32
+    pub prob: f32
+}
+
+pub struct DraftProposal {
+    pub token_id: u32
+    pub candidates: Vec<DraftProbEntry>
+}
+
+pub struct VerifyOutcome {
+    pub accepted: u32
+    pub emitted: Vec<u32>
+}
+
+pub fn verify_greedy(draft_tokens: [u32], target_argmax: [u32]) -> VerifyOutcome {
+    let k = draft_tokens.len()
+    let emitted: Vec<u32> = Vec.with_capacity(k + 1)
+    if target_argmax.len() < k + 1 {
+        return VerifyOutcome { accepted: 0, emitted }
+    }
+    let accepted: u32 = 0
+    for i in 0..k {
+        if target_argmax[i] == draft_tokens[i] {
+            emitted.push(draft_tokens[i])
+            accepted += 1
+        } else {
+            emitted.push(target_argmax[i])
+            return VerifyOutcome { accepted, emitted }
+        }
+    }
+    emitted.push(target_argmax[k])
+    VerifyOutcome { accepted, emitted }
+}
+
+priv fn compare_prob_desc(a: DraftProbEntry, b: DraftProbEntry) -> std.Ordering {
+    if a.prob > b.prob {
+        .Less
+    } else if a.prob < b.prob {
+        .Greater
+    } else if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn find_draft_prob(candidates: [DraftProbEntry], token_id: u32) -> f64 {
+    for i in 0..candidates.len() {
+        if candidates[i].id == token_id {
+            return candidates[i].prob.to_f64()
+        }
+    }
+    0.0
+}
+
+@overflow(wrap)
+priv fn build_target_support(
+    logits: [f32],
+    cfg: redquill_core.sampler.SamplerConfig,
+) -> (Vec<DraftProbEntry>, f64, u32) {
+    let n = logits.len()
+    if n == 0 {
+        return ([], 0.0, 0)
+    }
+    let max_id = redquill_core.sampler.greedy_argmax(logits)
+    let max_logit = logits[max_id.to_u64()]
+    if cfg.is_greedy() || !std.f32.is_finite(max_logit) {
+        let out: Vec<DraftProbEntry> = [DraftProbEntry { id: max_id, prob: 1.0 }]
+        return (out, 1.0, max_id)
+    }
+
+    let temp = cfg.temperature
+    let inv_temp = 1.0 / temp
+    if !std.f32.is_finite(inv_temp) {
+        let out: Vec<DraftProbEntry> = [DraftProbEntry { id: max_id, prob: 1.0 }]
+        return (out, 1.0, max_id)
+    }
+
+    let use_top_k = cfg.top_k > 0 && cfg.top_k.to_u64() < n
+    let entries: Vec<DraftProbEntry> = []
+
+    if cfg.min_p > 0.0 {
+        let threshold = max_logit + temp * std.f32.ln(cfg.min_p)
+        for i in 0..n {
+            let v = logits[i]
+            if v >= threshold {
+                let w = std.f32.exp((v - max_logit) * inv_temp)
+                entries.push(DraftProbEntry { id: i.to_u32(), prob: w })
+            }
+        }
+        if use_top_k && entries.len() > cfg.top_k.to_u64() {
+            entries.sort_unstable_by(|a, b| compare_prob_desc(a, b))
+            entries.truncate(cfg.top_k.to_u64())
+        }
+    } else if use_top_k {
+        let top = redquill_core.sampler.top_k(logits, cfg.top_k.to_u64())
+        for i in 0..top.len() {
+            let scaled = (top[i].logit - max_logit) * inv_temp
+            let w: f32 = if scaled <= -EXP_FLOOR_SIGMA { 0.0 } else { std.f32.exp(scaled) }
+            if w > 0.0 {
+                entries.push(DraftProbEntry { id: top[i].id, prob: w })
+            }
+        }
+    } else {
+        let exp_floor = max_logit - EXP_FLOOR_SIGMA * temp
+        for i in 0..n {
+            let v = logits[i]
+            if v >= exp_floor {
+                let w = std.f32.exp((v - max_logit) * inv_temp)
+                if w > 0.0 {
+                    entries.push(DraftProbEntry { id: i.to_u32(), prob: w })
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        let out: Vec<DraftProbEntry> = [DraftProbEntry { id: max_id, prob: 1.0 }]
+        return (out, 1.0, max_id)
+    }
+
+    let total_mass: f64 = 0.0
+    for i in 0..entries.len() {
+        total_mass += entries[i].prob.to_f64()
+    }
+
+    if cfg.top_p < 1.0 {
+        entries.sort_unstable_by(|a, b| compare_prob_desc(a, b))
+        let target_mass = cfg.top_p.to_f64() * total_mass
+        let cum: f64 = 0.0
+        let keep = entries.len()
+        for i in 0..entries.len() {
+            cum += entries[i].prob.to_f64()
+            if cum >= target_mass {
+                keep = i + 1
+                break
+            }
+        }
+        entries.truncate(keep)
+        total_mass = cum
+    }
+
+    if total_mass <= 0.0 {
+        let out: Vec<DraftProbEntry> = [DraftProbEntry { id: max_id, prob: 1.0 }]
+        return (out, 1.0, max_id)
+    }
+
+    let inv_mass = 1.0 / total_mass
+    for i in 0..entries.len() {
+        entries[i].prob = (entries[i].prob.to_f64() * inv_mass).to_f32()
+    }
+    (entries, 1.0, max_id)
+}
+
+@overflow(wrap)
+priv fn sample_residual(
+    target_dist: [DraftProbEntry],
+    draft_dist: [DraftProbEntry],
+    fallback_id: u32,
+    mut rng: redquill_core.sampler.SamplerRng,
+) -> u32 {
+    let res_sum: f64 = 0.0
+    for i in 0..target_dist.len() {
+        let p = target_dist[i].prob.to_f64()
+        let q = find_draft_prob(draft_dist, target_dist[i].id)
+        if p > q {
+            res_sum += p - q
+        }
+    }
+    if res_sum <= 0.0 {
+        let u = rng.next_f64()
+        let acc: f64 = 0.0
+        for i in 0..target_dist.len() {
+            acc += target_dist[i].prob.to_f64()
+            if u < acc {
+                return target_dist[i].id
+            }
+        }
+        return fallback_id
+    }
+    let u = rng.next_f64() * res_sum
+    let acc: f64 = 0.0
+    let last_id = fallback_id
+    for i in 0..target_dist.len() {
+        let p = target_dist[i].prob.to_f64()
+        let q = find_draft_prob(draft_dist, target_dist[i].id)
+        if p > q {
+            let diff = p - q
+            last_id = target_dist[i].id
+            acc += diff
+            if u < acc {
+                return target_dist[i].id
+            }
+        }
+    }
+    last_id
+}
+
+@overflow(wrap)
+pub fn verify_stochastic(
+    proposals: [DraftProposal],
+    target_logits_flat: [f32],
+    n_vocab: u64,
+    cfg: redquill_core.sampler.SamplerConfig,
+    mut rng: redquill_core.sampler.SamplerRng,
+) -> VerifyOutcome {
+    let k = proposals.len()
+    let emitted: Vec<u32> = Vec.with_capacity(k + 1)
+    if n_vocab == 0 || target_logits_flat.len() < (k + 1) * n_vocab {
+        return VerifyOutcome { accepted: 0, emitted }
+    }
+    let accepted: u32 = 0
+    for i in 0..k {
+        let row = target_logits_flat[(i * n_vocab)..((i + 1) * n_vocab)]
+        let (p_dist, _, fallback_id) = build_target_support(row, cfg)
+        let x = proposals[i].token_id
+        let p_x = find_draft_prob(p_dist.view_of(), x)
+        let q_x = find_draft_prob(proposals[i].candidates.view_of(), x)
+        let u = rng.next_f64()
+        let accept = q_x > 0.0 && (p_x >= q_x || u * q_x < p_x)
+        if accept {
+            emitted.push(x)
+            accepted += 1
+        } else {
+            let corr = sample_residual(p_dist.view_of(), proposals[i].candidates.view_of(), fallback_id, mut rng)
+            emitted.push(corr)
+            return VerifyOutcome { accepted, emitted }
+        }
+    }
+    let bonus_row = target_logits_flat[(k * n_vocab)..((k + 1) * n_vocab)]
+    let bonus = redquill_core.sampler.sample_next_token(bonus_row, cfg, mut rng)
+    emitted.push(bonus)
+    VerifyOutcome { accepted, emitted }
+}
