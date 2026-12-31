@@ -59,3 +59,25 @@ test "parse_tokenize_request and response formatting" {
 test "format_kv_reset_response matches wire contract" {
     assert format_kv_reset_response().into_str_lossy() == "{\"status\":\"ok\",\"reset\":true}"
 }
+
+test "parse_kv_drop_request and response formatting match wire contract" {
+    let req = parse_kv_drop_request(std.bytes.of_str("{\"start_pos\":100,\"end_pos\":300}").view_of())?
+    assert req.start_pos == 100
+    assert req.end_pos == 300
+
+    assert (try parse_kv_drop_request(std.bytes.of_str("").view_of())).is_err()
+    assert (try parse_kv_drop_request(std.bytes.of_str("{}").view_of())).is_err()
+    assert (try parse_kv_drop_request(std.bytes.of_str("{\"start_pos\":100}").view_of())).is_err()
+    assert (try parse_kv_drop_request(std.bytes.of_str("{\"end_pos\":300}").view_of())).is_err()
+    assert (try parse_kv_drop_request(std.bytes.of_str("{\"start_pos\":-1,\"end_pos\":300}").view_of())).is_err()
+    assert (try parse_kv_drop_request(std.bytes.of_str("{\"start_pos\":\"100\",\"end_pos\":300}").view_of())).is_err()
+    assert (try parse_kv_drop_request(std.bytes.of_str("{\"start_pos\":100,\"end_pos\":300} junk").view_of())).is_err()
+
+    let out = format_kv_drop_response(KvDropOutcome {
+        dropped: 200
+        full_kv_len: 1200
+        logical_pos: 1400
+        drop_ms: 0.85
+    })
+    assert out.into_str_lossy() == "{\"status\":\"ok\",\"dropped\":200,\"full_kv_len\":1200,\"logical_pos\":1400,\"drop_ms\":0.85}"
+}

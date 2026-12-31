@@ -186,7 +186,16 @@ priv linear struct ServeRuntime {
     draft_gguf: Option<redquill_core.dspark.MappedDsparkGguf>
     tok: redquill_core.tokenizer.Tokenizer
     tool_vocab: Option<redquill_core.tool_grammar.ToolVocabIndex>
+    live_tokens: Vec<u32>
     backend: BackendState
+}
+
+priv fn clone_u32_slice(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
 }
 
 priv fn ServeRuntime.has_speculative(rt: ServeRuntime) -> bool {
@@ -313,7 +322,9 @@ priv fn ServeRuntime.prefill_with_cache(
                 .Hip { engine: e2, .. } => e2.close()
                 .Cpu { .. } => {}
             }
-            res?
+            let out = res?
+            rt.live_tokens = clone_u32_slice(prompt_ids)
+            out
         }
         .Cpu { weights, state } => {
             let res: Result<PrefillOutcome, InferError> = try {
@@ -339,7 +350,9 @@ priv fn ServeRuntime.prefill_with_cache(
                 .Hip { engine: e2, .. } => e2.close()
                 .Cpu { .. } => {}
             }
-            res?
+            let out = res?
+            rt.live_tokens = clone_u32_slice(prompt_ids)
+            out
         }
         .Closed => fail InferError.Engine { detail: "server runtime is closed" }
     }
@@ -349,6 +362,7 @@ priv fn ServeRuntime.save_turn_checkpoint(
     mut rt: ServeRuntime,
     fed_tokens: [u32],
 ) needs { std.sys.Stdio, redquill_hip_ffi.runtime.HipRtRaw } {
+    rt.live_tokens = clone_u32_slice(fed_tokens)
     let b = std.mem.replace(mut rt.backend, .Closed)
     match move b {
         .Hip { engine, logits, draft_mode } => {
@@ -426,6 +440,7 @@ priv fn ServeRuntime.decode_next(
 priv fn ServeRuntime.reset_kv(
     mut rt: ServeRuntime,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
+    rt.live_tokens.clear()
     let b = std.mem.replace(mut rt.backend, .Closed)
     match move b {
         .Hip { engine, logits, draft_mode } => {
@@ -455,6 +470,105 @@ priv fn ServeRuntime.reset_kv(
             }
         }
         .Closed => fail InferError.Engine { detail: "server runtime is closed" }
+    }
+}
+
+priv enum KvDropRuntimeError {
+    BadRange { detail: str }
+    Engine { detail: str }
+}
+
+@derive(Copy)
+priv struct KvDropOutcome {
+    dropped: u32
+    full_kv_len: u32
+    logical_pos: u32
+    drop_ms: f64
+}
+
+priv fn ServeRuntime.drop_kv(
+    mut rt: ServeRuntime,
+    start_pos: u32,
+    end_pos: u32,
+) -> KvDropOutcome needs { std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } fails { KvDropRuntimeError } {
+    let b = std.mem.replace(mut rt.backend, .Closed)
+    match move b {
+        .Hip { engine, logits, draft_mode } => {
+            let pre_sync_res = try engine.sync()
+            let t0 = std.time.Timer.start()
+            let res: Result<(redquill_core.state.KvDropRange, u32, u32), KvDropRuntimeError> = try {
+                match pre_sync_res {
+                    .Ok(_) => {}
+                    .Err(err) => fail KvDropRuntimeError.Engine { detail: err.describe() }
+                }
+                let range = engine.kv_drop(start_pos, end_pos) catch {
+                    redquill_hip_ffi.engine.HipKvDropError.InvalidRange { err } => fail KvDropRuntimeError.BadRange { detail: err.describe() }
+                    redquill_hip_ffi.engine.HipKvDropError.Hip { err } => fail KvDropRuntimeError.Engine { detail: err.describe() }
+                }
+                (range, engine.full_kv_len, engine.pos)
+            }
+            match res {
+                .Ok((range, new_len, lpos)) => {
+                    redquill_core.state.compact_u32_vec(mut rt.live_tokens, range)
+                    let cp_res: Result<(), redquill_hip_ffi.runtime.HipError> = if engine.has_live_checkpoint(rt.live_tokens.view_of()) {
+                        .Ok(())
+                    } else {
+                        try engine.save_prefix_checkpoint(rt.live_tokens.view_of())
+                    }
+                    let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
+                    match move prev {
+                        .Closed => {}
+                        .Hip { engine: e2, .. } => e2.close()
+                        .Cpu { .. } => {}
+                    }
+                    match cp_res {
+                        .Ok(_) => {}
+                        .Err(err) => fail KvDropRuntimeError.Engine { detail: err.describe() }
+                    }
+                    let drop_ms = t0.elapsed_ns().to_f64() / 1_000_000.0
+                    KvDropOutcome {
+                        dropped: range.dropped()
+                        full_kv_len: new_len
+                        logical_pos: lpos
+                        drop_ms
+                    }
+                }
+                .Err(err) => {
+                    let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
+                    match move prev {
+                        .Closed => {}
+                        .Hip { engine: e2, .. } => e2.close()
+                        .Cpu { .. } => {}
+                    }
+                    fail err
+                }
+            }
+        }
+        .Cpu { weights, state } => {
+            let t0 = std.time.Timer.start()
+            let res: Result<(redquill_core.state.KvDropRange, u32, u32), KvDropRuntimeError> = try {
+                let range = state.kv_drop(start_pos, end_pos) catch {
+                    err => fail KvDropRuntimeError.BadRange { detail: err.describe() }
+                }
+                (range, state.full_kv_len, state.pos)
+            }
+            let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            let (range, new_len, lpos) = res?
+            redquill_core.state.compact_u32_vec(mut rt.live_tokens, range)
+            let drop_ms = t0.elapsed_ns().to_f64() / 1_000_000.0
+            KvDropOutcome {
+                dropped: range.dropped()
+                full_kv_len: new_len
+                logical_pos: lpos
+                drop_ms
+            }
+        }
+        .Closed => fail KvDropRuntimeError.Engine { detail: "server runtime is closed" }
     }
 }
 
@@ -1591,6 +1705,53 @@ priv fn format_kv_reset_response() -> std.bytes.Bytes {
     out
 }
 
+@derive(Copy)
+priv struct KvDropRequest {
+    start_pos: u32
+    end_pos: u32
+}
+
+priv fn parse_kv_drop_request(body: [u8]) -> KvDropRequest fails { ReqParseError } {
+    if body.len() == 0 {
+        fail ReqParseError.Bad { message: "empty JSON request body" }
+    }
+    let root = std.json.Cursor.new(body)
+    let rk = root.kind() catch {
+        err => fail ReqParseError.Bad { message: "malformed JSON: ${err.format()}" }
+    }
+    if !(rk is .Object) {
+        fail ReqParseError.Bad { message: "request body must be a JSON object" }
+    }
+    let check_end = root
+    check_end.skip_value() catch {
+        err => fail ReqParseError.Bad { message: "malformed JSON: ${err.format()}" }
+    }
+    if !check_end.at_end() {
+        fail ReqParseError.Bad { message: "trailing garbage after JSON object" }
+    }
+    let .Some(start_pos) = cursor_opt_u32(root, "start_pos")? else {
+        fail ReqParseError.Bad { message: "missing required integer 'start_pos' field" }
+    }
+    let .Some(end_pos) = cursor_opt_u32(root, "end_pos")? else {
+        fail ReqParseError.Bad { message: "missing required integer 'end_pos' field" }
+    }
+    KvDropRequest { start_pos, end_pos }
+}
+
+priv fn format_kv_drop_response(o: KvDropOutcome) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"status\":\"ok\",\"dropped\":")
+    out.push_u64(o.dropped.to_u64())
+    out.push_str(",\"full_kv_len\":")
+    out.push_u64(o.full_kv_len.to_u64())
+    out.push_str(",\"logical_pos\":")
+    out.push_u64(o.logical_pos.to_u64())
+    out.push_str(",\"drop_ms\":")
+    push_f64_2(mut out, o.drop_ms)
+    out.push_byte('}')
+    out
+}
+
 priv struct CompletionRequest {
     model: str
     prompt: str
@@ -2524,6 +2685,31 @@ priv fn handle_kv_reset(
     send_json(fd, 200, out.view_of())
 }
 
+priv fn handle_kv_drop(
+    fd: std.os.Fd,
+    body: [u8],
+    mut rt: ServeRuntime,
+) needs { std.sys.Net, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
+    let req = parse_kv_drop_request(body) catch {
+        ReqParseError.Bad { message } => {
+            send_error(fd, 400, "invalid_request_error", message)
+            return
+        }
+    }
+    let outcome = rt.drop_kv(req.start_pos, req.end_pos) catch {
+        KvDropRuntimeError.BadRange { detail } => {
+            send_error(fd, 400, "invalid_request_error", detail)
+            return
+        }
+        KvDropRuntimeError.Engine { detail } => {
+            send_error(fd, 500, "server_error", "kv drop failed: $detail")
+            return
+        }
+    }
+    let out = format_kv_drop_response(outcome)
+    send_json(fd, 200, out.view_of())
+}
+
 priv fn handle_tokenize(
     fd: std.os.Fd,
     body: [u8],
@@ -2628,6 +2814,15 @@ priv fn handle_connection(
             return
         }
         handle_kv_reset(fd, mut rt)
+        return
+    }
+
+    if req.path == "/v1/kv/drop" {
+        if req.method != "POST" {
+            send_method_not_allowed(fd, "POST, OPTIONS")
+            return
+        }
+        handle_kv_drop(fd, req.body.view_of(), mut rt)
         return
     }
 
@@ -2828,7 +3023,7 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
         .Ok(tv) => .Some(tv)
         .Err(_) => .None
     }
-    let runtime = ServeRuntime { gguf, draft_gguf, tok, tool_vocab: tool_vocab_opt, backend: backend_state }
+    let runtime = ServeRuntime { gguf, draft_gguf, tok, tool_vocab: tool_vocab_opt, live_tokens: [], backend: backend_state }
     let load_ms = load_timer.elapsed_ms()
 
     let listen_opts = std.sys.ListenOptions {
