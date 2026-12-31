@@ -2583,6 +2583,7 @@ pub fn HipEngine.step_speculative(
     mut ctrl: redquill_core.dspark.AdaptiveKController,
     mut stats: redquill_core.dspark.SpecStats,
     mut logits_scratch: Vec<f32>,
+    stop_before_token: Option<u32>,
 ) -> Vec<u32> needs { redquill_hip_ffi.runtime.HipRtRaw, std.sys.Clock } fails { redquill_hip_ffi.runtime.HipError } {
     let want_k = ctrl.next_k()
     let swa_cap = engine_swa_cap(e)
@@ -2649,6 +2650,43 @@ pub fn HipEngine.step_speculative(
         }
     }
     stats.draft_ns += t_dr.elapsed_ns()
+
+    if stop_before_token is .Some(stop_tok) {
+        let cut = draft_toks.len()
+        for i in 0..draft_toks.len() {
+            if draft_toks[i] == stop_tok {
+                cut = i
+                break
+            }
+        }
+        if cut == 0 {
+            let t0 = std.time.Timer.start()
+            let next_tok: u32 = if greedy {
+                e.step_argmax(anchor_id)?
+            } else {
+                let nv = e.config.vocab_size_unpadded.to_u64()
+                if logits_scratch.len() < nv {
+                    logits_scratch = Vec.filled(nv, 0.0)
+                }
+                let _ = e.step_logits(anchor_id, mut logits_scratch.slice_mut(0, nv))?
+                redquill_core.sampler.sample_next_token(logits_scratch.view_of()[0..nv], sampler, mut rng)
+            }
+            stats.direct_ns += t0.elapsed_ns()
+            stats.direct_steps += 1
+            stats.tokens_emitted += 1
+            ctrl.record_direct_token()
+            return [next_tok]
+        }
+        if cut < draft_toks.len() {
+            draft_toks.truncate(cut)
+            if !greedy {
+                proposals.truncate(cut)
+            }
+            k = cut.to_u32()
+            b = k + 1
+            b_u64 = b.to_u64()
+        }
+    }
 
     let verify_ids: Vec<u32> = Vec.with_capacity(b_u64)
     verify_ids.push(anchor_id)

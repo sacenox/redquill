@@ -867,6 +867,7 @@ priv fn run_eval_ids_hip(
                     mut ctrl,
                     mut spec_stats,
                     mut spec_logits,
+                    .None,
                 )
                 match move step_res {
                     .Ok(emitted) => {
@@ -1368,6 +1369,7 @@ priv fn run_generate_hip(
                         mut ctrl,
                         mut spec_stats,
                         mut logits,
+                        .None,
                     )
                     match move step_res {
                         .Ok(emitted) => {
@@ -2069,6 +2071,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
                         mut ctrl,
                         mut spec_stats,
                         mut spec_logits,
+                        .None,
                     )
                     match move step_res {
                         .Ok(emitted) => {
