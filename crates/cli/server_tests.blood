@@ -10,7 +10,52 @@ test "parse_chat_request supports reasoning alias and native tool errors" {
     assert req.messages[3].is_tool_error
     assert req.messages[3].parts.len() == 1
     assert req.messages[3].parts[0] == .Text { text: "denied" }
+    assert req.tool_grammar
 
     let bad_part = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_error\",\"text\":\"nope\"}]}]}"
     assert (try parse_chat_request(std.bytes.of_str(bad_part).view_of(), "inkling2", 42)).is_err()
+}
+
+test "parse_chat_request parses tool_grammar opt-out flag" {
+    let raw_off = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_grammar\":false}"
+    let req_off = parse_chat_request(std.bytes.of_str(raw_off).view_of(), "inkling2", 7)?
+    assert !req_off.tool_grammar
+
+    let raw_on = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_grammar\":true}"
+    let req_on = parse_chat_request(std.bytes.of_str(raw_on).view_of(), "inkling2", 7)?
+    assert req_on.tool_grammar
+
+    let raw_bad = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_grammar\":\"yes\"}"
+    assert (try parse_chat_request(std.bytes.of_str(raw_bad).view_of(), "inkling2", 7)).is_err()
+}
+
+test "parse_tokenize_request and response formatting" {
+    let req1 = parse_tokenize_request(std.bytes.of_str("{\"text\":\"Hello\"}").view_of())?
+    assert req1.text == "Hello"
+    assert !req1.parse_special
+
+    let req2 = parse_tokenize_request(std.bytes.of_str("{\"text\":\"<|end_message|>\",\"parse_special\":true}").view_of())?
+    assert req2.text == "<|end_message|>"
+    assert req2.parse_special
+
+    let req3 = parse_tokenize_request(std.bytes.of_str("{\"text\":\"\",\"parse_special\":null}").view_of())?
+    assert req3.text == ""
+    assert !req3.parse_special
+
+    assert (try parse_tokenize_request(std.bytes.of_str("{}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"text\":123}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"text\":\"a\",\"parse_special\":\"no\"}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"text\":\"a\"} trailing").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("").view_of())).is_err()
+
+    let empty_toks: [u32; 0] = []
+    assert format_tokenize_response(empty_toks).into_str_lossy() == "{\"count\":0,\"tokens\":[]}"
+    let one_tok: [u32; 1] = [32269]
+    assert format_tokenize_response(one_tok).into_str_lossy() == "{\"count\":1,\"tokens\":[32269]}"
+    let multi_toks: [u32; 3] = [10, 20, 30]
+    assert format_tokenize_response(multi_toks).into_str_lossy() == "{\"count\":3,\"tokens\":[10,20,30]}"
+}
+
+test "format_kv_reset_response matches wire contract" {
+    assert format_kv_reset_response().into_str_lossy() == "{\"status\":\"ok\",\"reset\":true}"
 }
