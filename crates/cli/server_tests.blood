@@ -213,3 +213,126 @@ test "parse_kv_drop_request and response formatting match wire contract" {
     })
     assert out.into_str_lossy() == "{\"status\":\"ok\",\"dropped\":200,\"full_kv_len\":1200,\"logical_pos\":1400,\"drop_ms\":0.85}"
 }
+
+priv fn make_test_bmp_data_url(w: u32, h: u32, fill: u8) -> str {
+    let row_bytes = w.to_u64() * 3
+    let pad = (4 - (row_bytes % 4)) % 4
+    let stride = row_bytes + pad
+    let img_size = stride * h.to_u64()
+    let file_size = 54 + img_size
+    let b = std.bytes.Bytes.with_capacity(file_size)
+    b.push_byte('B')
+    b.push_byte('M')
+    b.push_u32_le(file_size.to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(54)
+    b.push_u32_le(40)
+    b.push_u32_le(w)
+    b.push_u32_le(h)
+    b.push_u16_le(1)
+    b.push_u16_le(24)
+    b.push_u32_le(0)
+    b.push_u32_le(img_size.to_u32())
+    b.push_u32_le(2835)
+    b.push_u32_le(2835)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    for _ in 0..h.to_u64() {
+        for _ in 0..row_bytes {
+            b.push_byte(fill)
+        }
+        for _ in 0..pad {
+            b.push_byte(0)
+        }
+    }
+    let raw = b.into_vec()
+    let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+    "data:image/bmp;base64,$b64"
+}
+
+test "parse_chat_request parses OpenAI image_url arrays, reorders images before text, and rejects remote URLs" {
+    let img1 = make_test_bmp_data_url(40, 40, 10)
+    let img2 = make_test_bmp_data_url(80, 40, 20)
+
+    let single = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Describe\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$img1\"}}]}]}"
+    let req1 = parse_chat_request(std.bytes.of_str(single).view_of(), "inkling2", 42)?
+    assert req1.image_urls.len() == 1
+    assert req1.image_urls[0] == img1
+    assert req1.messages[0].parts.len() == 2
+    assert req1.messages[0].parts[0] == .Image
+    assert req1.messages[0].parts[1] == .Text { text: "Describe" }
+
+    let multi = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":\"$img1\"},{\"type\":\"text\",\"text\":\"Compare\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"$img2\"}}]}]}"
+    let req2 = parse_chat_request(std.bytes.of_str(multi).view_of(), "inkling2", 42)?
+    assert req2.image_urls.len() == 2
+    assert req2.image_urls[0] == img1
+    assert req2.image_urls[1] == img2
+    assert req2.messages[0].parts.len() == 3
+    assert req2.messages[0].parts[0] == .Image
+    assert req2.messages[0].parts[1] == .Image
+    assert req2.messages[0].parts[2] == .Text { text: "Compare" }
+
+    let remote_http = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"http://example.com/a.png\"}}]}]}"
+    assert (try parse_chat_request(std.bytes.of_str(remote_http).view_of(), "inkling2", 42)).is_err()
+
+    let remote_https = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"HTTPS://example.com/a.png\"}}]}]}"
+    assert (try parse_chat_request(std.bytes.of_str(remote_https).view_of(), "inkling2", 42)).is_err()
+
+    let bad_role = "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$img1\"}}]}]}"
+    assert (try parse_chat_request(std.bytes.of_str(bad_role).view_of(), "inkling2", 42)).is_err()
+
+    assert (try validate_vision_enabled(req1.image_urls.view_of(), false)).is_err()
+    assert (try validate_vision_enabled(req1.image_urls.view_of(), true)).is_ok()
+    let empty_urls: [str; 0] = []
+    assert (try validate_vision_enabled(empty_urls, false)).is_ok()
+}
+
+test "multimodal sentinel expansion enables exact prefix caching and invalidates on image change" {
+    let tok = build_server_test_tokenizer()?
+    let img_a = make_test_bmp_data_url(80, 40, 100)
+    let img_b = make_test_bmp_data_url(80, 40, 200)
+
+    let turn1_json = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$img_a\"}},{\"type\":\"text\",\"text\":\"What is this?\"}]}]}"
+    let turn2_same_json = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$img_a\"}},{\"type\":\"text\",\"text\":\"What is this?\"}]},{\"role\":\"assistant\",\"content\":\"A card.\"},{\"role\":\"user\",\"content\":\"What color?\"}]}"
+    let turn2_changed_json = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$img_b\"}},{\"type\":\"text\",\"text\":\"What is this?\"}]},{\"role\":\"assistant\",\"content\":\"A card.\"},{\"role\":\"user\",\"content\":\"What color?\"}]}"
+
+    let req1 = parse_chat_request(std.bytes.of_str(turn1_json).view_of(), "inkling2", 1)?
+    let tpl1 = render_chat_prompt_tokens(req1.messages.view_of(), req1.tools.view_of(), req1.reasoning_effort, tok)?
+    let exp1 = expand_multimodal_prompt(tpl1.view_of(), req1.image_urls.view_of(), 20, 2)?
+    assert exp1.images.len() == 1
+    assert exp1.images[0].n_tokens == 2
+    let img_start = exp1.images[0].start_pos
+    assert (exp1.tokens[img_start] & redquill_core.vision.IMAGE_SENTINEL_BIT) != 0
+    assert (exp1.tokens[img_start + 1] & redquill_core.vision.IMAGE_SENTINEL_BIT) != 0
+    assert exp1.tokens[img_start] != exp1.tokens[img_start + 1]
+
+    let tok_req = parse_tokenize_request(std.bytes.of_str(turn1_json).view_of())?
+    let tok_ids = tokenize_request(tok_req, tok)?
+    assert_u32_eq(tok_ids.view_of(), exp1.tokens.view_of())
+
+    let req2_same = parse_chat_request(std.bytes.of_str(turn2_same_json).view_of(), "inkling2", 1)?
+    let tpl2_same = render_chat_prompt_tokens(req2_same.messages.view_of(), req2_same.tools.view_of(), req2_same.reasoning_effort, tok)?
+    let exp2_same = expand_multimodal_prompt(tpl2_same.view_of(), req2_same.image_urls.view_of(), 20, 2)?
+    assert redquill_core.state.prefix_tokens_match(exp1.tokens.view_of(), exp2_same.tokens.view_of())
+    assert exp2_same.images[0].start_pos + exp2_same.images[0].n_tokens.to_u64() <= exp1.tokens.len()
+
+    let req2_diff = parse_chat_request(std.bytes.of_str(turn2_changed_json).view_of(), "inkling2", 1)?
+    let tpl2_diff = render_chat_prompt_tokens(req2_diff.messages.view_of(), req2_diff.tools.view_of(), req2_diff.reasoning_effort, tok)?
+    let exp2_diff = expand_multimodal_prompt(tpl2_diff.view_of(), req2_diff.image_urls.view_of(), 20, 2)?
+    assert !redquill_core.state.prefix_tokens_match(exp1.tokens.view_of(), exp2_diff.tokens.view_of())
+    let diverge: u64 = 0
+    while diverge < exp1.tokens.len() && diverge < exp2_diff.tokens.len() && exp1.tokens[diverge] == exp2_diff.tokens[diverge] {
+        diverge += 1
+    }
+    assert diverge == img_start
+}
+
+test "parse_serve_args accepts --mmproj on hip and cpu" {
+    let args_hip: [str; 4] = ["serve", "model.gguf", "--mmproj", "mmproj.gguf"]
+    let parsed_hip = parse_serve_args(args_hip)?
+    assert parsed_hip.mmproj_path == .Some("mmproj.gguf")
+
+    let args_cpu: [str; 6] = ["serve", "model.gguf", "--backend", "cpu", "--mmproj", "mmproj.gguf"]
+    let parsed_cpu = parse_serve_args(args_cpu)?
+    assert parsed_cpu.mmproj_path == .Some("mmproj.gguf")
+}

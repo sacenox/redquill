@@ -224,4 +224,15 @@ test "PNG, JPEG, BMP, and base64 data URL decode cleanly to RGB" {
     assert from_url.width == 2
     assert from_url.height == 2
     assert from_url.rgb[3] == 40 && from_url.rgb[4] == 50 && from_url.rgb[5] == 60
+
+    let (pw, ph, ntok) = probe_image_token_count(png.view_of(), 20, 2, DEFAULT_MAX_PIXELS)?
+    assert pw == 2 && ph == 2 && ntok == 1
+    let h1 = fnv1a_64(png.view_of())
+    let h2 = fnv1a_64(bmp.view_of())
+    assert h1 != h2
+    let s0 = image_slot_sentinel(h1, 0)
+    let s1 = image_slot_sentinel(h1, 1)
+    assert (s0 & IMAGE_SENTINEL_BIT) != 0
+    assert (s1 & IMAGE_SENTINEL_BIT) != 0
+    assert s0 != s1
 }

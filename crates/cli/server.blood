@@ -26,6 +26,7 @@ pub enum ServeBackend {
 
 pub struct ServeArgs {
     pub model_path: str
+    pub mmproj_path: Option<str>
     pub host: str
     pub port: u16
     pub max_ctx: u32
@@ -64,6 +65,7 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
         fail ServeArgError.Usage
     }
     let model_path = args[1].clone()
+    let mmproj_path: Option<str> = .None
     let host = DEFAULT_HOST
     let port: u16 = DEFAULT_PORT
     let use_hip = true
@@ -118,6 +120,10 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
             if i + 1 >= args.len() { fail ServeArgError.Usage }
             hsaco_path = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--mmproj" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            mmproj_path = .Some(args[i + 1].clone())
+            i += 2
         } else if flag == "--draft" {
             if i + 1 >= args.len() { fail ServeArgError.Usage }
             draft_path = .Some(args[i + 1].clone())
@@ -161,6 +167,7 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
 
     ServeArgs {
         model_path
+        mmproj_path
         host
         port
         max_ctx
@@ -184,10 +191,23 @@ priv linear enum BackendState {
 priv linear struct ServeRuntime {
     gguf: redquill_core.gguf.MappedGguf
     draft_gguf: Option<redquill_core.dspark.MappedDsparkGguf>
+    mmproj: Option<redquill_core.vision.MmprojModel>
+    vision: Option<redquill_hip_ffi.vision.HipVisionEncoder>
     tok: redquill_core.tokenizer.Tokenizer
     tool_vocab: Option<redquill_core.tool_grammar.ToolVocabIndex>
     live_tokens: Vec<u32>
     backend: BackendState
+}
+
+priv fn ServeRuntime.has_vision(rt: ServeRuntime) -> bool {
+    rt.mmproj is .Some(_)
+}
+
+priv fn ServeRuntime.vision_grid_params(rt: ServeRuntime) -> (u32, u32) {
+    match rt.mmproj {
+        .Some(m) => (m.parsed.config.patch_size, m.parsed.config.spatial_merge_size)
+        .None => (redquill_core.vision.DEFAULT_PATCH_SIZE, redquill_core.vision.DEFAULT_MERGE_SIZE)
+    }
 }
 
 priv fn clone_u32_slice(xs: [u32]) -> Vec<u32> {
@@ -262,11 +282,21 @@ priv fn ServeRuntime.append_token_bytes(
 }
 
 priv fn ServeRuntime.close(move rt: ServeRuntime, model_path: str) needs { std.sys.Stdio, redquill_hip_ffi.runtime.HipRtRaw } {
-    let ServeRuntime { gguf, draft_gguf, backend, .. } = rt
+    let ServeRuntime { gguf, draft_gguf, mmproj, vision, backend, .. } = rt
+    match move vision {
+        .Some(v) => v.close()
+        .None => {}
+    }
     match move backend {
         .Hip { engine, .. } => engine.close()
         .Cpu { .. } => {}
         .Closed => {}
+    }
+    match move mmproj {
+        .Some(m) => m.close() catch {
+            err => std.sys.Stdio.eprintln("error: munmap mmproj failed (${err.name()}: ${err.message()})")
+        }
+        .None => {}
     }
     match move draft_gguf {
         .Some(dg) => dg.close() catch {
@@ -288,6 +318,277 @@ priv enum InferError {
 priv struct PrefillOutcome {
     first_tok: u32
     cached_tokens: u64
+}
+
+priv struct PreparedImage {
+    raw_bytes: Vec<u8>
+    hash: u64
+    n_tokens: u32
+    start_pos: u64
+}
+
+priv struct ExpandedPrompt {
+    tokens: Vec<u32>
+    images: Vec<PreparedImage>
+}
+
+priv fn expand_multimodal_prompt(
+    template_ids: [u32],
+    image_urls: [str],
+    patch_size: u32,
+    merge_size: u32,
+) -> ExpandedPrompt fails { ReqParseError } {
+    if image_urls.is_empty() {
+        return ExpandedPrompt {
+            tokens: clone_u32_slice(template_ids)
+            images: []
+        }
+    }
+    let prepared: Vec<PreparedImage> = Vec.with_capacity(image_urls.len())
+    for i in 0..image_urls.len() {
+        let raw_bytes = redquill_core.vision.decode_data_url_bytes(image_urls[i]) catch {
+            err => fail ReqParseError.Bad { message: "invalid image_url[$i]: ${err.describe()}" }
+        }
+        let hash = redquill_core.vision.fnv1a_64(raw_bytes.view_of())
+        let (_, _, n_tokens) = redquill_core.vision.probe_image_token_count(
+            raw_bytes.view_of(),
+            patch_size,
+            merge_size,
+            redquill_core.vision.DEFAULT_MAX_PIXELS,
+        ) catch {
+            err => fail ReqParseError.Bad { message: "invalid image_url[$i]: ${err.describe()}" }
+        }
+        prepared.push(PreparedImage {
+            raw_bytes
+            hash
+            n_tokens
+            start_pos: 0
+        })
+    }
+    let tokens: Vec<u32> = Vec.with_capacity(template_ids.len() + prepared.len() * 64)
+    let img_idx: u64 = 0
+    for i in 0..template_ids.len() {
+        let tid = template_ids[i]
+        if tid == redquill_core.chat.ID_IMAGE_PLACEHOLDER && img_idx < prepared.len() {
+            prepared[img_idx].start_pos = tokens.len()
+            let h = prepared[img_idx].hash
+            let nt = prepared[img_idx].n_tokens
+            for s in 0..nt {
+                tokens.push(redquill_core.vision.image_slot_sentinel(h, s))
+            }
+            img_idx += 1
+        } else {
+            tokens.push(tid)
+        }
+    }
+    ExpandedPrompt { tokens, images: prepared }
+}
+
+priv fn free_server_vision_devs(devs: [redquill_hip_ffi.vision.EncodedVisionDev]) needs { redquill_hip_ffi.runtime.HipRtRaw } {
+    for i in 0..devs.len() {
+        redquill_hip_ffi.vision.free_vision_dev(devs[i])
+    }
+}
+
+priv fn ServeRuntime.prefill_multimodal_with_cache(
+    mut rt: ServeRuntime,
+    sentinel_ids: [u32],
+    images: [PreparedImage],
+    sampler: redquill_core.sampler.SamplerConfig,
+    mut rng: redquill_core.sampler.SamplerRng,
+) -> PrefillOutcome needs { std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
+    if images.is_empty() {
+        return rt.prefill_with_cache(sentinel_ids, sampler, mut rng)?
+    }
+    let b = std.mem.replace(mut rt.backend, .Closed)
+    match move b {
+        .Hip { engine, logits, draft_mode } => {
+            let v_opt = std.mem.replace(mut rt.vision, .None)
+            let res: Result<PrefillOutcome, InferError> = match move v_opt {
+                .None => {
+                    let prev_v = std.mem.replace(mut rt.vision, .None)
+                    match move prev_v {
+                        .Some(v2) => v2.close()
+                        .None => {}
+                    }
+                    .Err(InferError.Engine { detail: "HIP vision encoder is not initialized (start with --mmproj)" })
+                }
+                .Some(venc) => {
+                    let enc_devs: Vec<redquill_hip_ffi.vision.EncodedVisionDev> = []
+                    let inner_res: Result<PrefillOutcome, InferError> = try {
+                        let cached = engine.restore_longest_prefix(sentinel_ids) catch {
+                            err => fail InferError.Engine { detail: err.describe() }
+                        }
+                        let total_len = sentinel_ids.len()
+                        let img_dev_idx: Vec<Option<u64>> = Vec.filled(images.len(), .None)
+                        let cfg = venc.config
+                        for ii in 0..images.len() {
+                            let img = images[ii]
+                            let img_end = img.start_pos + img.n_tokens.to_u64()
+                            if img_end <= cached {
+                                continue
+                            }
+                            let rgb = redquill_core.vision.decode_image_rgb(img.raw_bytes.view_of()) catch {
+                                err => fail InferError.Engine { detail: "image decode failed: ${err.describe()}" }
+                            }
+                            let vinp = redquill_core.vision.preprocess_rgb_with_config(
+                                rgb.rgb.view_of(),
+                                rgb.width,
+                                rgb.height,
+                                cfg,
+                                redquill_core.vision.DEFAULT_MAX_PIXELS,
+                            ) catch {
+                                err => fail InferError.Engine { detail: "image preprocess failed: ${err.describe()}" }
+                            }
+                            let ev = venc.encode_owned(vinp) catch {
+                                err => fail InferError.Engine { detail: "HIP vision encode failed: ${err.describe()}" }
+                            }
+                            img_dev_idx[ii] = .Some(enc_devs.len())
+                            enc_devs.push(ev)
+                        }
+
+                        let chunks: Vec<redquill_hip_ffi.engine.PromptChunk> = []
+                        let cur_text: Vec<u32> = []
+                        let pos = cached
+                        let pdim_bytes = cfg.projection_dim.to_u64() * 4
+                        while pos < total_len {
+                            let matched_img: Option<u64> = .None
+                            for ii in 0..images.len() {
+                                let img = images[ii]
+                                if pos >= img.start_pos && pos < img.start_pos + img.n_tokens.to_u64() {
+                                    matched_img = .Some(ii)
+                                    break
+                                }
+                            }
+                            if matched_img is .Some(ii) {
+                                if !cur_text.is_empty() {
+                                    chunks.push(.Text { token_ids: cur_text })
+                                    cur_text = []
+                                }
+                                let img = images[ii]
+                                let .Some(di) = img_dev_idx[ii] else {
+                                    fail InferError.Engine { detail: "missing encoded vision buffer for image $ii" }
+                                }
+                                let ev = enc_devs[di]
+                                let skip = pos - img.start_pos
+                                let take = img.n_tokens.to_u64() - skip
+                                let ptr = ev.dev_ptr + skip * pdim_bytes
+                                chunks.push(.ImageDev { dev_ptr: ptr, n_tokens: take.to_u32() })
+                                pos += take
+                            } else {
+                                cur_text.push(sentinel_ids[pos])
+                                pos += 1
+                            }
+                        }
+                        if !cur_text.is_empty() {
+                            chunks.push(.Text { token_ids: cur_text })
+                        }
+
+                        let first_tok = if sampler.is_greedy() {
+                            engine.prefill_chunks_argmax(chunks.view_of()) catch {
+                                err => fail InferError.Engine { detail: err.describe() }
+                            }
+                        } else {
+                            let n_vocab = rt.gguf.parsed.config.vocab_size_unpadded.to_u64()
+                            let _ = engine.prefill_chunks_logits(chunks.view_of(), mut logits.slice_mut(0, n_vocab)) catch {
+                                err => fail InferError.Engine { detail: err.describe() }
+                            }
+                            redquill_core.sampler.sample_next_token(logits.view_of()[0..n_vocab], sampler, mut rng)
+                        }
+                        engine.save_prefix_checkpoint(sentinel_ids) catch {
+                            err => fail InferError.Engine { detail: err.describe() }
+                        }
+                        PrefillOutcome { first_tok, cached_tokens: cached }
+                    }
+                    free_server_vision_devs(enc_devs.view_of())
+                    let prev_v = std.mem.replace(mut rt.vision, .Some(venc))
+                    match move prev_v {
+                        .Some(v2) => v2.close()
+                        .None => {}
+                    }
+                    inner_res
+                }
+            }
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            let out = res?
+            rt.live_tokens = clone_u32_slice(sentinel_ids)
+            out
+        }
+        .Cpu { weights, state } => {
+            let res: Result<PrefillOutcome, InferError> = try {
+                let .Some(mmproj) = rt.mmproj else {
+                    fail InferError.Engine { detail: "mmproj is not loaded (start with --mmproj)" }
+                }
+                let cpu_embs: Vec<redquill_core.vision.VisionEmbeddings> = Vec.with_capacity(images.len())
+                for ii in 0..images.len() {
+                    let rgb = redquill_core.vision.decode_image_rgb(images[ii].raw_bytes.view_of()) catch {
+                        err => fail InferError.Engine { detail: "image decode failed: ${err.describe()}" }
+                    }
+                    let vinp = redquill_core.vision.preprocess_rgb_with_config(
+                        rgb.rgb.view_of(),
+                        rgb.width,
+                        rgb.height,
+                        mmproj.parsed.config,
+                        redquill_core.vision.DEFAULT_MAX_PIXELS,
+                    ) catch {
+                        err => fail InferError.Engine { detail: "image preprocess failed: ${err.describe()}" }
+                    }
+                    let emb = redquill_core.vision.encode_vision_cpu(mmproj, vinp) catch {
+                        err => fail InferError.Engine { detail: "CPU vision encode failed: ${err.describe()}" }
+                    }
+                    cpu_embs.push(move emb)
+                }
+                state.reset()
+                let total_len = sentinel_ids.len()
+                let last_logits: Vec<f32> = []
+                let pos: u64 = 0
+                while pos < total_len {
+                    let matched_img: Option<u64> = .None
+                    for ii in 0..images.len() {
+                        if pos >= images[ii].start_pos && pos < images[ii].start_pos + images[ii].n_tokens.to_u64() {
+                            matched_img = .Some(ii)
+                            break
+                        }
+                    }
+                    let is_last = pos + 1 == total_len
+                    let mode: redquill_core.model.ForwardMode = if is_last { .ComputeLogits } else { .PrefillOnly }
+                    let step = if matched_img is .Some(ii) {
+                        let slot = pos - images[ii].start_pos
+                        let pdim = cpu_embs[ii].proj_dim.to_u64()
+                        let slice = cpu_embs[ii].data.view_of()[slot * pdim..(slot + 1) * pdim]
+                        redquill_core.model.forward_embedding_cpu(rt.gguf, weights, slice, mode, false, mut state) catch {
+                            err => fail InferError.Engine { detail: err.describe() }
+                        }
+                    } else {
+                        redquill_core.model.forward_token(rt.gguf, weights, sentinel_ids[pos], mode, false, mut state) catch {
+                            err => fail InferError.Engine { detail: err.describe() }
+                        }
+                    }
+                    if is_last {
+                        last_logits = step.logits
+                    }
+                    pos += 1
+                }
+                let first_tok = redquill_core.sampler.sample_next_token(last_logits.view_of(), sampler, mut rng)
+                PrefillOutcome { first_tok, cached_tokens: 0 }
+            }
+            let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            let out = res?
+            rt.live_tokens = clone_u32_slice(sentinel_ids)
+            out
+        }
+        .Closed => fail InferError.Engine { detail: "server runtime is closed" }
+    }
 }
 
 priv fn ServeRuntime.prefill_with_cache(
@@ -1458,7 +1759,60 @@ priv fn parse_message_tool_calls(mc: std.json.Cursor) -> Vec<redquill_core.chat.
     out
 }
 
-priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatMessage> fails { ReqParseError } {
+priv fn starts_with_icase(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if sb.len() < pb.len() {
+        return false
+    }
+    for i in 0..pb.len() {
+        let a = sb[i]
+        let b = pb[i]
+        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_image_url_part(pc: std.json.Cursor) -> str fails { ReqParseError } {
+    let f_opt = pc.get_field("image_url") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'image_url' field: ${err.format()}" }
+    }
+    let .Some(fc) = f_opt else {
+        fail ReqParseError.Bad { message: "image_url content part missing required 'image_url' field" }
+    }
+    let fk = fc.kind() catch {
+        err => fail ReqParseError.Bad { message: "invalid 'image_url' value: ${err.format()}" }
+    }
+    let url = match fk {
+        .Str => fc.as_str() catch {
+            err => fail ReqParseError.Bad { message: "invalid 'image_url' string: ${err.format()}" }
+        }
+        .Object => {
+            let .Some(u) = cursor_opt_str(fc, "url")? else {
+                fail ReqParseError.Bad { message: "image_url object missing required string 'url'" }
+            }
+            u
+        }
+        _ => fail ReqParseError.Bad { message: "'image_url' must be an object with 'url' or a data URL string" }
+    }
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail ReqParseError.Bad { message: "image_url 'url' must not be empty" }
+    }
+    if starts_with_icase(trimmed, "http://") || starts_with_icase(trimmed, "https://") {
+        fail ReqParseError.Bad { message: "remote http:// and https:// image_url values are not supported (offline-only server); pass a data:image/...;base64,... URL" }
+    }
+    if !starts_with_icase(trimmed, "data:image/") {
+        fail ReqParseError.Bad { message: "unsupported image_url scheme; expected data:image/...;base64,..." }
+    }
+    trimmed.clone()
+}
+
+priv fn parse_messages_array(c: std.json.Cursor) -> (Vec<redquill_core.chat.ChatMessage>, Vec<str>) fails { ReqParseError } {
     let field_opt = c.get_field("messages") catch {
         err => fail ReqParseError.Bad { message: "invalid 'messages' field: ${err.format()}" }
     }
@@ -1472,6 +1826,7 @@ priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatM
         fail ReqParseError.Bad { message: "'messages' must be an array" }
     }
     let out: Vec<redquill_core.chat.ChatMessage> = []
+    let image_urls: Vec<str> = []
     let iter = mc
     while true {
         let next = iter.next_elem() catch {
@@ -1530,6 +1885,8 @@ priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatM
                     content = .Some(s)
                 }
                 .Array => {
+                    let img_parts: Vec<redquill_core.chat.ContentPart> = []
+                    let text_parts: Vec<redquill_core.chat.ContentPart> = []
                     let piter = cc
                     while true {
                         let pnext = piter.next_elem() catch {
@@ -1544,28 +1901,39 @@ priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatM
                                 let s = pc.as_str() catch {
                                     err => fail ReqParseError.Bad { message: "invalid content part string: ${err.format()}" }
                                 }
-                                parts.push(.Text { text: s })
+                                text_parts.push(.Text { text: s })
                             }
                             .Object => {
                                 let ptype = cursor_opt_str(pc, "type")? ?? "text"
                                 if ptype == "text" || ptype == "input_text" {
                                     let text = cursor_opt_str(pc, "text")? ?? ""
-                                    parts.push(.Text { text })
+                                    text_parts.push(.Text { text })
                                 } else if ptype == "tool_error" {
                                     if role != .Tool {
                                         fail ReqParseError.Bad { message: "content part type 'tool_error' is only supported for tool messages" }
                                     }
                                     let text = cursor_opt_str(pc, "text")? ?? ""
                                     is_tool_error = true
-                                    parts.push(.Text { text })
+                                    text_parts.push(.Text { text })
                                 } else if ptype == "image" || ptype == "input_image" || ptype == "image_url" {
-                                    parts.push(.Image)
+                                    if role != .User && role != .Tool {
+                                        fail ReqParseError.Bad { message: "image_url is only supported for user and tool messages, not '${role.name()}'" }
+                                    }
+                                    let url = parse_image_url_part(pc)?
+                                    image_urls.push(url)
+                                    img_parts.push(.Image)
                                 } else {
                                     fail ReqParseError.Bad { message: "unsupported content part type '$ptype'" }
                                 }
                             }
                             _ => fail ReqParseError.Bad { message: "content array part must be a string or object" }
                         }
+                    }
+                    for pi in 0..img_parts.len() {
+                        parts.push(img_parts[pi].clone())
+                    }
+                    for pi in 0..text_parts.len() {
+                        parts.push(text_parts[pi].clone())
                     }
                 }
                 _ => fail ReqParseError.Bad { message: "message 'content' must be a string, array, or null" }
@@ -1586,21 +1954,23 @@ priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatM
     if out.is_empty() {
         fail ReqParseError.Bad { message: "'messages' must not be empty" }
     }
-    out
+    (out, image_urls)
 }
 
 priv struct ChatPromptInput {
     messages: Vec<redquill_core.chat.ChatMessage>
+    image_urls: Vec<str>
     tools: Vec<redquill_core.chat.ToolDef>
     reasoning_effort: Option<redquill_core.chat.ReasoningEffort>
 }
 
 priv fn parse_chat_prompt_input(root: std.json.Cursor) -> ChatPromptInput fails { ReqParseError } {
-    let messages = parse_messages_array(root)?
+    let (messages, image_urls) = parse_messages_array(root)?
     let tools = parse_tools_array(root)?
     let reasoning_effort = parse_reasoning_effort(root)?
     ChatPromptInput {
         messages
+        image_urls
         tools
         reasoning_effort
     }
@@ -1609,6 +1979,7 @@ priv fn parse_chat_prompt_input(root: std.json.Cursor) -> ChatPromptInput fails 
 priv struct ChatRequest {
     model: str
     messages: Vec<redquill_core.chat.ChatMessage>
+    image_urls: Vec<str>
     tools: Vec<redquill_core.chat.ToolDef>
     tool_grammar: bool
     reasoning_effort: Option<redquill_core.chat.ReasoningEffort>
@@ -1659,6 +2030,7 @@ priv fn parse_chat_request(
     ChatRequest {
         model
         messages: prompt.messages
+        image_urls: prompt.image_urls
         tools: prompt.tools
         tool_grammar
         reasoning_effort: prompt.reasoning_effort
@@ -1729,19 +2101,44 @@ priv fn parse_tokenize_request(body: [u8]) -> TokenizeRequest fails { ReqParseEr
     }
 }
 
+priv fn tokenize_request_with_vision(
+    req: TokenizeRequest,
+    tok: redquill_core.tokenizer.Tokenizer,
+    patch_size: u32,
+    merge_size: u32,
+) -> Vec<u32> fails { ReqParseError } {
+    match req {
+        .Text { text, parse_special } => tok.encode(text, parse_special)
+        .Chat { prompt } => {
+            let template_ids = render_chat_prompt_tokens(
+                prompt.messages.view_of(),
+                prompt.tools.view_of(),
+                prompt.reasoning_effort,
+                tok,
+            ) catch {
+                err => fail ReqParseError.Bad { message: err.describe() }
+            }
+            let expanded = expand_multimodal_prompt(
+                template_ids.view_of(),
+                prompt.image_urls.view_of(),
+                patch_size,
+                merge_size,
+            )?
+            expanded.tokens
+        }
+    }
+}
+
 priv fn tokenize_request(
     req: TokenizeRequest,
     tok: redquill_core.tokenizer.Tokenizer,
-) -> Vec<u32> fails { redquill_core.chat.ChatError } {
-    match req {
-        .Text { text, parse_special } => tok.encode(text, parse_special)
-        .Chat { prompt } => render_chat_prompt_tokens(
-            prompt.messages.view_of(),
-            prompt.tools.view_of(),
-            prompt.reasoning_effort,
-            tok,
-        )?
-    }
+) -> Vec<u32> fails { ReqParseError } {
+    tokenize_request_with_vision(
+        req,
+        tok,
+        redquill_core.vision.DEFAULT_PATCH_SIZE,
+        redquill_core.vision.DEFAULT_MERGE_SIZE,
+    )?
 }
 
 priv fn format_tokenize_response(tokens: [u32]) -> std.bytes.Bytes {
@@ -1997,6 +2394,12 @@ priv fn send_chat_final_chunk(
     send_sse_data(fd, chunk.view_of())
 }
 
+priv fn validate_vision_enabled(image_urls: [str], has_vision: bool) fails { ReqParseError } {
+    if !image_urls.is_empty() && !has_vision {
+        fail ReqParseError.Bad { message: "image_url requires starting redquill serve with --mmproj <path>" }
+    }
+}
+
 priv fn handle_chat_completions(
     fd: std.os.Fd,
     body: [u8],
@@ -2012,7 +2415,14 @@ priv fn handle_chat_completions(
         }
     }
 
-    let prompt_ids = render_chat_prompt_tokens(
+    validate_vision_enabled(req.image_urls.view_of(), rt.has_vision()) catch {
+        ReqParseError.Bad { message } => {
+            send_error(fd, 400, "invalid_request_error", message)
+            return
+        }
+    }
+
+    let template_ids = render_chat_prompt_tokens(
         req.messages.view_of(),
         req.tools.view_of(),
         req.reasoning_effort,
@@ -2023,6 +2433,19 @@ priv fn handle_chat_completions(
             return
         }
     }
+    let (patch_size, merge_size) = rt.vision_grid_params()
+    let expanded = expand_multimodal_prompt(
+        template_ids.view_of(),
+        req.image_urls.view_of(),
+        patch_size,
+        merge_size,
+    ) catch {
+        ReqParseError.Bad { message } => {
+            send_error(fd, 400, "invalid_request_error", message)
+            return
+        }
+    }
+    let prompt_ids = expanded.tokens
     let n_prompt = prompt_ids.len()
     let max_ctx = rt.max_ctx().to_u64()
     if n_prompt == 0 {
@@ -2041,7 +2464,12 @@ priv fn handle_chat_completions(
     let rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed)
 
     let prefill_timer = std.time.Timer.start()
-    let prefill_out = rt.prefill_with_cache(prompt_ids.view_of(), req.sampler, mut rng) catch {
+    let prefill_out = rt.prefill_multimodal_with_cache(
+        prompt_ids.view_of(),
+        expanded.images.view_of(),
+        req.sampler,
+        mut rng,
+    ) catch {
         InferError.Engine { detail } => {
             send_error(fd, 500, "server_error", "prefill failed: $detail")
             return
@@ -2782,9 +3210,10 @@ priv fn handle_tokenize(
             return
         }
     }
-    let tokens = tokenize_request(req, rt.tok) catch {
-        err => {
-            send_error(fd, 400, "invalid_request_error", err.describe())
+    let (patch_size, merge_size) = rt.vision_grid_params()
+    let tokens = tokenize_request_with_vision(req, rt.tok, patch_size, merge_size) catch {
+        ReqParseError.Bad { message } => {
+            send_error(fd, 400, "invalid_request_error", message)
             return
         }
     }
@@ -2798,6 +3227,8 @@ priv fn handle_health(fd: std.os.Fd, rt: ServeRuntime) needs { std.sys.Net } {
     std.json.push_str(mut out, rt.model_name())
     out.push_str(",\"backend\":")
     std.json.push_str(mut out, rt.backend_name())
+    out.push_str(",\"vision\":")
+    out.push_str(if rt.has_vision() { "true" } else { "false" })
     out.push_byte('}')
     send_json(fd, 200, out.view_of())
 }
@@ -2808,7 +3239,9 @@ priv fn handle_models(fd: std.os.Fd, rt: ServeRuntime, started_at: u64) needs { 
     std.json.push_str(mut out, rt.model_name())
     out.push_str(",\"object\":\"model\",\"created\":")
     out.push_u64(started_at)
-    out.push_str(",\"owned_by\":\"redquill\"}]}")
+    out.push_str(",\"owned_by\":\"redquill\",\"vision\":")
+    out.push_str(if rt.has_vision() { "true" } else { "false" })
+    out.push_str("}]}")
     send_json(fd, 200, out.view_of())
 }
 
@@ -2987,10 +3420,47 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
         }
     }
 
+    let mmproj_opt: Option<redquill_core.vision.MmprojModel> = match cfg_args.mmproj_path {
+        .None => .None
+        .Some(mp) => {
+            let vmap = std.os.mmap_ro(mp) catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: mmap mmproj '$mp' failed (${err.name()}: ${err.message()})")
+                    gguf.close() catch {
+                        e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
+                    }
+                    return 1
+                }
+            }
+            let mm = redquill_core.vision.MmprojModel.from_map(move vmap) catch {
+                std.os.Errno { code } => {
+                    let e = std.os.Errno { code }
+                    std.sys.Stdio.eprintln("error: munmap mmproj '$mp' failed (${e.name()}: ${e.message()})")
+                    gguf.close() catch {
+                        e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
+                    }
+                    return 1
+                }
+                err => {
+                    std.sys.Stdio.eprintln("error: parse mmproj '$mp' failed: ${err.describe()}")
+                    gguf.close() catch {
+                        e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
+                    }
+                    return 1
+                }
+            }
+            .Some(mm)
+        }
+    }
+
     let n_vocab = gguf.parsed.config.vocab_size_unpadded.to_u64()
-    let (backend_state, draft_gguf): (BackendState, Option<redquill_core.dspark.MappedDsparkGguf>) = match cfg_args.backend {
+    let (backend_state, draft_gguf, vision_enc): (BackendState, Option<redquill_core.dspark.MappedDsparkGguf>, Option<redquill_hip_ffi.vision.HipVisionEncoder>) = match cfg_args.backend {
         .Hip { weight_mode, hsaco_path, draft_path, draft_mode } => {
             let .Some(hsaco) = load_hsaco(hsaco_path) else {
+                match move mmproj_opt {
+                    .Some(m) => m.close() catch { e => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e.name()}: ${e.message()})") }
+                    .None => {}
+                }
                 gguf.close() catch {
                     e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
                 }
@@ -3007,6 +3477,10 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                 .Ok(e) => e
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: HIP engine init failed: ${err.describe()}")
+                    match move mmproj_opt {
+                        .Some(m) => m.close() catch { e2 => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e2.name()}: ${e2.message()})") }
+                        .None => {}
+                    }
                     gguf.close() catch {
                         e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
                     }
@@ -3020,6 +3494,10 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                         err => {
                             std.sys.Stdio.eprintln("error: mmap draft '$dp' failed (${err.name()}: ${err.message()})")
                             engine.close()
+                            match move mmproj_opt {
+                                .Some(m) => m.close() catch { e2 => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e2.name()}: ${e2.message()})") }
+                                .None => {}
+                            }
                             gguf.close() catch {
                                 e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
                             }
@@ -3031,6 +3509,10 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                             let e = std.os.Errno { code }
                             std.sys.Stdio.eprintln("error: munmap draft '$dp' failed (${e.name()}: ${e.message()})")
                             engine.close()
+                            match move mmproj_opt {
+                                .Some(m) => m.close() catch { e2 => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e2.name()}: ${e2.message()})") }
+                                .None => {}
+                            }
                             gguf.close() catch {
                                 e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
                             }
@@ -3039,6 +3521,10 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                         err => {
                             std.sys.Stdio.eprintln("error: parse draft '$dp' failed: ${err.describe()}")
                             engine.close()
+                            match move mmproj_opt {
+                                .Some(m) => m.close() catch { e2 => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e2.name()}: ${e2.message()})") }
+                                .None => {}
+                            }
                             gguf.close() catch {
                                 e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
                             }
@@ -3053,6 +3539,10 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                             engine.close()
                             dg.close() catch {
                                 e2 => std.sys.Stdio.eprintln("error: munmap draft failed (${e2.name()}: ${e2.message()})")
+                            }
+                            match move mmproj_opt {
+                                .Some(m) => m.close() catch { e2 => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e2.name()}: ${e2.message()})") }
+                                .None => {}
                             }
                             gguf.close() catch {
                                 e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
@@ -3069,6 +3559,10 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                             dg.close() catch {
                                 e2 => std.sys.Stdio.eprintln("error: munmap draft failed (${e2.name()}: ${e2.message()})")
                             }
+                            match move mmproj_opt {
+                                .Some(m) => m.close() catch { e2 => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e2.name()}: ${e2.message()})") }
+                                .None => {}
+                            }
                             gguf.close() catch {
                                 e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
                             }
@@ -3077,19 +3571,42 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                     }
                 }
             }
+            let (mmproj_kept, ve_opt): (Option<redquill_core.vision.MmprojModel>, Option<redquill_hip_ffi.vision.HipVisionEncoder>) = match move mmproj_opt {
+                .None => (.None, .None)
+                .Some(mm) => {
+                    let vres = try redquill_hip_ffi.vision.HipVisionEncoder.new_on_ctx(engine.ctx_handle(), mm, weight_mode)
+                    match move vres {
+                        .Ok(v) => (.Some(mm), .Some(v))
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("error: HIP vision encoder init failed: ${err.describe()}")
+                            engine.close()
+                            match move dg_opt {
+                                .Some(dg) => dg.close() catch { e2 => std.sys.Stdio.eprintln("error: munmap draft failed (${e2.name()}: ${e2.message()})") }
+                                .None => {}
+                            }
+                            mm.close() catch { e2 => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e2.name()}: ${e2.message()})") }
+                            gguf.close() catch {
+                                e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
+                            }
+                            return 1
+                        }
+                    }
+                }
+            }
+            mmproj_opt = mmproj_kept
             let logits: Vec<f32> = Vec.filled(n_vocab, 0.0)
-            (.Hip { engine, logits, draft_mode }, dg_opt)
+            (.Hip { engine, logits, draft_mode }, dg_opt, ve_opt)
         }
         .Cpu => {
             let state = redquill_core.state.InferenceState.new(gguf.parsed.config, cfg_args.max_ctx)
-            (.Cpu { weights, state }, .None)
+            (.Cpu { weights, state }, .None, .None)
         }
     }
     let tool_vocab_opt: Option<redquill_core.tool_grammar.ToolVocabIndex> = match try redquill_core.tool_grammar.ToolVocabIndex.from_inkling2(tok) {
         .Ok(tv) => .Some(tv)
         .Err(_) => .None
     }
-    let runtime = ServeRuntime { gguf, draft_gguf, tok, tool_vocab: tool_vocab_opt, live_tokens: [], backend: backend_state }
+    let runtime = ServeRuntime { gguf, draft_gguf, mmproj: mmproj_opt, vision: vision_enc, tok, tool_vocab: tool_vocab_opt, live_tokens: [], backend: backend_state }
     let load_ms = load_timer.elapsed_ms()
 
     let listen_opts = std.sys.ListenOptions {
@@ -3110,17 +3627,18 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
     }
     let started_at = unix_timestamp_s()
 
+    let vision_tag = if runtime.has_vision() { "on" } else { "off" }
     match runtime.backend {
         .Hip { engine, draft_mode, .. } => {
             let s = engine.stats
             if engine.has_drafter() {
-                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | draft=${draft_mode.describe()} | draft_vram_mib=${mib_u64(engine.drafter_vram_bytes())} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
+                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | vision=$vision_tag | draft=${draft_mode.describe()} | draft_vram_mib=${mib_u64(engine.drafter_vram_bytes())} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
             } else {
-                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
+                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | vision=$vision_tag | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
             }
         }
         .Cpu { .. } => {
-            std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=cpu | threads=${std.tasks.Tasks.width()} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx}")
+            std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=cpu | vision=$vision_tag | threads=${std.tasks.Tasks.width()} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx}")
         }
         .Closed => {}
     }

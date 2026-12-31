@@ -2920,7 +2920,7 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--image PATH]... [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  eval-ids     <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  bench        <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  vision-check <mmproj.gguf> <image> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--oracle <embd.f32>] [--max-pixels N] [--hsaco PATH]")
     2
 }

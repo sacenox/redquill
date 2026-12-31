@@ -802,7 +802,26 @@ pub fn decode_image_rgb(bytes: [u8]) -> RgbImage fails { VisionError } {
     RgbImage { width: w, height: h, rgb }
 }
 
-pub fn decode_data_url_rgb(url: str) -> RgbImage fails { VisionError } {
+pub const IMAGE_SENTINEL_BIT: u32 = 0x8000_0000
+
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn image_slot_sentinel(image_hash: u64, slot_idx: u32) -> u32 {
+    let x = image_hash ^ (slot_idx.to_u64() * 0x9E37_79B9_7F4A_7C15 + 0x517C_C1B7_2722_0A95)
+    let y = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let z = (y ^ (y >> 27)) * 0x94D0_49BB_1331_11EB
+    ((z ^ (z >> 31)).to_u32()) | IMAGE_SENTINEL_BIT
+}
+
+pub fn decode_data_url_bytes(url: str) -> Vec<u8> fails { VisionError } {
     let raw_vec = std.bytes.of_str(url)
     let raw = raw_vec.view_of()
     if raw.len() < 18 {
@@ -843,7 +862,47 @@ pub fn decode_data_url_rgb(url: str) -> RgbImage fails { VisionError } {
     let decoded = std.enc.base64_decode_vec(cleaned.view_of(), .Standard) catch {
         std.Malformed { .. } => fail VisionError.InvalidImage { reason: "invalid base64 payload in data URL" }
     }
+    decoded
+}
+
+pub fn decode_data_url_rgb(url: str) -> RgbImage fails { VisionError } {
+    let decoded = decode_data_url_bytes(url)?
     decode_image_rgb(decoded.view_of())?
+}
+
+pub fn image_token_count_for_size(
+    w: u32,
+    h: u32,
+    patch_size: u32,
+    merge_size: u32,
+    max_pixels: u32,
+) -> u32 fails { VisionError } {
+    if w == 0 || h == 0 {
+        fail VisionError.InvalidDimensions { w, h }
+    }
+    if patch_size == 0 || merge_size == 0 {
+        fail VisionError.InvalidInput { reason: "patch_size and merge_size must be positive" }
+    }
+    let align = patch_size * merge_size
+    let (res_w, res_h) = calc_downscale_size(w, h, align, max_pixels)
+    let aligned_w = align_up_u32(res_w, align)
+    let aligned_h = align_up_u32(res_h, align)
+    (aligned_w / align) * (aligned_h / align)
+}
+
+pub fn probe_image_token_count(
+    bytes: [u8],
+    patch_size: u32,
+    merge_size: u32,
+    max_pixels: u32,
+) -> (u32, u32, u32) fails { VisionError } {
+    let hdr = image.inspect(bytes, image.Caps.default()) catch {
+        image.Error.Malformed => fail VisionError.InvalidImage { reason: "malformed image stream" }
+        image.Error.Unsupported => fail VisionError.UnsupportedImage { reason: "unsupported image encoding" }
+        image.Error.PixelLimit { w, h } => fail VisionError.ImageTooLarge { w, h }
+    }
+    let n_tok = image_token_count_for_size(hdr.w, hdr.h, patch_size, merge_size, max_pixels)?
+    (hdr.w, hdr.h, n_tok)
 }
 
 priv fn align_up_u32(v: u32, align: u32) -> u32 {
