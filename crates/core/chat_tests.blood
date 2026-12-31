@@ -498,3 +498,128 @@ test "TextStopFilter trims stop sequence across chunks" {
     acc.push_str(f.finish())
     assert acc.into_str_lossy() == "Hello "
 }
+
+test "OutputParser tracks in_thinking state and thinking token counts" {
+    let p = OutputParser.new([])
+    let deltas: Vec<OutputDelta> = []
+
+    assert !p.in_thinking()
+    assert p.thinking_token_count() == 0
+
+    assert !feed_str(mut p, ID_MESSAGE_MODEL, TOK_MESSAGE_MODEL, true, mut deltas)
+    assert !p.in_thinking()
+    assert p.thinking_token_count() == 0
+
+    assert !feed_str(mut p, ID_CONTENT_THINKING, TOK_CONTENT_THINKING, true, mut deltas)
+    assert p.in_thinking()
+    assert p.thinking_token_count() == 0
+
+    assert !feed_str(mut p, 10, "Step ", false, mut deltas)
+    assert p.in_thinking()
+    assert p.thinking_token_count() == 1
+
+    let emoji_hi: [u8; 2] = [0xF0, 0x9F]
+    let emoji_lo: [u8; 2] = [0x98, 0x80]
+    assert !p.push_token(11, emoji_hi, false, mut deltas)
+    assert !p.push_token(12, emoji_lo, false, mut deltas)
+    assert p.in_thinking()
+    assert p.thinking_token_count() == 3
+
+    assert !feed_str(mut p, ID_END_MESSAGE, TOK_END_MESSAGE, true, mut deltas)
+    assert !p.in_thinking()
+    assert p.thinking_token_count() == 3
+
+    assert !feed_str(mut p, ID_MESSAGE_MODEL, TOK_MESSAGE_MODEL, true, mut deltas)
+    assert !feed_str(mut p, ID_CONTENT_TEXT, TOK_CONTENT_TEXT, true, mut deltas)
+    assert !feed_str(mut p, 13, "Done", false, mut deltas)
+    assert !feed_str(mut p, ID_END_MESSAGE, TOK_END_MESSAGE, true, mut deltas)
+    assert feed_str(mut p, ID_EOS_END_SAMPLING, TOK_CONTENT_MODEL_END_SAMPLING, true, mut deltas)
+    assert !p.in_thinking()
+    assert p.thinking_token_count() == 3
+}
+
+test "SoftThinkingController and apply_soft_thinking_mask enforce TMLv0 soft close with and without tools" {
+    let vocab_len = ID_CONTENT_INVOKE_TOOL_JSON.to_u64() + 16
+    let disabled = SoftThinkingController.new(0, true)
+    assert disabled.next_mask(true, 999) == .None
+    assert disabled.allow_speculative(true, 999, 4)
+
+    let logits0: Vec<f32> = Vec.filled(vocab_len, 1.5)
+    assert !apply_soft_thinking_mask(.None, mut logits0.slice_mut(0, vocab_len))
+    assert logits0[0] == 1.5
+    assert logits0[ID_CONTENT_THINKING.to_u64()] == 1.5
+
+    let no_tools = SoftThinkingController.new(2, false)
+    assert no_tools.next_mask(false, 2) == .None
+    assert no_tools.next_mask(true, 1) == .None
+    assert !no_tools.thinking_capped
+    assert !no_tools.allow_speculative(true, 2, 4)
+
+    let m1 = no_tools.next_mask(true, 2)
+    assert m1 == .AllowOnly { token_id: ID_END_MESSAGE }
+    let logits1: Vec<f32> = Vec.filled(vocab_len, 2.0)
+    assert apply_soft_thinking_mask(m1, mut logits1.slice_mut(0, vocab_len))
+    assert logits1[ID_END_MESSAGE.to_u64()] == 2.0
+    assert logits1[0] == std.f32.NEG_INFINITY
+    assert logits1[ID_CONTENT_TEXT.to_u64()] == std.f32.NEG_INFINITY
+    assert logits1[ID_CONTENT_INVOKE_TOOL_JSON.to_u64()] == std.f32.NEG_INFINITY
+    no_tools.on_masked_token(m1, ID_END_MESSAGE)
+    assert no_tools.thinking_capped
+    assert !no_tools.allow_speculative(false, 2, 4)
+
+    let m2 = no_tools.next_mask(false, 2)
+    assert m2 == .AllowOnly { token_id: ID_MESSAGE_MODEL }
+    let logits2: Vec<f32> = Vec.filled(vocab_len, 3.0)
+    assert apply_soft_thinking_mask(m2, mut logits2.slice_mut(0, vocab_len))
+    assert logits2[ID_MESSAGE_MODEL.to_u64()] == 3.0
+    assert logits2[ID_END_MESSAGE.to_u64()] == std.f32.NEG_INFINITY
+    assert logits2[ID_CONTENT_TEXT.to_u64()] == std.f32.NEG_INFINITY
+    no_tools.on_masked_token(m2, ID_MESSAGE_MODEL)
+
+    let m3 = no_tools.next_mask(false, 2)
+    assert m3 == .AllowOnly { token_id: ID_CONTENT_TEXT }
+    let logits3: Vec<f32> = Vec.filled(vocab_len, 4.0)
+    assert apply_soft_thinking_mask(m3, mut logits3.slice_mut(0, vocab_len))
+    assert logits3[ID_CONTENT_TEXT.to_u64()] == 4.0
+    assert logits3[ID_CONTENT_INVOKE_TOOL_JSON.to_u64()] == std.f32.NEG_INFINITY
+    assert logits3[ID_CONTENT_THINKING.to_u64()] == std.f32.NEG_INFINITY
+    assert logits3[42] == std.f32.NEG_INFINITY
+    no_tools.on_masked_token(m3, ID_CONTENT_TEXT)
+    assert no_tools.next_mask(false, 2) == .None
+    assert no_tools.allow_speculative(false, 2, 4)
+
+    let with_tools = SoftThinkingController.new(2, true)
+    let tm1 = with_tools.next_mask(true, 2)
+    assert tm1 == .AllowOnly { token_id: ID_END_MESSAGE }
+    with_tools.on_masked_token(tm1, ID_END_MESSAGE)
+    assert with_tools.thinking_capped
+
+    let tm2 = with_tools.next_mask(false, 2)
+    assert tm2 == .AllowOnly { token_id: ID_MESSAGE_MODEL }
+    with_tools.on_masked_token(tm2, ID_MESSAGE_MODEL)
+
+    let tm3 = with_tools.next_mask(false, 2)
+    assert tm3 == .ForbidThinkingAfterModel
+    let logits4: Vec<f32> = Vec.filled(vocab_len, 5.0)
+    assert apply_soft_thinking_mask(tm3, mut logits4.slice_mut(0, vocab_len))
+    assert logits4[ID_CONTENT_THINKING.to_u64()] == std.f32.NEG_INFINITY
+    assert logits4[ID_END_MESSAGE.to_u64()] == std.f32.NEG_INFINITY
+    assert logits4[ID_EOS_END_SAMPLING.to_u64()] == std.f32.NEG_INFINITY
+    assert logits4[ID_CONTENT_TEXT.to_u64()] == 5.0
+    assert logits4[ID_CONTENT_INVOKE_TOOL_JSON.to_u64()] == 5.0
+    assert logits4[42] == 5.0
+    with_tools.on_masked_token(tm3, 42)
+    assert with_tools.next_mask(false, 2) == .None
+    assert with_tools.allow_speculative(false, 2, 4)
+
+    let budget = SoftThinkingController.new(64, true)
+    assert budget.allow_speculative(false, 0, 4)
+    assert budget.allow_speculative(true, 60, 4)
+    assert !budget.allow_speculative(true, 61, 4)
+    assert !budget.allow_speculative(true, 63, 4)
+    assert !budget.allow_speculative(true, 64, 4)
+
+    let tiny = SoftThinkingController.new(2, true)
+    assert !tiny.allow_speculative(false, 0, 4)
+    assert tiny.allow_speculative(false, 0, 2)
+}

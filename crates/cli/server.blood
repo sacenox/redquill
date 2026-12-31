@@ -956,6 +956,53 @@ priv fn ServeRuntime.decode_next_masked(
     }
 }
 
+priv fn ServeRuntime.decode_next_soft_thinking(
+    mut rt: ServeRuntime,
+    prev_tok: u32,
+    sampler: redquill_core.sampler.SamplerConfig,
+    mut rng: redquill_core.sampler.SamplerRng,
+    mask: redquill_core.chat.SoftThinkingMask,
+) -> u32 needs { std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
+    let b = std.mem.replace(mut rt.backend, .Closed)
+    match move b {
+        .Hip { engine, logits, draft_mode } => {
+            let res: Result<u32, InferError> = try {
+                let n_vocab = rt.gguf.parsed.config.vocab_size_unpadded.to_u64()
+                let _ = engine.step_logits(prev_tok, mut logits.slice_mut(0, n_vocab)) catch {
+                    err => fail InferError.Engine { detail: err.describe() }
+                }
+                let _ = redquill_core.chat.apply_soft_thinking_mask(mask, mut logits.slice_mut(0, n_vocab))
+                redquill_core.sampler.sample_next_token(logits.view_of()[0..n_vocab], sampler, mut rng)
+            }
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            res?
+        }
+        .Cpu { weights, state } => {
+            let res: Result<u32, InferError> = try {
+                let step = redquill_core.model.forward_token(rt.gguf, weights, prev_tok, .ComputeLogits, false, mut state) catch {
+                    err => fail InferError.Engine { detail: err.describe() }
+                }
+                let n_vocab = step.logits.len()
+                let _ = redquill_core.chat.apply_soft_thinking_mask(mask, mut step.logits.slice_mut(0, n_vocab))
+                redquill_core.sampler.sample_next_token(step.logits.view_of(), sampler, mut rng)
+            }
+            let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            res?
+        }
+        .Closed => fail InferError.Engine { detail: "server runtime is closed" }
+    }
+}
+
 priv fn ServeRuntime.decode_speculative(
     mut rt: ServeRuntime,
     anchor_id: u32,
@@ -1362,6 +1409,21 @@ priv fn push_f64_2(mut out: std.bytes.Bytes, v: f64) {
     out.push_u64(frac)
 }
 
+@derive(Copy)
+priv struct ThinkingTimings {
+    enabled: bool
+    tokens: u32
+    capped: bool
+}
+
+priv fn no_thinking_timings() -> ThinkingTimings {
+    ThinkingTimings {
+        enabled: false
+        tokens: 0
+        capped: false
+    }
+}
+
 priv fn push_usage_and_timings(
     mut out: std.bytes.Bytes,
     prompt_tokens: u64,
@@ -1374,6 +1436,7 @@ priv fn push_usage_and_timings(
     spec_stats: redquill_core.dspark.SpecStats,
     grammar_mask_tokens: u64,
     grammar_mask_us_per_tok: f64,
+    thinking: ThinkingTimings,
 ) {
     let total = prompt_tokens + completion_tokens
     let evaluated = if cached_tokens <= prompt_tokens { prompt_tokens - cached_tokens } else { 0 }
@@ -1425,6 +1488,12 @@ priv fn push_usage_and_timings(
         out.push_u64(grammar_mask_tokens)
         out.push_str(",\"grammar_mask_us_per_tok\":")
         push_f64_2(mut out, grammar_mask_us_per_tok)
+    }
+    if thinking.enabled || thinking.tokens > 0 || thinking.capped {
+        out.push_str(",\"thinking_tokens\":")
+        out.push_u64(thinking.tokens.to_u64())
+        out.push_str(",\"thinking_capped\":")
+        out.push_str(if thinking.capped { "true" } else { "false" })
     }
     out.push_byte('}')
 }
@@ -1984,6 +2053,7 @@ priv struct ChatRequest {
     tool_grammar: bool
     reasoning_effort: Option<redquill_core.chat.ReasoningEffort>
     max_tokens: u32
+    max_thinking_tokens: u32
     sampler: redquill_core.sampler.SamplerConfig
     stops: Vec<str>
     stream: bool
@@ -2022,6 +2092,7 @@ priv fn parse_chat_request(
         .Some(v) => v
         .None => max_tok ?? DEFAULT_CHAT_MAX_TOKENS
     }
+    let max_thinking_tokens = cursor_opt_u32(root, "max_thinking_tokens")? ?? 0
     let sampler = parse_sampler_config(root, fallback_seed)?
     let stops = parse_stop_field(root)?
     let stream = cursor_opt_bool(root, "stream", false)?
@@ -2035,6 +2106,7 @@ priv fn parse_chat_request(
         tool_grammar
         reasoning_effort: prompt.reasoning_effort
         max_tokens
+        max_thinking_tokens
         sampler
         stops
         stream
@@ -2372,6 +2444,7 @@ priv fn send_chat_final_chunk(
     spec_stats: redquill_core.dspark.SpecStats,
     grammar_mask_tokens: u64,
     grammar_mask_us_per_tok: f64,
+    thinking: ThinkingTimings,
 ) -> bool needs { std.sys.Net } {
     let chunk = std.bytes.Bytes.with_capacity(256)
     chunk.push_str("{\"id\":")
@@ -2387,7 +2460,7 @@ priv fn send_chat_final_chunk(
         push_usage_and_timings(
             mut chunk, prompt_tokens, cached_tokens, completion_tokens,
             decode_forwards, prefill_ns, decode_ns, has_spec, spec_stats,
-            grammar_mask_tokens, grammar_mask_us_per_tok,
+            grammar_mask_tokens, grammar_mask_us_per_tok, thinking,
         )
     }
     chunk.push_byte('}')
@@ -2493,6 +2566,10 @@ priv fn handle_chat_completions(
     }
 
     let parser = redquill_core.chat.OutputParser.new(req.stops)
+    let soft_thinking = redquill_core.chat.SoftThinkingController.new(
+        req.max_thinking_tokens,
+        !req.tools.is_empty(),
+    )
     let tok_buf = std.bytes.Bytes.with_capacity(32)
     let step_deltas: Vec<redquill_core.chat.OutputDelta> = []
     let acc_reasoning = std.bytes.Bytes.new()
@@ -2592,6 +2669,7 @@ priv fn handle_chat_completions(
                 .Some(tg) => tg.is_active()
                 .None => false
             }
+            let soft_mask = soft_thinking.next_mask(parser.in_thinking(), parser.thinking_token_count())
             let batch_res: Result<Vec<u32>, InferError> = if grammar_active {
                 let tg_taken = std.mem.replace(mut tool_grammar_opt, .None)
                 match move tg_taken {
@@ -2611,7 +2689,17 @@ priv fn handle_chat_completions(
                         }
                     }
                 }
-            } else if has_spec {
+            } else if !(soft_mask is .None) {
+                let next_r = try rt.decode_next_soft_thinking(fed_id, req.sampler, mut rng, soft_mask)
+                match move next_r {
+                    .Ok(id) => .Ok([id])
+                    .Err(e) => .Err(e)
+                }
+            } else if has_spec && soft_thinking.allow_speculative(
+                parser.in_thinking(),
+                parser.thinking_token_count(),
+                spec_ctrl.next_k() + 1,
+            ) {
                 try rt.decode_speculative(
                     fed_id,
                     req.sampler,
@@ -2653,6 +2741,9 @@ priv fn handle_chat_completions(
                     break
                 }
                 let tid = emitted[ei]
+                if !(soft_mask is .None) {
+                    soft_thinking.on_masked_token(soft_mask, tid)
+                }
                 decode_forwards += 1
                 tok_buf.clear()
                 let is_special = rt.append_token_bytes(tid, mut tok_buf) catch {
@@ -2718,6 +2809,11 @@ priv fn handle_chat_completions(
     step_deltas.clear()
     parser.finish(mut step_deltas)
     let decode_ns = decode_timer.elapsed_ns()
+    let thinking_timings = ThinkingTimings {
+        enabled: req.max_thinking_tokens > 0
+        tokens: parser.thinking_token_count()
+        capped: soft_thinking.thinking_capped
+    }
 
     if decode_forwards > 0 {
         rt.save_turn_checkpoint(fed_tokens.view_of())
@@ -2736,7 +2832,7 @@ priv fn handle_chat_completions(
         if !send_chat_final_chunk(
             fd, req_id, created, req.model, finish_reason, req.include_usage,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-            has_spec, spec_stats, grammar_mask_tokens, grammar_mask_us_per_tok,
+            has_spec, spec_stats, grammar_mask_tokens, grammar_mask_us_per_tok, thinking_timings,
         ) {
             return
         }
@@ -2792,6 +2888,7 @@ priv fn handle_chat_completions(
     push_usage_and_timings(
         mut out, n_prompt, cached_tokens, completion_tokens, decode_forwards,
         prefill_ns, decode_ns, has_spec, spec_stats, grammar_mask_tokens, grammar_mask_us_per_tok,
+        thinking_timings,
     )
     out.push_byte('}')
     send_json(fd, 200, out.view_of())
@@ -2833,7 +2930,7 @@ priv fn send_completion_chunk(
         push_usage_and_timings(
             mut chunk, prompt_tokens, cached_tokens, completion_tokens,
             decode_forwards, prefill_ns, decode_ns, has_spec, spec_stats,
-            0, 0.0,
+            0, 0.0, no_thinking_timings(),
         )
     }
     chunk.push_byte('}')
@@ -3150,7 +3247,7 @@ priv fn handle_completions(
     out.push_str("}]")
     push_usage_and_timings(
         mut out, n_prompt, cached_tokens, completion_tokens, decode_forwards,
-        prefill_ns, decode_ns, has_spec, spec_stats, 0, 0.0,
+        prefill_ns, decode_ns, has_spec, spec_stats, 0, 0.0, no_thinking_timings(),
     )
     out.push_byte('}')
     send_json(fd, 200, out.view_of())

@@ -821,6 +821,7 @@ pub struct OutputParser {
     priv utf8_buf: std.bytes.Bytes
     priv text_filter: TextStopFilter
     priv tool_call_count: u32
+    priv thinking_tokens: u32
     pub stopped_eos: bool
     pub stopped_user: bool
 }
@@ -834,6 +835,7 @@ pub fn OutputParser.new(move stops: Vec<str>) -> OutputParser {
         utf8_buf: std.bytes.Bytes.new()
         text_filter: TextStopFilter.new(move stops)
         tool_call_count: 0
+        thinking_tokens: 0
         stopped_eos: false
         stopped_user: false
     }
@@ -1015,6 +1017,7 @@ pub fn OutputParser.push_token(
             false
         }
         .InThinking => {
+            p.thinking_tokens += 1
             p.utf8_buf.push_bytes(token_bytes)
             let chunk = drain_utf8_prefix(mut p.utf8_buf)
             if !chunk.is_empty() {
@@ -1065,6 +1068,14 @@ pub fn OutputParser.finish(mut p: OutputParser, mut deltas: Vec<OutputDelta>) {
     p.state = .Ended
 }
 
+pub fn OutputParser.in_thinking(p: OutputParser) -> bool {
+    p.state == .InThinking
+}
+
+pub fn OutputParser.thinking_token_count(p: OutputParser) -> u32 {
+    p.thinking_tokens
+}
+
 pub fn OutputParser.has_tool_calls(p: OutputParser) -> bool {
     p.tool_call_count > 0
 }
@@ -1076,5 +1087,155 @@ pub fn OutputParser.finish_reason(p: OutputParser) -> str {
         "stop"
     } else {
         "length"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SoftThinkingMask {
+    None
+    AllowOnly { token_id: u32 }
+    ForbidThinkingAfterModel
+}
+
+@derive(Copy, Eq)
+priv enum SoftThinkingPhase {
+    Watch
+    ExpectModel
+    ExpectBody
+}
+
+@derive(Copy, Eq)
+pub struct SoftThinkingController {
+    pub max_thinking_tokens: u32
+    pub has_tools: bool
+    pub thinking_capped: bool
+    priv phase: SoftThinkingPhase
+}
+
+pub fn SoftThinkingController.new(max_thinking_tokens: u32, has_tools: bool) -> SoftThinkingController {
+    SoftThinkingController {
+        max_thinking_tokens
+        has_tools
+        thinking_capped: false
+        phase: .Watch
+    }
+}
+
+pub fn SoftThinkingController.next_mask(
+    c: SoftThinkingController,
+    in_thinking: bool,
+    thinking_tokens: u32,
+) -> SoftThinkingMask {
+    if c.max_thinking_tokens == 0 {
+        return .None
+    }
+    match c.phase {
+        .Watch => {
+            if in_thinking && thinking_tokens >= c.max_thinking_tokens {
+                .AllowOnly { token_id: ID_END_MESSAGE }
+            } else {
+                .None
+            }
+        }
+        .ExpectModel => .AllowOnly { token_id: ID_MESSAGE_MODEL }
+        .ExpectBody => {
+            if c.has_tools {
+                .ForbidThinkingAfterModel
+            } else {
+                .AllowOnly { token_id: ID_CONTENT_TEXT }
+            }
+        }
+    }
+}
+
+pub fn SoftThinkingController.on_masked_token(
+    mut c: SoftThinkingController,
+    mask: SoftThinkingMask,
+    emitted_id: u32,
+) {
+    match mask {
+        .None => {}
+        .AllowOnly { .. } => {
+            match c.phase {
+                .Watch => {
+                    if emitted_id == ID_END_MESSAGE {
+                        c.thinking_capped = true
+                        c.phase = .ExpectModel
+                    }
+                }
+                .ExpectModel => {
+                    c.phase = .ExpectBody
+                }
+                .ExpectBody => {
+                    c.phase = .Watch
+                }
+            }
+        }
+        .ForbidThinkingAfterModel => {
+            c.phase = .Watch
+        }
+    }
+}
+
+pub fn SoftThinkingController.allow_speculative(
+    c: SoftThinkingController,
+    in_thinking: bool,
+    thinking_tokens: u32,
+    max_step_tokens: u32,
+) -> bool {
+    if c.max_thinking_tokens == 0 {
+        return true
+    }
+    if !(c.phase is .Watch) {
+        return false
+    }
+    if in_thinking {
+        if thinking_tokens >= c.max_thinking_tokens {
+            return false
+        }
+        return c.max_thinking_tokens - thinking_tokens >= max_step_tokens
+    }
+    if !c.thinking_capped && max_step_tokens > 1 {
+        return c.max_thinking_tokens >= max_step_tokens - 1
+    }
+    true
+}
+
+pub fn apply_soft_thinking_mask(mask: SoftThinkingMask, mut logits: [f32]) -> bool {
+    let n = logits.len()
+    let neg_inf = std.f32.NEG_INFINITY
+    match mask {
+        .None => false
+        .AllowOnly { token_id } => {
+            let keep = token_id.to_u64()
+            if keep >= n {
+                return false
+            }
+            for i in 0..n {
+                if i != keep {
+                    logits[i] = neg_inf
+                }
+            }
+            true
+        }
+        .ForbidThinkingAfterModel => {
+            let forbid_thinking = ID_CONTENT_THINKING.to_u64()
+            let forbid_end = ID_END_MESSAGE.to_u64()
+            let forbid_eos = ID_EOS_END_SAMPLING.to_u64()
+            let masked = false
+            if forbid_thinking < n {
+                logits[forbid_thinking] = neg_inf
+                masked = true
+            }
+            if forbid_end < n {
+                logits[forbid_end] = neg_inf
+                masked = true
+            }
+            if forbid_eos < n {
+                logits[forbid_eos] = neg_inf
+                masked = true
+            }
+            masked
+        }
     }
 }

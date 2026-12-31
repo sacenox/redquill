@@ -336,3 +336,58 @@ test "parse_serve_args accepts --mmproj on hip and cpu" {
     let parsed_cpu = parse_serve_args(args_cpu)?
     assert parsed_cpu.mmproj_path == .Some("mmproj.gguf")
 }
+
+test "parse_chat_request validates max_thinking_tokens" {
+    let omitted = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let req_omitted = parse_chat_request(std.bytes.of_str(omitted).view_of(), "inkling2", 1)?
+    assert req_omitted.max_thinking_tokens == 0
+
+    let explicit_null = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":null}"
+    let req_null = parse_chat_request(std.bytes.of_str(explicit_null).view_of(), "inkling2", 1)?
+    assert req_null.max_thinking_tokens == 0
+
+    let explicit_zero = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":0}"
+    let req_zero = parse_chat_request(std.bytes.of_str(explicit_zero).view_of(), "inkling2", 1)?
+    assert req_zero.max_thinking_tokens == 0
+
+    let explicit_128 = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":128}"
+    let req_128 = parse_chat_request(std.bytes.of_str(explicit_128).view_of(), "inkling2", 1)?
+    assert req_128.max_thinking_tokens == 128
+
+    let bad_neg = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":-1}"
+    assert (try parse_chat_request(std.bytes.of_str(bad_neg).view_of(), "inkling2", 1)).is_err()
+
+    let bad_str = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":\"abc\"}"
+    assert (try parse_chat_request(std.bytes.of_str(bad_str).view_of(), "inkling2", 1)).is_err()
+
+    let bad_float = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":12.5}"
+    assert (try parse_chat_request(std.bytes.of_str(bad_float).view_of(), "inkling2", 1)).is_err()
+
+    let bad_bool = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":true}"
+    assert (try parse_chat_request(std.bytes.of_str(bad_bool).view_of(), "inkling2", 1)).is_err()
+
+    let bad_overflow = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_thinking_tokens\":4294967296}"
+    assert (try parse_chat_request(std.bytes.of_str(bad_overflow).view_of(), "inkling2", 1)).is_err()
+}
+
+test "push_usage_and_timings records thinking_tokens and thinking_capped when enabled" {
+    let spec = redquill_core.dspark.SpecStats.zero()
+
+    let out_none = std.bytes.Bytes.new()
+    push_usage_and_timings(mut out_none, 10, 0, 5, 4, 1_000_000, 2_000_000, false, spec, 0, 0.0, no_thinking_timings())
+    let s_none = out_none.into_str_lossy()
+    assert !s_none.contains("thinking_tokens")
+    assert !s_none.contains("thinking_capped")
+
+    let out_capped = std.bytes.Bytes.new()
+    let capped = ThinkingTimings { enabled: true, tokens: 64, capped: true }
+    push_usage_and_timings(mut out_capped, 10, 0, 80, 79, 1_000_000, 2_000_000, false, spec, 0, 0.0, capped)
+    let s_capped = out_capped.into_str_lossy()
+    assert s_capped.contains("\"thinking_tokens\":64,\"thinking_capped\":true")
+
+    let out_uncapped = std.bytes.Bytes.new()
+    let uncapped = ThinkingTimings { enabled: true, tokens: 12, capped: false }
+    push_usage_and_timings(mut out_uncapped, 10, 0, 20, 19, 1_000_000, 2_000_000, false, spec, 0, 0.0, uncapped)
+    let s_uncapped = out_uncapped.into_str_lossy()
+    assert s_uncapped.contains("\"thinking_tokens\":12,\"thinking_capped\":false")
+}
