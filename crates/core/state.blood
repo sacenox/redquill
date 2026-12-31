@@ -5,6 +5,7 @@ pub struct KvSlot {
     pub capacity: u64
     pub n_head_kv: u64
     pub head_dim: u64
+    pub len: u64
     pub k_cache: Vec<f16>
     pub v_cache: Vec<f16>
     pub positions: Vec<u32>
@@ -22,8 +23,98 @@ pub struct InferenceState {
     pub kv_slots: Vec<KvSlot>
     pub conv_slots: Vec<ConvSlot>
     pub pos: u32
+    pub full_kv_len: u32
+    pub key_pos: Vec<u32>
     pub max_ctx: u32
     pub sliding_window: u32
+}
+
+@derive(Copy, Eq)
+pub enum KvDropError {
+    ZeroStart
+    EmptyOrInvertedRange { start_pos: u32, end_pos: u32 }
+    EndOutOfBounds { end_pos: u32, full_kv_len: u32 }
+    OverlapsSwaWindow { end_pos: u32, last_key_pos: u32, logical_pos: u32, sliding_window: u32 }
+}
+
+pub fn KvDropError.describe(e: KvDropError) -> str {
+    match e {
+        .ZeroStart => "start_pos must be > 0 to preserve position 0"
+        .EmptyOrInvertedRange { start_pos, end_pos } => "invalid drop range [$start_pos, $end_pos): require start_pos < end_pos"
+        .EndOutOfBounds { end_pos, full_kv_len } => "end_pos $end_pos exceeds full_kv_len $full_kv_len"
+        .OverlapsSwaWindow { end_pos, last_key_pos, logical_pos, sliding_window } => "drop end_pos $end_pos (logical key_pos $last_key_pos) overlaps active $sliding_window-token SWA window ending at logical_pos $logical_pos"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct KvDropRange {
+    pub start_idx: u32
+    pub end_idx: u32
+}
+
+pub fn KvDropRange.validate(
+    start_idx: u32,
+    end_idx: u32,
+    key_pos: [u32],
+    logical_pos: u32,
+    sliding_window: u32,
+) -> KvDropRange fails { KvDropError } {
+    if start_idx == 0 {
+        fail KvDropError.ZeroStart
+    }
+    if start_idx >= end_idx {
+        fail KvDropError.EmptyOrInvertedRange { start_pos: start_idx, end_pos: end_idx }
+    }
+    let full_kv_len = key_pos.len().to_u32()
+    if end_idx > full_kv_len {
+        fail KvDropError.EndOutOfBounds { end_pos: end_idx, full_kv_len }
+    }
+    let last_key_pos = key_pos[(end_idx - 1).to_u64()]
+    if last_key_pos.to_u64() + sliding_window.to_u64() >= logical_pos.to_u64() {
+        fail KvDropError.OverlapsSwaWindow { end_pos: end_idx, last_key_pos, logical_pos, sliding_window }
+    }
+    KvDropRange { start_idx, end_idx }
+}
+
+pub fn KvDropRange.dropped(r: KvDropRange) -> u32 {
+    r.end_idx - r.start_idx
+}
+
+pub fn compact_u32_vec(mut xs: Vec<u32>, range: KvDropRange) {
+    let start = range.start_idx.to_u64()
+    let end = range.end_idx.to_u64()
+    let n = xs.len()
+    if end > n || start >= end {
+        return
+    }
+    let tail = n - end
+    for i in 0..tail {
+        xs[start + i] = xs[end + i]
+    }
+    xs.truncate(start + tail)
+}
+
+@derive(Copy, Eq)
+pub enum KvDropCheckpointAction {
+    KeepUnchanged
+    Compact
+    Invalidate
+}
+
+pub fn classify_checkpoint_on_drop(
+    cp_full_len: u32,
+    cp_logical_pos: u32,
+    range: KvDropRange,
+    last_dropped_key_pos: u32,
+    sliding_window: u32,
+) -> KvDropCheckpointAction {
+    if cp_full_len <= range.start_idx {
+        .KeepUnchanged
+    } else if cp_full_len >= range.end_idx && last_dropped_key_pos.to_u64() + sliding_window.to_u64() < cp_logical_pos.to_u64() {
+        .Compact
+    } else {
+        .Invalidate
+    }
 }
 
 pub fn physical_layer_for_slot(cfg: redquill_core.gguf.Inkling2Config, slot: u32) -> u32 {
@@ -43,6 +134,7 @@ pub fn KvSlot.new(is_swa: bool, capacity: u64, n_head_kv: u64, head_dim: u64) ->
         capacity
         n_head_kv
         head_dim
+        len: 0
         k_cache: Vec.filled(total, zero)
         v_cache: Vec.filled(total, zero)
         positions: Vec.filled(capacity, 0)
@@ -61,6 +153,56 @@ pub fn KvSlot.write(mut slot: KvSlot, pos: u32, k: [f32], v: [f32]) {
     }
     slot.positions[idx] = pos
     slot.valid[idx] = true
+    if !slot.is_swa && idx + 1 > slot.len {
+        slot.len = idx + 1
+    }
+}
+
+@overflow(wrap)
+pub fn KvSlot.write_full(mut slot: KvSlot, full_idx: u32, logical_pos: u32, k: [f32], v: [f32]) {
+    let idx = full_idx.to_u64()
+    let stride = slot.n_head_kv * slot.head_dim
+    let base = idx * stride
+    for i in 0..stride {
+        slot.k_cache[base + i] = std.f32.to_f16(k[i])
+        slot.v_cache[base + i] = std.f32.to_f16(v[i])
+    }
+    slot.positions[idx] = logical_pos
+    slot.valid[idx] = true
+    if idx + 1 > slot.len {
+        slot.len = idx + 1
+    }
+}
+
+@overflow(wrap)
+pub fn KvSlot.compact_drop(mut slot: KvSlot, range: KvDropRange) {
+    if slot.is_swa {
+        return
+    }
+    let start = range.start_idx.to_u64()
+    let end = range.end_idx.to_u64()
+    if end > slot.len || start >= end {
+        return
+    }
+    let tail = slot.len - end
+    let stride = slot.n_head_kv * slot.head_dim
+    for i in 0..tail {
+        let dst_idx = start + i
+        let src_idx = end + i
+        let dst_base = dst_idx * stride
+        let src_base = src_idx * stride
+        for j in 0..stride {
+            slot.k_cache[dst_base + j] = slot.k_cache[src_base + j]
+            slot.v_cache[dst_base + j] = slot.v_cache[src_base + j]
+        }
+        slot.positions[dst_idx] = slot.positions[src_idx]
+        slot.valid[dst_idx] = slot.valid[src_idx]
+    }
+    let new_len = start + tail
+    for i in new_len..slot.len {
+        slot.valid[i] = false
+    }
+    slot.len = new_len
 }
 
 @overflow(wrap)
@@ -73,16 +215,25 @@ pub fn KvSlot.gather_attend(
 ) {
     slot_indices.clear()
     dists.clear()
-    let start_pos: u32 = if slot.is_swa && pos_q >= window {
-        pos_q + 1 - window
-    } else {
-        0
+    if slot.is_swa {
+        let start_pos: u32 = if pos_q >= window {
+            pos_q + 1 - window
+        } else {
+            0
+        }
+        for p in start_pos..=pos_q {
+            let idx = p.to_u64() % slot.capacity
+            if slot.valid[idx] && slot.positions[idx] == p {
+                slot_indices.push(idx)
+                dists.push((pos_q - p).to_u64())
+            }
+        }
+        return
     }
-    for p in start_pos..=pos_q {
-        let idx = if slot.is_swa { p.to_u64() % slot.capacity } else { p.to_u64() }
-        if slot.valid[idx] && slot.positions[idx] == p {
+    for idx in 0..slot.len {
+        if slot.valid[idx] && slot.positions[idx] <= pos_q {
             slot_indices.push(idx)
-            dists.push((pos_q - p).to_u64())
+            dists.push((pos_q - slot.positions[idx]).to_u64())
         }
     }
 }
@@ -121,6 +272,8 @@ pub fn InferenceState.new(cfg: redquill_core.gguf.Inkling2Config, max_ctx: u32) 
         kv_slots
         conv_slots
         pos: 0
+        full_kv_len: 0
+        key_pos: Vec.with_capacity(max_ctx.to_u64())
         max_ctx
         sliding_window: cfg.sliding_window
     }
@@ -128,7 +281,10 @@ pub fn InferenceState.new(cfg: redquill_core.gguf.Inkling2Config, max_ctx: u32) 
 
 pub fn InferenceState.reset(mut s: InferenceState) {
     s.pos = 0
+    s.full_kv_len = 0
+    s.key_pos.clear()
     for i in 0..s.kv_slots.len() {
+        s.kv_slots[i].len = 0
         for j in 0..s.kv_slots[i].valid.len() {
             s.kv_slots[i].valid[j] = false
         }
@@ -147,6 +303,22 @@ pub fn InferenceState.reset(mut s: InferenceState) {
             s.conv_slots[i].ffn_post_state[j] = 0.0
         }
     }
+}
+
+pub fn InferenceState.kv_drop(
+    mut s: InferenceState,
+    start_idx: u32,
+    end_idx: u32,
+) -> KvDropRange fails { KvDropError } {
+    let range = KvDropRange.validate(start_idx, end_idx, s.key_pos.view_of(), s.pos, s.sliding_window)?
+    for i in 0..s.kv_slots.len() {
+        if !s.kv_slots[i].is_swa {
+            s.kv_slots[i].compact_drop(range)
+        }
+    }
+    compact_u32_vec(mut s.key_pos, range)
+    s.full_kv_len -= range.dropped()
+    range
 }
 
 @derive(Copy, Eq)

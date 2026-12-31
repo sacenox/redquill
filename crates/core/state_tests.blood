@@ -99,3 +99,87 @@ test "evicts oldest non-root SWA checkpoint to preserve root and latest turns" {
     assert select_checkpoint_eviction(mixed, 1024, false) == .Some(0)
     assert select_checkpoint_eviction(mixed, 1024, true) == .Some(2)
 }
+
+test "validates zero-RoPE Full-KV drop ranges against SWA window" {
+    let key_pos: Vec<u32> = Vec.with_capacity(1400)
+    for i in 0u32..1400 {
+        key_pos.push(i)
+    }
+
+    let ok = KvDropRange.validate(100, 300, key_pos.view_of(), 1400, 1024)?
+    assert ok.start_idx == 100
+    assert ok.end_idx == 300
+    assert ok.dropped() == 200
+
+    let edge_ok = KvDropRange.validate(1, 376, key_pos.view_of(), 1400, 1024)?
+    assert edge_ok.dropped() == 375
+
+    assert (try KvDropRange.validate(0, 100, key_pos.view_of(), 1400, 1024)) == .Err(.ZeroStart)
+    assert (try KvDropRange.validate(200, 200, key_pos.view_of(), 1400, 1024)) == .Err(.EmptyOrInvertedRange { start_pos: 200, end_pos: 200 })
+    assert (try KvDropRange.validate(300, 100, key_pos.view_of(), 1400, 1024)) == .Err(.EmptyOrInvertedRange { start_pos: 300, end_pos: 100 })
+    assert (try KvDropRange.validate(100, 1401, key_pos.view_of(), 1400, 1024)) == .Err(.EndOutOfBounds { end_pos: 1401, full_kv_len: 1400 })
+    assert (try KvDropRange.validate(100, 377, key_pos.view_of(), 1400, 1024)) == .Err(.OverlapsSwaWindow {
+        end_pos: 377
+        last_key_pos: 376
+        logical_pos: 1400
+        sliding_window: 1024
+    })
+
+    compact_u32_vec(mut key_pos, ok)
+    assert key_pos.len() == 1200
+    assert key_pos[99] == 99
+    assert key_pos[100] == 300
+    assert key_pos[1199] == 1399
+
+    let chained = KvDropRange.validate(100, 176, key_pos.view_of(), 1400, 1024)?
+    assert chained.dropped() == 76
+    assert (try KvDropRange.validate(100, 177, key_pos.view_of(), 1400, 1024)) == .Err(.OverlapsSwaWindow {
+        end_pos: 177
+        last_key_pos: 376
+        logical_pos: 1400
+        sliding_window: 1024
+    })
+}
+
+test "compacts Full KvSlot in place and preserves exact logical distances" {
+    let slot = KvSlot.new(false, 16, 1, 2)
+    for p in 0u32..10 {
+        let k: [f32; 2] = [p.to_f32(), (p * 10).to_f32()]
+        let v: [f32; 2] = [(p + 100).to_f32(), 0.0]
+        slot.write_full(p, p, k, v)
+    }
+    let key_pos: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let range = KvDropRange.validate(2, 5, key_pos.view_of(), 10, 4)?
+    slot.compact_drop(range)
+    assert slot.len == 7
+
+    let k10: [f32; 2] = [10.0, 100.0]
+    let v10: [f32; 2] = [110.0, 0.0]
+    slot.write_full(7, 10, k10, v10)
+    assert slot.len == 8
+
+    let idxs: Vec<u64> = []
+    let dists: Vec<u64> = []
+    slot.gather_attend(10, 4, mut idxs, mut dists)
+    assert idxs.len() == 8
+    assert dists[0] == 10
+    assert dists[1] == 9
+    assert dists[2] == 5
+    assert dists[3] == 4
+    assert dists[4] == 3
+    assert dists[5] == 2
+    assert dists[6] == 1
+    assert dists[7] == 0
+    assert std.f16.to_f32(slot.k_cache[2 * 2]) == 5.0
+    assert std.f16.to_f32(slot.k_cache[7 * 2]) == 10.0
+}
+
+test "classifies prefix checkpoints across Full-KV drop" {
+    let range = KvDropRange { start_idx: 100, end_idx: 300 }
+    assert classify_checkpoint_on_drop(50, 50, range, 299, 1024) == .KeepUnchanged
+    assert classify_checkpoint_on_drop(100, 100, range, 299, 1024) == .KeepUnchanged
+    assert classify_checkpoint_on_drop(200, 200, range, 299, 1024) == .Invalidate
+    assert classify_checkpoint_on_drop(1323, 1323, range, 299, 1024) == .Invalidate
+    assert classify_checkpoint_on_drop(1324, 1324, range, 299, 1024) == .Compact
+    assert classify_checkpoint_on_drop(1400, 1400, range, 299, 1024) == .Compact
+}

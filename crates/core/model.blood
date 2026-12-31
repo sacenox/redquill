@@ -499,7 +499,11 @@ priv fn run_layer(
     let sinks: Vec<f32> = Vec.filled(n_head, 0.0)
     redquill_core.dequant.gemv(layer.sink_proj.dtype, slice_tref(file_bytes, layer.sink_proj), d_model, x_q.view_of(), mut sinks.slice_mut(0, n_head), 1.0)
 
-    state.kv_slots[s_idx].write(pos, k_cur.view_of(), v_cur.view_of())
+    if is_swa {
+        state.kv_slots[s_idx].write(pos, k_cur.view_of(), v_cur.view_of())
+    } else {
+        state.kv_slots[s_idx].write_full(state.full_kv_len, pos, k_cur.view_of(), v_cur.view_of())
+    }
 
     let slot_indices: Vec<u64> = []
     let dists: Vec<u64> = []
@@ -683,8 +687,8 @@ pub fn forward_token(
     if token_id >= cfg.vocab_size {
         fail ModelError.TokenOutOfRange { token_id, vocab_size: cfg.vocab_size }
     }
-    if state.pos >= state.max_ctx {
-        fail ModelError.ContextFull { pos: state.pos, max_ctx: state.max_ctx }
+    if state.full_kv_len >= state.max_ctx {
+        fail ModelError.ContextFull { pos: state.full_kv_len, max_ctx: state.max_ctx }
     }
 
     let pos = state.pos
@@ -780,6 +784,8 @@ pub fn forward_token(
         )
     }
 
+    state.key_pos.push(pos)
+    state.full_kv_len += 1
     state.pos += 1
 
     if mode is .PrefillOnly {
