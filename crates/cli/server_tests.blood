@@ -29,22 +29,83 @@ test "parse_chat_request parses tool_grammar opt-out flag" {
     assert (try parse_chat_request(std.bytes.of_str(raw_bad).view_of(), "inkling2", 7)).is_err()
 }
 
+priv fn build_server_test_tokenizer() -> redquill_core.tokenizer.Tokenizer fails { redquill_core.tokenizer.TokenizerError } {
+    let tokens: Vec<str> = Vec.with_capacity(264)
+    let types: Vec<redquill_core.tokenizer.TokenType> = Vec.with_capacity(264)
+    for i in 0..256u64 {
+        let cp = redquill_core.tokenizer.byte_to_gpt2_cp(i.to_u8())
+        tokens.push(std.text.from_scalar(cp))
+        types.push(.Normal)
+    }
+    tokens.push(redquill_core.chat.TOK_END_MESSAGE.clone())
+    types.push(.Control)
+    tokens.push(redquill_core.chat.TOK_MESSAGE_SYSTEM.clone())
+    types.push(.Control)
+    tokens.push(redquill_core.chat.TOK_CONTENT_THINKING.clone())
+    types.push(.Control)
+    tokens.push(redquill_core.chat.TOK_MESSAGE_MODEL.clone())
+    types.push(.Control)
+    tokens.push(redquill_core.chat.TOK_CONTENT_TEXT.clone())
+    types.push(.Control)
+    tokens.push(redquill_core.chat.TOK_CONTENT_TOOL_ERROR.clone())
+    types.push(.Control)
+    tokens.push(redquill_core.chat.TOK_CONTENT_INVOKE_TOOL_JSON.clone())
+    types.push(.Control)
+    tokens.push(redquill_core.chat.TOK_CONTENT_MODEL_END_SAMPLING.clone())
+    types.push(.Control)
+    redquill_core.tokenizer.Tokenizer.from_parts(.Gpt4o, move tokens, move types, [])?
+}
+
+priv fn assert_u32_eq(actual: [u32], expected: [u32]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
 test "parse_tokenize_request and response formatting" {
+    let tok = build_server_test_tokenizer()?
+
     let req1 = parse_tokenize_request(std.bytes.of_str("{\"text\":\"Hello\"}").view_of())?
-    assert req1.text == "Hello"
-    assert !req1.parse_special
+    match req1 {
+        .Text { text, parse_special } => {
+            assert text == "Hello"
+            assert !parse_special
+        }
+        .Chat { .. } => assert false
+    }
+    let ids1 = tokenize_request(req1, tok)?
+    assert_u32_eq(ids1.view_of(), tok.encode("Hello", false).view_of())
 
     let req2 = parse_tokenize_request(std.bytes.of_str("{\"text\":\"<|end_message|>\",\"parse_special\":true}").view_of())?
-    assert req2.text == "<|end_message|>"
-    assert req2.parse_special
+    match req2 {
+        .Text { text, parse_special } => {
+            assert text == "<|end_message|>"
+            assert parse_special
+        }
+        .Chat { .. } => assert false
+    }
+    let ids2 = tokenize_request(req2, tok)?
+    assert_u32_eq(ids2.view_of(), tok.encode("<|end_message|>", true).view_of())
 
-    let req3 = parse_tokenize_request(std.bytes.of_str("{\"text\":\"\",\"parse_special\":null}").view_of())?
-    assert req3.text == ""
-    assert !req3.parse_special
+    let req3 = parse_tokenize_request(std.bytes.of_str("{\"text\":\"\",\"parse_special\":null,\"messages\":null}").view_of())?
+    match req3 {
+        .Text { text, parse_special } => {
+            assert text == ""
+            assert !parse_special
+        }
+        .Chat { .. } => assert false
+    }
 
     assert (try parse_tokenize_request(std.bytes.of_str("{}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"text\":null,\"messages\":null}").view_of())).is_err()
     assert (try parse_tokenize_request(std.bytes.of_str("{\"text\":123}").view_of())).is_err()
     assert (try parse_tokenize_request(std.bytes.of_str("{\"text\":\"a\",\"parse_special\":\"no\"}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"text\":\"a\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"messages\":[]}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"messages\":\"bad\"}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"messages\":[{\"role\":\"bogus\",\"content\":\"hi\"}]}").view_of())).is_err()
+    assert (try parse_tokenize_request(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":2.0}").view_of())).is_err()
     assert (try parse_tokenize_request(std.bytes.of_str("{\"text\":\"a\"} trailing").view_of())).is_err()
     assert (try parse_tokenize_request(std.bytes.of_str("").view_of())).is_err()
 
@@ -54,6 +115,77 @@ test "parse_tokenize_request and response formatting" {
     assert format_tokenize_response(one_tok).into_str_lossy() == "{\"count\":1,\"tokens\":[32269]}"
     let multi_toks: [u32; 3] = [10, 20, 30]
     assert format_tokenize_response(multi_toks).into_str_lossy() == "{\"count\":3,\"tokens\":[10,20,30]}"
+}
+
+test "tokenize_request with chat messages matches render_prompt_tokens token-for-token" {
+    let tok = build_server_test_tokenizer()?
+    let raw = "{\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"Inspect main.blood\"},{\"role\":\"assistant\",\"reasoning_content\":\"Read the file first.\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"main.blood\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"fn main() {}\"},{\"role\":\"user\",\"content\":\"Summarize it\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}],\"reasoning_effort\":0.7}"
+    let body = std.bytes.of_str(raw)
+
+    let tok_req = parse_tokenize_request(body.view_of())?
+    let actual = tokenize_request(tok_req, tok)?
+
+    let chat_req = parse_chat_request(body.view_of(), "inkling2", 1)?
+    let expected = redquill_core.chat.render_prompt_tokens(
+        chat_req.messages.view_of(),
+        chat_req.tools.view_of(),
+        redquill_core.chat.RenderOptions {
+            reasoning_effort: chat_req.reasoning_effort
+            emit_effort: true
+        },
+        tok,
+    )?
+
+    assert actual.len() > 0
+    assert_u32_eq(actual.view_of(), expected.view_of())
+
+    let resp = format_tokenize_response(actual.view_of()).into_str_lossy()
+    assert resp.starts_with("{\"count\":${actual.len()},\"tokens\":[")
+}
+
+test "clearing earlier reasoning_content produces an exact single-span deletion" {
+    let tok = build_server_test_tokenizer()?
+    let raw_before = "{\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"Check status\"},{\"role\":\"assistant\",\"reasoning_content\":\"Need to inspect git status before answering.\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"git status\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"clean\"},{\"role\":\"assistant\",\"reasoning_content\":\"Tree is clean.\",\"content\":\"The repository is clean.\"},{\"role\":\"user\",\"content\":\"Great, next step?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}}}}}],\"reasoning_effort\":0.7}"
+    let raw_after = "{\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful.\"},{\"role\":\"user\",\"content\":\"Check status\"},{\"role\":\"assistant\",\"reasoning_content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"git status\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"clean\"},{\"role\":\"assistant\",\"reasoning_content\":\"Tree is clean.\",\"content\":\"The repository is clean.\"},{\"role\":\"user\",\"content\":\"Great, next step?\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run command\",\"parameters\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}}}}}],\"reasoning_effort\":0.7}"
+
+    let req_before = parse_tokenize_request(std.bytes.of_str(raw_before).view_of())?
+    let req_after = parse_tokenize_request(std.bytes.of_str(raw_after).view_of())?
+    let before = tokenize_request(req_before, tok)?
+    let after = tokenize_request(req_after, tok)?
+
+    assert after.len() < before.len()
+
+    let prefix: u64 = 0
+    while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while suffix < (before.len() - prefix)
+        && suffix < (after.len() - prefix)
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1
+    }
+
+    assert prefix + suffix == after.len()
+    let end_pos = before.len() - suffix
+    assert end_pos > prefix
+
+    let has_thinking = false
+    for i in prefix..end_pos {
+        if before[i] == redquill_core.chat.ID_CONTENT_THINKING {
+            has_thinking = true
+        }
+    }
+    assert has_thinking
+
+    let compacted = clone_u32_slice(before.view_of())
+    let range = redquill_core.state.KvDropRange {
+        start_idx: prefix.to_u32()
+        end_idx: end_pos.to_u32()
+    }
+    redquill_core.state.compact_u32_vec(mut compacted, range)
+    assert_u32_eq(compacted.view_of(), after.view_of())
 }
 
 test "format_kv_reset_response matches wire contract" {

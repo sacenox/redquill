@@ -240,13 +240,17 @@ priv fn ServeRuntime.encode(rt: ServeRuntime, text: str, parse_special: bool) ->
     rt.tok.encode(text, parse_special)
 }
 
-priv fn ServeRuntime.render_chat_tokens(
-    rt: ServeRuntime,
+priv fn render_chat_prompt_tokens(
     messages: [redquill_core.chat.ChatMessage],
     tools: [redquill_core.chat.ToolDef],
-    options: redquill_core.chat.RenderOptions,
+    reasoning_effort: Option<redquill_core.chat.ReasoningEffort>,
+    tok: redquill_core.tokenizer.Tokenizer,
 ) -> Vec<u32> fails { redquill_core.chat.ChatError } {
-    redquill_core.chat.render_prompt_tokens(messages, tools, options, rt.tok)?
+    let render_opts = redquill_core.chat.RenderOptions {
+        reasoning_effort: reasoning_effort.clone()
+        emit_effort: true
+    }
+    redquill_core.chat.render_prompt_tokens(messages, tools, render_opts, tok)?
 }
 
 priv fn ServeRuntime.append_token_bytes(
@@ -1585,6 +1589,23 @@ priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatM
     out
 }
 
+priv struct ChatPromptInput {
+    messages: Vec<redquill_core.chat.ChatMessage>
+    tools: Vec<redquill_core.chat.ToolDef>
+    reasoning_effort: Option<redquill_core.chat.ReasoningEffort>
+}
+
+priv fn parse_chat_prompt_input(root: std.json.Cursor) -> ChatPromptInput fails { ReqParseError } {
+    let messages = parse_messages_array(root)?
+    let tools = parse_tools_array(root)?
+    let reasoning_effort = parse_reasoning_effort(root)?
+    ChatPromptInput {
+        messages
+        tools
+        reasoning_effort
+    }
+}
+
 priv struct ChatRequest {
     model: str
     messages: Vec<redquill_core.chat.ChatMessage>
@@ -1622,10 +1643,8 @@ priv fn parse_chat_request(
     }
 
     let model = cursor_opt_str(root, "model")? ?? default_model.clone()
-    let messages = parse_messages_array(root)?
-    let tools = parse_tools_array(root)?
+    let prompt = parse_chat_prompt_input(root)?
     let tool_grammar = cursor_opt_bool(root, "tool_grammar", true)?
-    let reasoning_effort = parse_reasoning_effort(root)?
     let max_comp = cursor_opt_u32(root, "max_completion_tokens")?
     let max_tok = cursor_opt_u32(root, "max_tokens")?
     let max_tokens = match max_comp {
@@ -1639,10 +1658,10 @@ priv fn parse_chat_request(
 
     ChatRequest {
         model
-        messages
-        tools
+        messages: prompt.messages
+        tools: prompt.tools
         tool_grammar
-        reasoning_effort
+        reasoning_effort: prompt.reasoning_effort
         max_tokens
         sampler
         stops
@@ -1651,9 +1670,14 @@ priv fn parse_chat_request(
     }
 }
 
-priv struct TokenizeRequest {
-    text: str
-    parse_special: bool
+priv enum TokenizeRequest {
+    Text {
+        text: str
+        parse_special: bool
+    }
+    Chat {
+        prompt: ChatPromptInput
+    }
 }
 
 priv fn parse_tokenize_request(body: [u8]) -> TokenizeRequest fails { ReqParseError } {
@@ -1674,13 +1698,49 @@ priv fn parse_tokenize_request(body: [u8]) -> TokenizeRequest fails { ReqParseEr
     if !check_end.at_end() {
         fail ReqParseError.Bad { message: "trailing garbage after JSON object" }
     }
-    let .Some(text) = cursor_opt_str(root, "text")? else {
-        fail ReqParseError.Bad { message: "missing required string 'text' field" }
+    let text_opt = cursor_opt_str(root, "text")?
+    let msgs_field = root.get_field("messages") catch {
+        err => fail ReqParseError.Bad { message: "invalid 'messages' field: ${err.format()}" }
     }
-    let parse_special = cursor_opt_bool(root, "parse_special", false)?
-    TokenizeRequest {
-        text
-        parse_special
+    let has_messages = match msgs_field {
+        .None => false
+        .Some(mc) => {
+            let mk = mc.kind() catch {
+                err => fail ReqParseError.Bad { message: "invalid 'messages' field: ${err.format()}" }
+            }
+            !(mk is .Null)
+        }
+    }
+    match text_opt {
+        .Some(text) => {
+            if has_messages {
+                fail ReqParseError.Bad { message: "cannot specify both 'text' and 'messages' fields" }
+            }
+            let parse_special = cursor_opt_bool(root, "parse_special", false)?
+            .Text { text, parse_special }
+        }
+        .None => {
+            if !has_messages {
+                fail ReqParseError.Bad { message: "missing required 'text' string or 'messages' array" }
+            }
+            let prompt = parse_chat_prompt_input(root)?
+            .Chat { prompt }
+        }
+    }
+}
+
+priv fn tokenize_request(
+    req: TokenizeRequest,
+    tok: redquill_core.tokenizer.Tokenizer,
+) -> Vec<u32> fails { redquill_core.chat.ChatError } {
+    match req {
+        .Text { text, parse_special } => tok.encode(text, parse_special)
+        .Chat { prompt } => render_chat_prompt_tokens(
+            prompt.messages.view_of(),
+            prompt.tools.view_of(),
+            prompt.reasoning_effort,
+            tok,
+        )?
     }
 }
 
@@ -1952,11 +2012,12 @@ priv fn handle_chat_completions(
         }
     }
 
-    let render_opts = redquill_core.chat.RenderOptions {
-        reasoning_effort: req.reasoning_effort
-        emit_effort: true
-    }
-    let prompt_ids = rt.render_chat_tokens(req.messages.view_of(), req.tools.view_of(), render_opts) catch {
+    let prompt_ids = render_chat_prompt_tokens(
+        req.messages.view_of(),
+        req.tools.view_of(),
+        req.reasoning_effort,
+        rt.tok,
+    ) catch {
         err => {
             send_error(fd, 400, "invalid_request_error", err.describe())
             return
@@ -2721,7 +2782,12 @@ priv fn handle_tokenize(
             return
         }
     }
-    let tokens = rt.encode(req.text, req.parse_special)
+    let tokens = tokenize_request(req, rt.tok) catch {
+        err => {
+            send_error(fd, 400, "invalid_request_error", err.describe())
+            return
+        }
+    }
     let out = format_tokenize_response(tokens.view_of())
     send_json(fd, 200, out.view_of())
 }
