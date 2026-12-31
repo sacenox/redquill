@@ -51,6 +51,7 @@ Package {
             "rq_hip_launch_rmsnorm_weighted_batch"
             "rq_hip_launch_attn_res_mix_batch"
             "rq_hip_launch_loop_ctrl_batch"
+            "rq_hip_launch_gemm_q8_0_qkvgr_batch"
             "rq_hip_launch_gemm_batch"
             "rq_hip_launch_qk_conv_clip_vnorm_kv_store_batch"
             "rq_hip_launch_relbias_sink_attn_gate_batch"
