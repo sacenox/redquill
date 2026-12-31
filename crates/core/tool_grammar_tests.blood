@@ -1,0 +1,300 @@
+namespace redquill_core.tool_grammar
+
+priv const TEST_ID_THINK: u32 = 256
+priv const TEST_ID_TEXT: u32 = 257
+priv const TEST_ID_TRIGGER: u32 = 258
+priv const TEST_ID_END: u32 = 259
+
+priv fn make_byte_tokenizer() -> redquill_core.tokenizer.Tokenizer fails { redquill_core.tokenizer.TokenizerError } {
+    let tokens: Vec<str> = Vec.with_capacity(260)
+    let types: Vec<redquill_core.tokenizer.TokenType> = Vec.with_capacity(260)
+    for i in 0..256u64 {
+        let b = std.bytes.Bytes.with_capacity(4)
+        let _ = b.push_scalar(redquill_core.tokenizer.byte_to_gpt2_cp(i.to_u8()))
+        tokens.push(b.into_str_lossy())
+        types.push(.Normal)
+    }
+    tokens.push("<|content_thinking|>")
+    types.push(.Control)
+    tokens.push("<|content_text|>")
+    types.push(.Control)
+    tokens.push("<|content_invoke_tool_json|>")
+    types.push(.Control)
+    tokens.push("<|end_message|>")
+    types.push(.Control)
+    let merges: [str; 0] = []
+    redquill_core.tokenizer.Tokenizer.from_parts(.Gpt4o, move tokens, move types, merges)?
+}
+
+priv fn make_read_and_add_tools() -> Vec<redquill_core.chat.ToolDef> {
+    [
+        redquill_core.chat.ToolDef {
+            kind: "function"
+            name: "read"
+            description: "Read a file"
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
+        },
+        redquill_core.chat.ToolDef {
+            kind: "function"
+            name: "add"
+            description: "Add two numbers"
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}"
+        },
+    ]
+}
+
+test "tool grammar stays inactive during thinking and text, constrains after trigger, and deactivates on end" {
+    let tok = make_byte_tokenizer()?
+    let vocab = ToolVocabIndex.from_tokenizer(tok, TEST_ID_TRIGGER, TEST_ID_END)?
+    let tools = make_read_and_add_tools()
+    let g = ToolCallGrammar.new(vocab, tools.view_of())?
+
+    assert !g.is_active()
+    let think_ids = tok.encode("Let me check a.py first!", false)
+    assert g.on_emitted_token(vocab, TEST_ID_THINK)
+    assert !g.is_active()
+    for i in 0..think_ids.len() {
+        assert g.on_emitted_token(vocab, think_ids[i])
+        assert !g.is_active()
+    }
+    assert g.on_emitted_token(vocab, TEST_ID_END)
+    assert !g.is_active()
+    assert g.on_emitted_token(vocab, TEST_ID_TEXT)
+    assert !g.is_active()
+    assert g.mask_calls == 0
+
+    assert g.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    assert g.is_active()
+    let brace_id = tok.encode("{", false)[0]
+    let bad_id = tok.encode("x", false)[0]
+    assert g.is_token_allowed(vocab, brace_id)
+    assert !g.is_token_allowed(vocab, bad_id)
+    assert !g.is_token_allowed(vocab, TEST_ID_END)
+    assert !g.is_token_allowed(vocab, TEST_ID_THINK)
+
+    let valid_ids = tok.encode("{\"name\":\"read\",\"args\":{\"path\":\"a.py\"}}", false)
+    let logits: Vec<f32> = Vec.filled(260, 1.0)
+    for i in 0..valid_ids.len() {
+        for j in 0..260u64 {
+            logits[j] = 1.0
+        }
+        assert g.apply_mask(vocab, mut logits.slice_mut(0, 260))
+        let tid = valid_ids[i]
+        assert logits[tid.to_u64()] == 1.0
+        assert logits[TEST_ID_THINK.to_u64()] == std.f32.NEG_INFINITY
+        assert g.on_emitted_token(vocab, tid)
+        assert g.is_active()
+    }
+
+    assert g.is_token_allowed(vocab, TEST_ID_END)
+    assert g.on_emitted_token(vocab, TEST_ID_END)
+    assert !g.is_active()
+    assert g.mask_calls == valid_ids.len()
+
+    let after_ids = tok.encode("not json at all", false)
+    for i in 0..after_ids.len() {
+        assert g.on_emitted_token(vocab, after_ids[i])
+        assert !g.is_active()
+    }
+
+    assert g.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    assert g.is_active()
+    let second_ids = tok.encode("{\"name\":\"add\",\"args\":{\"a\":2,\"b\":-3}}", false)
+    for i in 0..second_ids.len() {
+        assert g.is_token_allowed(vocab, second_ids[i])
+        assert g.on_emitted_token(vocab, second_ids[i])
+    }
+    assert g.is_token_allowed(vocab, TEST_ID_END)
+    assert g.on_emitted_token(vocab, TEST_ID_END)
+    assert !g.is_active()
+}
+
+test "tool grammar rejects undeclared tool names, invalid arg types, and malformed json" {
+    let tok = make_byte_tokenizer()?
+    let vocab = ToolVocabIndex.from_tokenizer(tok, TEST_ID_TRIGGER, TEST_ID_END)?
+    let tools = make_read_and_add_tools()
+    let g = ToolCallGrammar.new(vocab, tools.view_of())?
+
+    assert g.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let prefix_ids = tok.encode("{\"name\":\"", false)
+    for i in 0..prefix_ids.len() {
+        assert g.is_token_allowed(vocab, prefix_ids[i])
+        assert g.on_emitted_token(vocab, prefix_ids[i])
+    }
+
+    let r_id = tok.encode("r", false)[0]
+    let a_id = tok.encode("a", false)[0]
+    let z_id = tok.encode("z", false)[0]
+    assert g.is_token_allowed(vocab, r_id)
+    assert g.is_token_allowed(vocab, a_id)
+    assert !g.is_token_allowed(vocab, z_id)
+
+    let bad_type_ids = tok.encode("read\",\"args\":{\"path\":123}}", false)
+    let rejected = false
+    for i in 0..bad_type_ids.len() {
+        if !g.is_token_allowed(vocab, bad_type_ids[i]) {
+            rejected = true
+            break
+        }
+        assert g.on_emitted_token(vocab, bad_type_ids[i])
+    }
+    assert rejected
+
+    let g2 = ToolCallGrammar.new(vocab, tools.view_of())?
+    assert g2.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let missing_req = tok.encode("{\"name\":\"read\",\"args\":{}}", false)
+    let rejected_req = false
+    for i in 0..missing_req.len() {
+        if !g2.is_token_allowed(vocab, missing_req[i]) {
+            rejected_req = true
+            break
+        }
+        assert g2.on_emitted_token(vocab, missing_req[i])
+    }
+    assert rejected_req
+
+    let g3 = ToolCallGrammar.new(vocab, tools.view_of())?
+    assert g3.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let extra_top_key = tok.encode("{\"name\":\"read\",\"extra\":1,\"args\":{\"path\":\"a.py\"}}", false)
+    let rejected_extra = false
+    for i in 0..extra_top_key.len() {
+        if !g3.is_token_allowed(vocab, extra_top_key[i]) {
+            rejected_extra = true
+            break
+        }
+        assert g3.on_emitted_token(vocab, extra_top_key[i])
+    }
+    assert rejected_extra
+}
+
+test "tool grammar handles multi-byte BPE tokens, escapes, and open object schemas" {
+    let tokens: Vec<str> = Vec.with_capacity(268)
+    let types: Vec<redquill_core.tokenizer.TokenType> = Vec.with_capacity(268)
+    for i in 0..256u64 {
+        let b = std.bytes.Bytes.with_capacity(4)
+        let _ = b.push_scalar(redquill_core.tokenizer.byte_to_gpt2_cp(i.to_u8()))
+        tokens.push(b.into_str_lossy())
+        types.push(.Normal)
+    }
+    let multi: [str; 8] = [
+        "{\"name\":\"",
+        "read\",\"args\":{\"path\":\"",
+        "a.py\"}}",
+        "a.py\",",
+        "bad\":\"x\"}}",
+        "\\n",
+        "}\n",
+        "x\"}}",
+    ]
+    for i in 0..multi.len() {
+        let b = std.bytes.Bytes.new()
+        let raw = std.bytes.of_str(multi[i])
+        for j in 0..raw.len() {
+            let _ = b.push_scalar(redquill_core.tokenizer.byte_to_gpt2_cp(raw.view_of()[j]))
+        }
+        tokens.push(b.into_str_lossy())
+        types.push(.Normal)
+    }
+    tokens.push("<|content_invoke_tool_json|>")
+    types.push(.Control)
+    tokens.push("<|end_message|>")
+    types.push(.Control)
+    let merges: [str; 0] = []
+    let tok = redquill_core.tokenizer.Tokenizer.from_parts(.Gpt4o, move tokens, move types, merges)?
+    let trig: u32 = 264
+    let end_id: u32 = 265
+    let vocab = ToolVocabIndex.from_tokenizer(tok, trig, end_id)?
+    let tools = make_read_and_add_tools()
+    let g = ToolCallGrammar.new(vocab, tools.view_of())?
+
+    assert g.on_emitted_token(vocab, trig)
+    let logits: Vec<f32> = Vec.filled(266, 1.0)
+    assert g.apply_mask(vocab, mut logits.slice_mut(0, 266))
+    assert logits[256] == 1.0
+    assert logits[260] == std.f32.NEG_INFINITY
+    assert g.on_emitted_token(vocab, 256)
+
+    for j in 0..266u64 {
+        logits[j] = 1.0
+    }
+    assert g.apply_mask(vocab, mut logits.slice_mut(0, 266))
+    assert logits[257] == 1.0
+    assert logits[260] == std.f32.NEG_INFINITY
+    assert g.on_emitted_token(vocab, 257)
+
+    for j in 0..266u64 {
+        logits[j] = 1.0
+    }
+    assert g.apply_mask(vocab, mut logits.slice_mut(0, 266))
+    assert logits[261] == 1.0
+    assert logits[258] == 1.0
+    assert logits[259] == std.f32.NEG_INFINITY
+    assert g.on_emitted_token(vocab, 261)
+
+    for j in 0..266u64 {
+        logits[j] = 1.0
+    }
+    assert g.apply_mask(vocab, mut logits.slice_mut(0, 266))
+    assert logits[258] == 1.0
+    assert g.on_emitted_token(vocab, 258)
+
+    for j in 0..266u64 {
+        logits[j] = 1.0
+    }
+    assert g.apply_mask(vocab, mut logits.slice_mut(0, 266))
+    assert logits[end_id.to_u64()] == 1.0
+    assert g.on_emitted_token(vocab, end_id)
+    assert !g.is_active()
+}
+
+test "apply_bitmask_to_logits masks disallowed indices and preserves allowed ones" {
+    let logits: Vec<f32> = Vec.filled(70, 2.5)
+    let mask: [u32; 3] = [0xFFFF_FFFF, 0x0000_0005, 0x0000_0010]
+    apply_bitmask_to_logits(mut logits.slice_mut(0, 70), mask)
+    for i in 0..32u64 {
+        assert logits[i] == 2.5
+    }
+    assert logits[32] == 2.5
+    assert logits[33] == std.f32.NEG_INFINITY
+    assert logits[34] == 2.5
+    assert logits[35] == std.f32.NEG_INFINITY
+    assert logits[67] == std.f32.NEG_INFINITY
+    assert logits[68] == 2.5
+    assert logits[69] == std.f32.NEG_INFINITY
+}
+
+test "tool grammar supports open args schemas, nested json values, unicode escapes, and args-first order" {
+    let tok = make_byte_tokenizer()?
+    let vocab = ToolVocabIndex.from_tokenizer(tok, TEST_ID_TRIGGER, TEST_ID_END)?
+    let tools: Vec<redquill_core.chat.ToolDef> = [
+        redquill_core.chat.ToolDef {
+            kind: "function"
+            name: "search"
+            description: "Search"
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}"
+        },
+    ]
+    let g = ToolCallGrammar.new(vocab, tools.view_of())?
+    assert g.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let nested = "{\"name\":\"search\",\"args\":{\"query\":\"hi\\u0020\\n\",\"extra\":[1,2.5e-2,true,false,null,{\"k\":\"v\"}]}}"
+    let ids = tok.encode(nested, false)
+    for i in 0..ids.len() {
+        assert g.is_token_allowed(vocab, ids[i])
+        assert g.on_emitted_token(vocab, ids[i])
+    }
+    assert g.is_token_allowed(vocab, TEST_ID_END)
+    assert g.on_emitted_token(vocab, TEST_ID_END)
+    assert !g.is_active()
+
+    assert g.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let args_first = "{\"args\":{\"query\":\"ok\"},\"name\":\"search\"}"
+    let af_ids = tok.encode(args_first, false)
+    for i in 0..af_ids.len() {
+        assert g.is_token_allowed(vocab, af_ids[i])
+        assert g.on_emitted_token(vocab, af_ids[i])
+    }
+    assert g.is_token_allowed(vocab, TEST_ID_END)
+    assert g.on_emitted_token(vocab, TEST_ID_END)
+    assert !g.is_active()
+}
+

@@ -1,0 +1,1739 @@
+namespace redquill_core.tool_grammar
+
+priv const MAX_DEPTH: u64 = 32
+priv const MAX_TRACKED_PROPS: u64 = 64
+
+priv const TY_STRING: u8 = 1
+priv const TY_INT: u8 = 2
+priv const TY_NUM: u8 = 4
+priv const TY_BOOL: u8 = 8
+priv const TY_NULL: u8 = 16
+priv const TY_ARRAY: u8 = 32
+priv const TY_OBJECT: u8 = 64
+priv const TY_ANY: u8 = 127
+
+priv const STR_CLEAN: u8 = 0
+priv const STR_ESC: u8 = 1
+priv const STR_U0: u8 = 2
+priv const STR_U1: u8 = 3
+priv const STR_U2: u8 = 4
+priv const STR_U3: u8 = 5
+priv const STR_UTF8_1: u8 = 6
+priv const STR_UTF8_2_E0: u8 = 7
+priv const STR_UTF8_2_ED: u8 = 8
+priv const STR_UTF8_2_ANY: u8 = 9
+priv const STR_UTF8_3_F0: u8 = 10
+priv const STR_UTF8_3_F4: u8 = 11
+priv const STR_UTF8_3_ANY: u8 = 12
+
+priv const NUM_MINUS: u8 = 0
+priv const NUM_ZERO: u8 = 1
+priv const NUM_INT: u8 = 2
+priv const NUM_DOT: u8 = 3
+priv const NUM_FRAC: u8 = 4
+priv const NUM_EXP: u8 = 5
+priv const NUM_EXP_SIGN: u8 = 6
+priv const NUM_EXP_DIG: u8 = 7
+
+priv const KW_TRUE: u8 = 0
+priv const KW_FALSE: u8 = 1
+priv const KW_NULL: u8 = 2
+
+priv const LIT_ROOT_KEY: u8 = 0
+priv const LIT_TOOL_NAME: u8 = 1
+priv const LIT_ARGS_KEY: u8 = 2
+
+priv const CONT_ROOT_OBJ: u8 = 0
+priv const CONT_ARGS_OBJ: u8 = 1
+priv const CONT_OBJ: u8 = 2
+priv const CONT_ARR: u8 = 3
+
+priv const ROOT_FIELD_NONE: u8 = 0
+priv const ROOT_FIELD_NAME: u8 = 1
+priv const ROOT_FIELD_ARGS: u8 = 2
+
+@derive(Copy, Eq)
+priv enum Phase {
+    ExpectVal
+    ObjStart
+    ObjColon
+    ObjCommaOrEnd
+    ObjNextKey
+    ArrStart
+    ArrCommaOrEnd
+    StrFree
+    StrLit
+    Num
+    Kw
+    Done
+}
+
+pub enum ToolGrammarError {
+    InvalidBounds { trigger_id: u32, end_id: u32, vocab_size: u64 }
+    EmptyTools
+    Tokenizer { err: redquill_core.tokenizer.TokenizerError }
+}
+
+pub fn ToolGrammarError.describe(e: ToolGrammarError) -> str {
+    match e {
+        .InvalidBounds { trigger_id, end_id, vocab_size } => "invalid tool grammar bounds trigger=$trigger_id end=$end_id for vocab_size=$vocab_size"
+        .EmptyTools => "cannot build tool call grammar for empty tool list"
+        .Tokenizer { err } => "tokenizer error while indexing grammar vocab: ${err.describe()}"
+    }
+}
+
+@derive(Copy)
+priv struct TokSpan {
+    id: u32
+    s: u32
+    e: u32
+}
+
+@derive(Copy)
+priv struct RadixTask {
+    lo: u32
+    hi: u32
+    depth: u32
+    use_a: bool
+    parent_node: i32
+    edge_b: u8
+}
+
+pub struct ToolVocabIndex {
+    pub vocab_size: u32
+    pub mask_words: u32
+    pub trigger_token_id: u32
+    pub end_token_id: u32
+    priv tok_off: Vec<u32>
+    priv tok_bytes: Vec<u8>
+    priv node_edge_off: Vec<u32>
+    priv node_edge_len: Vec<u16>
+    priv node_tok_off: Vec<u32>
+    priv node_tok_len: Vec<u16>
+    priv edge_byte: Vec<u8>
+    priv edge_child: Vec<u32>
+    priv node_toks: Vec<u32>
+    priv str_stay_clean_mask: Vec<u32>
+    priv str_exit_colon: Vec<u32>
+    priv str_exit_comma: Vec<u32>
+    priv str_exit_rbrace: Vec<u32>
+    priv str_exit_rbracket: Vec<u32>
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn step_str_sub(sub: u8, b: u8) -> i32 {
+    if sub == STR_CLEAN {
+        if b == 34 {
+            return -2
+        }
+        if b == 92 {
+            return STR_ESC.to_i32()
+        }
+        if b < 0x20 {
+            return -1
+        }
+        if b <= 0x7F {
+            return STR_CLEAN.to_i32()
+        }
+        if b >= 0xC2 && b <= 0xDF {
+            return STR_UTF8_1.to_i32()
+        }
+        if b == 0xE0 {
+            return STR_UTF8_2_E0.to_i32()
+        }
+        if (b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF) {
+            return STR_UTF8_2_ANY.to_i32()
+        }
+        if b == 0xED {
+            return STR_UTF8_2_ED.to_i32()
+        }
+        if b == 0xF0 {
+            return STR_UTF8_3_F0.to_i32()
+        }
+        if b >= 0xF1 && b <= 0xF3 {
+            return STR_UTF8_3_ANY.to_i32()
+        }
+        if b == 0xF4 {
+            return STR_UTF8_3_F4.to_i32()
+        }
+        return -1
+    }
+    if sub == STR_ESC {
+        if b == 34 || b == 92 || b == 47 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116 {
+            return STR_CLEAN.to_i32()
+        }
+        if b == 117 {
+            return STR_U0.to_i32()
+        }
+        return -1
+    }
+    if sub == STR_U0 {
+        return if is_hex(b) { STR_U1.to_i32() } else { -1 }
+    }
+    if sub == STR_U1 {
+        return if is_hex(b) { STR_U2.to_i32() } else { -1 }
+    }
+    if sub == STR_U2 {
+        return if is_hex(b) { STR_U3.to_i32() } else { -1 }
+    }
+    if sub == STR_U3 {
+        return if is_hex(b) { STR_CLEAN.to_i32() } else { -1 }
+    }
+    if sub == STR_UTF8_1 {
+        return if b >= 0x80 && b <= 0xBF { STR_CLEAN.to_i32() } else { -1 }
+    }
+    if sub == STR_UTF8_2_E0 {
+        return if b >= 0xA0 && b <= 0xBF { STR_UTF8_1.to_i32() } else { -1 }
+    }
+    if sub == STR_UTF8_2_ED {
+        return if b >= 0x80 && b <= 0x9F { STR_UTF8_1.to_i32() } else { -1 }
+    }
+    if sub == STR_UTF8_2_ANY {
+        return if b >= 0x80 && b <= 0xBF { STR_UTF8_1.to_i32() } else { -1 }
+    }
+    if sub == STR_UTF8_3_F0 {
+        return if b >= 0x90 && b <= 0xBF { STR_UTF8_2_ANY.to_i32() } else { -1 }
+    }
+    if sub == STR_UTF8_3_F4 {
+        return if b >= 0x80 && b <= 0x8F { STR_UTF8_2_ANY.to_i32() } else { -1 }
+    }
+    if sub == STR_UTF8_3_ANY {
+        return if b >= 0x80 && b <= 0xBF { STR_UTF8_2_ANY.to_i32() } else { -1 }
+    }
+    -1
+}
+
+priv fn set_bit(mut mask: [u32], id: u32) {
+    let w = (id >> 5).to_u64()
+    mask[w] = mask[w] | (1u32 << (id & 31))
+}
+
+priv fn classify_string_token(
+    id: u32,
+    bytes: [u8],
+    mut stay_mask: [u32],
+    mut exit_colon: Vec<u32>,
+    mut exit_comma: Vec<u32>,
+    mut exit_rbrace: Vec<u32>,
+    mut exit_rbracket: Vec<u32>,
+) {
+    let sub: u8 = STR_CLEAN
+    let close_idx: i64 = -1
+    for i in 0..bytes.len() {
+        let next = step_str_sub(sub, bytes[i])
+        if next == -1 {
+            return
+        }
+        if next == -2 {
+            close_idx = i.to_i64()
+            break
+        }
+        sub = next.to_u8()
+    }
+    if close_idx < 0 {
+        set_bit(mut stay_mask, id)
+        return
+    }
+    let pos = (close_idx + 1).to_u64()
+    while pos < bytes.len() && is_json_ws(bytes[pos]) {
+        pos += 1
+    }
+    if pos >= bytes.len() {
+        set_bit(mut stay_mask, id)
+        return
+    }
+    let fb = bytes[pos]
+    if fb == 58 {
+        exit_colon.push(id)
+    } else if fb == 44 {
+        exit_comma.push(id)
+    } else if fb == 125 {
+        exit_rbrace.push(id)
+    } else if fb == 93 {
+        exit_rbracket.push(id)
+    }
+}
+
+priv fn build_vocab_trie(
+    tok_bytes: [u8],
+    mut buf_a: Vec<TokSpan>,
+    mut node_edge_off: Vec<u32>,
+    mut node_edge_len: Vec<u16>,
+    mut node_tok_off: Vec<u32>,
+    mut node_tok_len: Vec<u16>,
+    mut edge_byte: Vec<u8>,
+    mut edge_child: Vec<u32>,
+    mut node_toks: Vec<u32>,
+) {
+    let n_active = buf_a.len()
+    if n_active == 0 {
+        node_edge_off.push(0)
+        node_edge_len.push(0)
+        node_tok_off.push(0)
+        node_tok_len.push(0)
+        return
+    }
+    let buf_b: Vec<TokSpan> = Vec.filled(n_active, TokSpan { id: 0, s: 0, e: 0 })
+    let stack: Vec<RadixTask> = Vec.with_capacity(512)
+    stack.push(RadixTask {
+        lo: 0
+        hi: n_active.to_u32()
+        depth: 0
+        use_a: true
+        parent_node: -1
+        edge_b: 0
+    })
+
+    let counts: [u32; 256] = [0; 256]
+    let offsets: [u32; 256] = [0; 256]
+    let present: Vec<u8> = Vec.with_capacity(256)
+
+    while !stack.is_empty() {
+        let task = stack.pop() catch { std.NotFound {} => break }
+        let lo = task.lo.to_u64()
+        let hi = task.hi.to_u64()
+        let depth = task.depth
+
+        let node_id = node_edge_off.len().to_u32()
+        node_edge_off.push(0)
+        node_edge_len.push(0)
+        node_tok_off.push(node_toks.len().to_u32())
+        node_tok_len.push(0)
+
+        if task.parent_node >= 0 {
+            let p = task.parent_node.to_u64()
+            let eo = node_edge_off[p].to_u64()
+            let el = node_edge_len[p].to_u64()
+            for ei in eo..(eo + el) {
+                if edge_byte[ei] == task.edge_b {
+                    edge_child[ei] = node_id
+                    break
+                }
+            }
+        }
+
+        present.clear()
+        let term_count: u64 = 0
+        for i in lo..hi {
+            let sp = if task.use_a { buf_a[i] } else { buf_b[i] }
+            let blen = sp.e - sp.s
+            if blen == depth {
+                node_toks.push(sp.id)
+                term_count += 1
+            } else {
+                let b = tok_bytes[(sp.s + depth).to_u64()]
+                let bi = b.to_u64()
+                if counts[bi] == 0 {
+                    present.push(b)
+                }
+                counts[bi] += 1
+            }
+        }
+        node_tok_len[node_id.to_u64()] = term_count.to_u16()
+
+        if present.is_empty() {
+            continue
+        }
+        present.sort_unstable_by(|a, b|
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        )
+
+        let cur = lo.to_u32()
+        let e_start = edge_byte.len().to_u32()
+        for pi in 0..present.len() {
+            let b = present[pi]
+            let bi = b.to_u64()
+            offsets[bi] = cur
+            cur += counts[bi]
+            edge_byte.push(b)
+            edge_child.push(0)
+        }
+        node_edge_off[node_id.to_u64()] = e_start
+        node_edge_len[node_id.to_u64()] = present.len().to_u16()
+
+        for i in lo..hi {
+            let sp = if task.use_a { buf_a[i] } else { buf_b[i] }
+            if sp.e - sp.s > depth {
+                let bi = tok_bytes[(sp.s + depth).to_u64()].to_u64()
+                let dst = offsets[bi].to_u64()
+                offsets[bi] += 1
+                if task.use_a {
+                    buf_b[dst] = sp
+                } else {
+                    buf_a[dst] = sp
+                }
+            }
+        }
+
+        let ri = present.len()
+        while ri > 0 {
+            ri -= 1
+            let b = present[ri]
+            let bi = b.to_u64()
+            let c_hi = offsets[bi]
+            let c_lo = c_hi - counts[bi]
+            counts[bi] = 0
+            stack.push(RadixTask {
+                lo: c_lo
+                hi: c_hi
+                depth: depth + 1
+                use_a: !task.use_a
+                parent_node: node_id.to_i32()
+                edge_b: b
+            })
+        }
+    }
+}
+
+pub fn ToolVocabIndex.from_tokenizer(
+    tok: redquill_core.tokenizer.Tokenizer,
+    trigger_token_id: u32,
+    end_token_id: u32,
+) -> ToolVocabIndex fails { ToolGrammarError } {
+    let vocab_size = tok.vocab_size()
+    if vocab_size == 0
+        || trigger_token_id.to_u64() >= vocab_size
+        || end_token_id.to_u64() >= vocab_size
+        || trigger_token_id == end_token_id
+    {
+        fail ToolGrammarError.InvalidBounds {
+            trigger_id: trigger_token_id
+            end_id: end_token_id
+            vocab_size
+        }
+    }
+
+    let vs_u32 = vocab_size.to_u32()
+    let mask_words = (vs_u32 + 31) / 32
+    let tok_off: Vec<u32> = Vec.with_capacity(vocab_size + 1)
+    let raw_buf = std.bytes.Bytes.with_capacity(vocab_size * 6)
+    let active: Vec<TokSpan> = Vec.with_capacity(vocab_size)
+    let str_stay_clean_mask: Vec<u32> = Vec.filled(mask_words.to_u64(), 0)
+    let str_exit_colon: Vec<u32> = Vec.with_capacity(512)
+    let str_exit_comma: Vec<u32> = Vec.with_capacity(512)
+    let str_exit_rbrace: Vec<u32> = Vec.with_capacity(512)
+    let str_exit_rbracket: Vec<u32> = Vec.with_capacity(256)
+
+    for i in 0..vocab_size {
+        let id = i.to_u32()
+        let start = raw_buf.len().to_u32()
+        tok_off.push(start)
+        if id == end_token_id {
+            continue
+        }
+        let tt = tok.token_type(id) catch {
+            err => fail ToolGrammarError.Tokenizer { err }
+        }
+        if tt != .Normal {
+            continue
+        }
+        let _ = tok.append_token_bytes(id, mut raw_buf) catch {
+            err => fail ToolGrammarError.Tokenizer { err }
+        }
+        let end = raw_buf.len().to_u32()
+        if end > start {
+            active.push(TokSpan { id, s: start, e: end })
+            classify_string_token(
+                id,
+                raw_buf.view_range(start.to_u64(), end.to_u64()),
+                mut str_stay_clean_mask.slice_mut(0, mask_words.to_u64()),
+                mut str_exit_colon,
+                mut str_exit_comma,
+                mut str_exit_rbrace,
+                mut str_exit_rbracket,
+            )
+        }
+    }
+    tok_off.push(raw_buf.len().to_u32())
+
+    let tok_bytes = raw_buf.view_of().to_vec()
+    let est_nodes = active.len() * 2 + 16
+    let node_edge_off: Vec<u32> = Vec.with_capacity(est_nodes)
+    let node_edge_len: Vec<u16> = Vec.with_capacity(est_nodes)
+    let node_tok_off: Vec<u32> = Vec.with_capacity(est_nodes)
+    let node_tok_len: Vec<u16> = Vec.with_capacity(est_nodes)
+    let edge_byte: Vec<u8> = Vec.with_capacity(est_nodes)
+    let edge_child: Vec<u32> = Vec.with_capacity(est_nodes)
+    let node_toks: Vec<u32> = Vec.with_capacity(active.len())
+
+    build_vocab_trie(
+        tok_bytes.view_of(),
+        mut active,
+        mut node_edge_off,
+        mut node_edge_len,
+        mut node_tok_off,
+        mut node_tok_len,
+        mut edge_byte,
+        mut edge_child,
+        mut node_toks,
+    )
+
+    ToolVocabIndex {
+        vocab_size: vs_u32
+        mask_words
+        trigger_token_id
+        end_token_id
+        tok_off
+        tok_bytes
+        node_edge_off
+        node_edge_len
+        node_tok_off
+        node_tok_len
+        edge_byte
+        edge_child
+        node_toks
+        str_stay_clean_mask
+        str_exit_colon
+        str_exit_comma
+        str_exit_rbrace
+        str_exit_rbracket
+    }
+}
+
+pub fn ToolVocabIndex.from_inkling2(
+    tok: redquill_core.tokenizer.Tokenizer,
+) -> ToolVocabIndex fails { ToolGrammarError } {
+    ToolVocabIndex.from_tokenizer(
+        tok,
+        redquill_core.chat.ID_CONTENT_INVOKE_TOOL_JSON,
+        redquill_core.chat.ID_END_MESSAGE,
+    )?
+}
+
+@derive(Copy)
+priv struct LitNode {
+    edge_off: u32
+    edge_len: u16
+    exact_id: i32
+    avail_mask: u64
+}
+
+priv struct LitTrie {
+    nodes: Vec<LitNode>
+    edge_b: Vec<u8>
+    edge_to: Vec<u32>
+}
+
+priv fn json_escape_interior(s: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 4)
+    std.json.push_str(mut buf, s)
+    let len = buf.len()
+    if len < 2 {
+        return []
+    }
+    buf.view_range(1, len - 1).to_vec()
+}
+
+priv struct RawLit {
+    id: u32
+    bytes: Vec<u8>
+}
+
+priv fn build_lit_trie(lits: [RawLit], track_mask: bool) -> LitTrie {
+    let nodes: Vec<LitNode> = []
+    let edge_b: Vec<u8> = []
+    let edge_to: Vec<u32> = []
+    let edges_per_node: Vec<Vec<(u8, u32)>> = []
+
+    nodes.push(LitNode { edge_off: 0, edge_len: 0, exact_id: -1, avail_mask: 0 })
+    edges_per_node.push([])
+
+    for li in 0..lits.len() {
+        let id = lits[li].id
+        let bit: u64 = if track_mask && id < 64 { 1u64 << id.to_u64() } else { 0 }
+        let cur: u32 = 0
+        nodes[0].avail_mask = nodes[0].avail_mask | bit
+        let bs = lits[li].bytes.view_of()
+        for bi in 0..bs.len() {
+            let b = bs[bi]
+            let found: i32 = -1
+            let elist = edges_per_node[cur.to_u64()]
+            for ei in 0..elist.len() {
+                if elist[ei].0 == b {
+                    found = elist[ei].1.to_i32()
+                    break
+                }
+            }
+            if found >= 0 {
+                cur = found.to_u32()
+            } else {
+                let next_id = nodes.len().to_u32()
+                nodes.push(LitNode { edge_off: 0, edge_len: 0, exact_id: -1, avail_mask: 0 })
+                edges_per_node.push([])
+                edges_per_node[cur.to_u64()].push((b, next_id))
+                cur = next_id
+            }
+            nodes[cur.to_u64()].avail_mask = nodes[cur.to_u64()].avail_mask | bit
+        }
+        nodes[cur.to_u64()].exact_id = id.to_i32()
+    }
+
+    for ni in 0..nodes.len() {
+        let elist = edges_per_node[ni]
+        nodes[ni].edge_off = edge_b.len().to_u32()
+        nodes[ni].edge_len = elist.len().to_u16()
+        for ei in 0..elist.len() {
+            edge_b.push(elist[ei].0)
+            edge_to.push(elist[ei].1)
+        }
+    }
+
+    LitTrie { nodes, edge_b, edge_to }
+}
+
+priv fn lit_trie_step(trie: LitTrie, node: u32, b: u8, check_mask: bool, allowed_mask: u64) -> i32 {
+    let n = trie.nodes[node.to_u64()]
+    let start = n.edge_off.to_u64()
+    let end = start + n.edge_len.to_u64()
+    for i in start..end {
+        if trie.edge_b[i] == b {
+            let child = trie.edge_to[i]
+            if check_mask && (trie.nodes[child.to_u64()].avail_mask & allowed_mask) == 0 {
+                return -1
+            }
+            return child.to_i32()
+        }
+    }
+    -1
+}
+
+priv fn parse_json_type_name(name: str) -> u8 {
+    match name {
+        "string" => TY_STRING
+        "integer" => TY_INT
+        "number" => TY_NUM | TY_INT
+        "boolean" => TY_BOOL
+        "null" => TY_NULL
+        "array" => TY_ARRAY
+        "object" => TY_OBJECT
+        _ => TY_ANY
+    }
+}
+
+priv fn parse_prop_type_mask(c: std.json.Cursor) -> u8 {
+    let kind = c.kind() catch {
+        std.json.Bad { .. } => return TY_ANY
+    }
+    if !(kind is .Object) {
+        return TY_ANY
+    }
+    let t_opt = c.get_field("type") catch {
+        std.json.Bad { .. } => return TY_ANY
+    }
+    let .Some(tc) = t_opt else { return TY_ANY }
+    let tk = tc.kind() catch {
+        std.json.Bad { .. } => return TY_ANY
+    }
+    match tk {
+        .Str => {
+            let s = tc.as_str() catch {
+                std.json.Bad { .. } => return TY_ANY
+            }
+            parse_json_type_name(s)
+        }
+        .Array => {
+            let mask: u8 = 0
+            let iter = tc
+            while true {
+                let next = iter.next_elem() catch {
+                    std.json.Bad { .. } => return TY_ANY
+                }
+                let .Some(ec) = next else { break }
+                let s = ec.as_str() catch {
+                    std.json.Bad { .. } => return TY_ANY
+                }
+                mask = mask | parse_json_type_name(s)
+            }
+            if mask == 0 { TY_ANY } else { mask }
+        }
+        _ => TY_ANY
+    }
+}
+
+priv struct ToolArgSchema {
+    has_props: bool
+    closed_props: bool
+    required_mask: u64
+    all_props_mask: u64
+    prop_types: Vec<u8>
+    key_trie: LitTrie
+}
+
+priv fn open_arg_schema() -> ToolArgSchema {
+    let empty: [RawLit; 0] = []
+    ToolArgSchema {
+        has_props: false
+        closed_props: false
+        required_mask: 0
+        all_props_mask: 0
+        prop_types: []
+        key_trie: build_lit_trie(empty, true)
+    }
+}
+
+priv fn parse_tool_arg_schema(parameters_json: str) -> ToolArgSchema {
+    let trimmed = parameters_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return open_arg_schema()
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rk = root.kind() catch {
+        std.json.Bad { .. } => return open_arg_schema()
+    }
+    if !(rk is .Object) {
+        return open_arg_schema()
+    }
+    let props_opt = root.get_field("properties") catch {
+        std.json.Bad { .. } => return open_arg_schema()
+    }
+    let .Some(pc) = props_opt else { return open_arg_schema() }
+    let pk = pc.kind() catch {
+        std.json.Bad { .. } => return open_arg_schema()
+    }
+    if !(pk is .Object) {
+        return open_arg_schema()
+    }
+
+    let names: Vec<str> = []
+    let prop_types: Vec<u8> = []
+    let lits: Vec<RawLit> = []
+    let iter = pc
+    while true {
+        let next = iter.next_field() catch {
+            std.json.Bad { .. } => return open_arg_schema()
+        }
+        let .Some(f) = next else { break }
+        if names.len() >= MAX_TRACKED_PROPS {
+            return open_arg_schema()
+        }
+        let k = f.key_str() catch {
+            std.json.Bad { .. } => return open_arg_schema()
+        }
+        let idx = names.len().to_u32()
+        lits.push(RawLit { id: idx, bytes: json_escape_interior(k) })
+        names.push(k)
+        prop_types.push(parse_prop_type_mask(f.value))
+    }
+
+    let closed_props = false
+    let addl_opt = root.get_field("additionalProperties") catch {
+        std.json.Bad { .. } => .None
+    }
+    if addl_opt is .Some(ac) {
+        let ak = ac.kind() catch {
+            std.json.Bad { .. } => .Null
+        }
+        if ak is .Bool {
+            let b = ac.as_bool() catch {
+                std.json.Bad { .. } => true
+            }
+            if !b {
+                closed_props = true
+            }
+        }
+    }
+
+    let required_mask: u64 = 0
+    let req_opt = root.get_field("required") catch {
+        std.json.Bad { .. } => .None
+    }
+    if req_opt is .Some(rc) {
+        let rkind = rc.kind() catch {
+            std.json.Bad { .. } => .Null
+        }
+        if rkind is .Array {
+            let riter = rc
+            while true {
+                let rnext = riter.next_elem() catch {
+                    std.json.Bad { .. } => return open_arg_schema()
+                }
+                let .Some(el) = rnext else { break }
+                let rk_name = el.as_str() catch {
+                    std.json.Bad { .. } => return open_arg_schema()
+                }
+                let found: i64 = -1
+                for ni in 0..names.len() {
+                    if names[ni] == rk_name {
+                        found = ni.to_i64()
+                        break
+                    }
+                }
+                if found < 0 {
+                    return open_arg_schema()
+                }
+                required_mask = required_mask | (1u64 << found.to_u64())
+            }
+        }
+    }
+
+    let all_props_mask: u64 = if names.len() == 64 {
+        0xFFFF_FFFF_FFFF_FFFF
+    } else if names.len() == 0 {
+        0
+    } else {
+        (1u64 << names.len()) - 1
+    }
+
+    ToolArgSchema {
+        has_props: !names.is_empty()
+        closed_props
+        required_mask
+        all_props_mask
+        prop_types
+        key_trie: build_lit_trie(lits.view_of(), true)
+    }
+}
+
+priv struct CompiledToolSet {
+    root_key_trie: LitTrie
+    tool_name_trie: LitTrie
+    tool_schemas: Vec<ToolArgSchema>
+}
+
+priv fn compile_tool_set(tools: [redquill_core.chat.ToolDef]) -> CompiledToolSet {
+    let root_lits: Vec<RawLit> = [
+        RawLit { id: 0, bytes: json_escape_interior("name") },
+        RawLit { id: 1, bytes: json_escape_interior("args") },
+    ]
+    let name_lits: Vec<RawLit> = Vec.with_capacity(tools.len())
+    let tool_schemas: Vec<ToolArgSchema> = Vec.with_capacity(tools.len())
+    for i in 0..tools.len() {
+        name_lits.push(RawLit { id: i.to_u32(), bytes: json_escape_interior(tools[i].name) })
+        tool_schemas.push(parse_tool_arg_schema(tools[i].parameters_json))
+    }
+    CompiledToolSet {
+        root_key_trie: build_lit_trie(root_lits.view_of(), true)
+        tool_name_trie: build_lit_trie(name_lits.view_of(), false)
+        tool_schemas
+    }
+}
+
+@derive(Copy)
+priv struct JsonState {
+    phase: Phase
+    depth: u8
+    stack: [u8; 32]
+    val_types: u8
+    str_sub: u8
+    str_is_key: bool
+    num_sub: u8
+    kw_kind: u8
+    kw_pos: u8
+    lit_kind: u8
+    lit_node: i32
+    root_seen_name: bool
+    root_seen_args: bool
+    root_cur_field: u8
+    selected_tool: i32
+    args_seen_keys: u64
+    args_cur_prop: i32
+}
+
+priv fn initial_json_state() -> JsonState {
+    JsonState {
+        phase: .ExpectVal
+        depth: 0
+        stack: [0; 32]
+        val_types: TY_OBJECT
+        str_sub: STR_CLEAN
+        str_is_key: false
+        num_sub: NUM_INT
+        kw_kind: KW_TRUE
+        kw_pos: 0
+        lit_kind: LIT_ROOT_KEY
+        lit_node: -1
+        root_seen_name: false
+        root_seen_args: false
+        root_cur_field: ROOT_FIELD_NONE
+        selected_tool: -1
+        args_seen_keys: 0
+        args_cur_prop: -1
+    }
+}
+
+priv fn state_top_container(st: JsonState) -> u8 {
+    if st.depth == 0 {
+        CONT_OBJ
+    } else {
+        st.stack[(st.depth - 1).to_u64()]
+    }
+}
+
+priv fn finish_value(st: JsonState) -> JsonState {
+    let next = st
+    if next.depth == 0 {
+        next.phase = .Done
+        return next
+    }
+    let top = next.stack[(next.depth - 1).to_u64()]
+    if top == CONT_ARR {
+        next.phase = .ArrCommaOrEnd
+    } else {
+        next.phase = .ObjCommaOrEnd
+    }
+    next
+}
+
+priv fn can_close_obj(st: JsonState, ts: CompiledToolSet) -> bool {
+    let top = state_top_container(st)
+    if top == CONT_ROOT_OBJ {
+        return st.root_seen_name && st.root_seen_args
+    }
+    if top == CONT_ARGS_OBJ && st.selected_tool >= 0 {
+        let sc = ts.tool_schemas[st.selected_tool.to_u64()]
+        return (st.args_seen_keys & sc.required_mask) == sc.required_mask
+    }
+    true
+}
+
+priv fn can_continue_obj(st: JsonState, ts: CompiledToolSet) -> bool {
+    let top = state_top_container(st)
+    if top == CONT_ROOT_OBJ {
+        return !(st.root_seen_name && st.root_seen_args)
+    }
+    if top == CONT_ARGS_OBJ && st.selected_tool >= 0 {
+        let sc = ts.tool_schemas[st.selected_tool.to_u64()]
+        if sc.closed_props {
+            return (st.args_seen_keys & sc.all_props_mask) != sc.all_props_mask
+        }
+    }
+    true
+}
+
+priv fn enter_obj_key(st: JsonState, ts: CompiledToolSet) -> JsonState {
+    let next = st
+    let top = state_top_container(next)
+    if top == CONT_ROOT_OBJ {
+        next.phase = .StrLit
+        next.lit_kind = LIT_ROOT_KEY
+        next.lit_node = 0
+        next.str_is_key = true
+        return next
+    }
+    if top == CONT_ARGS_OBJ && next.selected_tool >= 0 {
+        let sc = ts.tool_schemas[next.selected_tool.to_u64()]
+        if sc.closed_props {
+            next.phase = .StrLit
+            next.lit_kind = LIT_ARGS_KEY
+            next.lit_node = 0
+            next.str_is_key = true
+            return next
+        }
+        next.phase = .StrFree
+        next.str_sub = STR_CLEAN
+        next.str_is_key = true
+        next.lit_node = if sc.has_props { 0 } else { -1 }
+        return next
+    }
+    next.phase = .StrFree
+    next.str_sub = STR_CLEAN
+    next.str_is_key = true
+    next.lit_node = -1
+    next
+}
+
+priv fn enter_val_after_colon(st: JsonState, ts: CompiledToolSet) -> JsonState {
+    let next = st
+    let top = state_top_container(next)
+    if top == CONT_ROOT_OBJ {
+        if next.root_cur_field == ROOT_FIELD_NAME {
+            next.phase = .ExpectVal
+            next.val_types = TY_STRING
+            next.lit_kind = LIT_TOOL_NAME
+        } else {
+            next.phase = .ExpectVal
+            next.val_types = TY_OBJECT
+            next.lit_kind = LIT_ROOT_KEY
+        }
+        return next
+    }
+    if top == CONT_ARGS_OBJ && next.selected_tool >= 0 && next.args_cur_prop >= 0 {
+        let sc = ts.tool_schemas[next.selected_tool.to_u64()]
+        next.phase = .ExpectVal
+        next.val_types = sc.prop_types[next.args_cur_prop.to_u64()]
+        return next
+    }
+    next.phase = .ExpectVal
+    next.val_types = TY_ANY
+    next
+}
+
+priv fn start_val_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<JsonState> {
+    let next = st
+    if b == 123 {
+        if (next.val_types & TY_OBJECT) == 0 || next.depth.to_u64() >= MAX_DEPTH {
+            return .None
+        }
+        let ckind: u8 = if next.depth == 0 {
+            CONT_ROOT_OBJ
+        } else if next.depth == 1 && next.stack[0] == CONT_ROOT_OBJ && next.root_cur_field == ROOT_FIELD_ARGS {
+            CONT_ARGS_OBJ
+        } else {
+            CONT_OBJ
+        }
+        next.stack[next.depth.to_u64()] = ckind
+        next.depth += 1
+        if ckind == CONT_ARGS_OBJ {
+            next.args_seen_keys = 0
+            next.args_cur_prop = -1
+        }
+        next.phase = .ObjStart
+        return .Some(next)
+    }
+    if b == 91 {
+        if (next.val_types & TY_ARRAY) == 0 || next.depth.to_u64() >= MAX_DEPTH {
+            return .None
+        }
+        next.stack[next.depth.to_u64()] = CONT_ARR
+        next.depth += 1
+        next.phase = .ArrStart
+        return .Some(next)
+    }
+    if b == 34 {
+        if (next.val_types & TY_STRING) == 0 {
+            return .None
+        }
+        if next.depth == 1 && next.stack[0] == CONT_ROOT_OBJ && next.root_cur_field == ROOT_FIELD_NAME {
+            next.phase = .StrLit
+            next.lit_kind = LIT_TOOL_NAME
+            next.lit_node = 0
+            next.str_is_key = false
+            return .Some(next)
+        }
+        next.phase = .StrFree
+        next.str_sub = STR_CLEAN
+        next.str_is_key = false
+        next.lit_node = -1
+        return .Some(next)
+    }
+    if b == 45 {
+        if (next.val_types & (TY_INT | TY_NUM)) == 0 {
+            return .None
+        }
+        next.phase = .Num
+        next.num_sub = NUM_MINUS
+        return .Some(next)
+    }
+    if b == 48 {
+        if (next.val_types & (TY_INT | TY_NUM)) == 0 {
+            return .None
+        }
+        next.phase = .Num
+        next.num_sub = NUM_ZERO
+        return .Some(next)
+    }
+    if b >= 49 && b <= 57 {
+        if (next.val_types & (TY_INT | TY_NUM)) == 0 {
+            return .None
+        }
+        next.phase = .Num
+        next.num_sub = NUM_INT
+        return .Some(next)
+    }
+    if b == 116 {
+        if (next.val_types & TY_BOOL) == 0 {
+            return .None
+        }
+        next.phase = .Kw
+        next.kw_kind = KW_TRUE
+        next.kw_pos = 1
+        return .Some(next)
+    }
+    if b == 102 {
+        if (next.val_types & TY_BOOL) == 0 {
+            return .None
+        }
+        next.phase = .Kw
+        next.kw_kind = KW_FALSE
+        next.kw_pos = 1
+        return .Some(next)
+    }
+    if b == 110 {
+        if (next.val_types & TY_NULL) == 0 {
+            return .None
+        }
+        next.phase = .Kw
+        next.kw_kind = KW_NULL
+        next.kw_pos = 1
+        return .Some(next)
+    }
+    let _ = ts
+    .None
+}
+
+priv fn step_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<JsonState> {
+    match st.phase {
+        .ExpectVal => {
+            if is_json_ws(b) {
+                return .Some(st)
+            }
+            start_val_byte(st, ts, b)
+        }
+        .ObjStart => {
+            if is_json_ws(b) {
+                return .Some(st)
+            }
+            if b == 125 {
+                if !can_close_obj(st, ts) {
+                    return .None
+                }
+                let next = st
+                next.depth -= 1
+                return .Some(finish_value(next))
+            }
+            if b == 34 {
+                if !can_continue_obj(st, ts) {
+                    return .None
+                }
+                return .Some(enter_obj_key(st, ts))
+            }
+            .None
+        }
+        .ObjColon => {
+            if is_json_ws(b) {
+                return .Some(st)
+            }
+            if b == 58 {
+                return .Some(enter_val_after_colon(st, ts))
+            }
+            .None
+        }
+        .ObjCommaOrEnd => {
+            if is_json_ws(b) {
+                return .Some(st)
+            }
+            if b == 125 {
+                if !can_close_obj(st, ts) {
+                    return .None
+                }
+                let next = st
+                next.depth -= 1
+                return .Some(finish_value(next))
+            }
+            if b == 44 {
+                if !can_continue_obj(st, ts) {
+                    return .None
+                }
+                let next = st
+                next.phase = .ObjNextKey
+                return .Some(next)
+            }
+            .None
+        }
+        .ObjNextKey => {
+            if is_json_ws(b) {
+                return .Some(st)
+            }
+            if b == 34 {
+                return .Some(enter_obj_key(st, ts))
+            }
+            .None
+        }
+        .ArrStart => {
+            if is_json_ws(b) {
+                return .Some(st)
+            }
+            if b == 93 {
+                let next = st
+                next.depth -= 1
+                return .Some(finish_value(next))
+            }
+            let next = st
+            next.val_types = TY_ANY
+            start_val_byte(next, ts, b)
+        }
+        .ArrCommaOrEnd => {
+            if is_json_ws(b) {
+                return .Some(st)
+            }
+            if b == 93 {
+                let next = st
+                next.depth -= 1
+                return .Some(finish_value(next))
+            }
+            if b == 44 {
+                let next = st
+                next.phase = .ExpectVal
+                next.val_types = TY_ANY
+                return .Some(next)
+            }
+            .None
+        }
+        .StrFree => {
+            let ns = step_str_sub(st.str_sub, b)
+            if ns == -1 {
+                return .None
+            }
+            if ns == -2 {
+                let next = st
+                if next.str_is_key {
+                    if state_top_container(next) == CONT_ARGS_OBJ && next.selected_tool >= 0 {
+                        if next.lit_node >= 0 {
+                            let sc = ts.tool_schemas[next.selected_tool.to_u64()]
+                            let eid = sc.key_trie.nodes[next.lit_node.to_u64()].exact_id
+                            if eid >= 0 {
+                                next.args_seen_keys = next.args_seen_keys | (1u64 << eid.to_u64())
+                                next.args_cur_prop = eid
+                            } else {
+                                next.args_cur_prop = -1
+                            }
+                        } else {
+                            next.args_cur_prop = -1
+                        }
+                    }
+                    next.phase = .ObjColon
+                    next.lit_node = -1
+                    return .Some(next)
+                }
+                return .Some(finish_value(next))
+            }
+            let next = st
+            next.str_sub = ns.to_u8()
+            if next.str_is_key && next.lit_node >= 0 && state_top_container(next) == CONT_ARGS_OBJ && next.selected_tool >= 0 {
+                let sc = ts.tool_schemas[next.selected_tool.to_u64()]
+                next.lit_node = lit_trie_step(sc.key_trie, next.lit_node.to_u32(), b, false, 0)
+            }
+            .Some(next)
+        }
+        .StrLit => {
+            if st.lit_node < 0 {
+                return .None
+            }
+            if b == 34 {
+                let next = st
+                if next.lit_kind == LIT_ROOT_KEY {
+                    let eid = ts.root_key_trie.nodes[next.lit_node.to_u64()].exact_id
+                    if eid == 0 && !next.root_seen_name {
+                        next.root_seen_name = true
+                        next.root_cur_field = ROOT_FIELD_NAME
+                        next.phase = .ObjColon
+                        next.lit_node = -1
+                        return .Some(next)
+                    }
+                    if eid == 1 && !next.root_seen_args {
+                        next.root_seen_args = true
+                        next.root_cur_field = ROOT_FIELD_ARGS
+                        next.phase = .ObjColon
+                        next.lit_node = -1
+                        return .Some(next)
+                    }
+                    return .None
+                }
+                if next.lit_kind == LIT_TOOL_NAME {
+                    let eid = ts.tool_name_trie.nodes[next.lit_node.to_u64()].exact_id
+                    if eid < 0 {
+                        return .None
+                    }
+                    next.selected_tool = eid
+                    next.lit_node = -1
+                    return .Some(finish_value(next))
+                }
+                if next.selected_tool < 0 {
+                    return .None
+                }
+                let sc = ts.tool_schemas[next.selected_tool.to_u64()]
+                let eid = sc.key_trie.nodes[next.lit_node.to_u64()].exact_id
+                if eid < 0 {
+                    return .None
+                }
+                let bit = 1u64 << eid.to_u64()
+                if (next.args_seen_keys & bit) != 0 {
+                    return .None
+                }
+                next.args_seen_keys = next.args_seen_keys | bit
+                next.args_cur_prop = eid
+                next.phase = .ObjColon
+                next.lit_node = -1
+                return .Some(next)
+            }
+            let next_node: i32 = if st.lit_kind == LIT_ROOT_KEY {
+                let allowed: u64 = (if !st.root_seen_name { 1u64 } else { 0u64 }) | (if !st.root_seen_args { 2u64 } else { 0u64 })
+                lit_trie_step(ts.root_key_trie, st.lit_node.to_u32(), b, true, allowed)
+            } else if st.lit_kind == LIT_TOOL_NAME {
+                lit_trie_step(ts.tool_name_trie, st.lit_node.to_u32(), b, false, 0)
+            } else {
+                if st.selected_tool < 0 {
+                    -1
+                } else {
+                    let sc = ts.tool_schemas[st.selected_tool.to_u64()]
+                    let allowed = sc.all_props_mask & (st.args_seen_keys ^ 0xFFFF_FFFF_FFFF_FFFF)
+                    lit_trie_step(sc.key_trie, st.lit_node.to_u32(), b, true, allowed)
+                }
+            }
+            if next_node < 0 {
+                return .None
+            }
+            let next = st
+            next.lit_node = next_node
+            .Some(next)
+        }
+        .Num => {
+            let allow_float = (st.val_types & TY_NUM) != 0
+            if st.num_sub == NUM_MINUS {
+                if b == 48 {
+                    let next = st
+                    next.num_sub = NUM_ZERO
+                    return .Some(next)
+                }
+                if b >= 49 && b <= 57 {
+                    let next = st
+                    next.num_sub = NUM_INT
+                    return .Some(next)
+                }
+                return .None
+            }
+            if st.num_sub == NUM_ZERO {
+                if b == 46 && allow_float {
+                    let next = st
+                    next.num_sub = NUM_DOT
+                    return .Some(next)
+                }
+                if (b == 101 || b == 69) && allow_float {
+                    let next = st
+                    next.num_sub = NUM_EXP
+                    return .Some(next)
+                }
+                if is_json_ws(b) || b == 44 || b == 125 || b == 93 {
+                    return step_byte(finish_value(st), ts, b)
+                }
+                return .None
+            }
+            if st.num_sub == NUM_INT {
+                if is_digit(b) {
+                    return .Some(st)
+                }
+                if b == 46 && allow_float {
+                    let next = st
+                    next.num_sub = NUM_DOT
+                    return .Some(next)
+                }
+                if (b == 101 || b == 69) && allow_float {
+                    let next = st
+                    next.num_sub = NUM_EXP
+                    return .Some(next)
+                }
+                if is_json_ws(b) || b == 44 || b == 125 || b == 93 {
+                    return step_byte(finish_value(st), ts, b)
+                }
+                return .None
+            }
+            if st.num_sub == NUM_DOT {
+                if is_digit(b) {
+                    let next = st
+                    next.num_sub = NUM_FRAC
+                    return .Some(next)
+                }
+                return .None
+            }
+            if st.num_sub == NUM_FRAC {
+                if is_digit(b) {
+                    return .Some(st)
+                }
+                if b == 101 || b == 69 {
+                    let next = st
+                    next.num_sub = NUM_EXP
+                    return .Some(next)
+                }
+                if is_json_ws(b) || b == 44 || b == 125 || b == 93 {
+                    return step_byte(finish_value(st), ts, b)
+                }
+                return .None
+            }
+            if st.num_sub == NUM_EXP {
+                if b == 43 || b == 45 {
+                    let next = st
+                    next.num_sub = NUM_EXP_SIGN
+                    return .Some(next)
+                }
+                if is_digit(b) {
+                    let next = st
+                    next.num_sub = NUM_EXP_DIG
+                    return .Some(next)
+                }
+                return .None
+            }
+            if st.num_sub == NUM_EXP_SIGN {
+                if is_digit(b) {
+                    let next = st
+                    next.num_sub = NUM_EXP_DIG
+                    return .Some(next)
+                }
+                return .None
+            }
+            if is_digit(b) {
+                return .Some(st)
+            }
+            if is_json_ws(b) || b == 44 || b == 125 || b == 93 {
+                return step_byte(finish_value(st), ts, b)
+            }
+            .None
+        }
+        .Kw => {
+            let expected: u8 = if st.kw_kind == KW_TRUE {
+                match st.kw_pos {
+                    1 => 114
+                    2 => 117
+                    3 => 101
+                    _ => 0
+                }
+            } else if st.kw_kind == KW_FALSE {
+                match st.kw_pos {
+                    1 => 97
+                    2 => 108
+                    3 => 115
+                    4 => 101
+                    _ => 0
+                }
+            } else {
+                match st.kw_pos {
+                    1 => 117
+                    2 => 108
+                    3 => 108
+                    _ => 0
+                }
+            }
+            if b != expected {
+                return .None
+            }
+            let target_len: u8 = if st.kw_kind == KW_FALSE { 5 } else { 4 }
+            let next = st
+            next.kw_pos += 1
+            if next.kw_pos == target_len {
+                return .Some(finish_value(next))
+            }
+            .Some(next)
+        }
+        .Done => {
+            if is_json_ws(b) {
+                return .Some(st)
+            }
+            .None
+        }
+    }
+}
+
+priv fn step_bytes(st: JsonState, ts: CompiledToolSet, bs: [u8]) -> Option<JsonState> {
+    let cur = st
+    for i in 0..bs.len() {
+        let .Some(next) = step_byte(cur, ts, bs[i]) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+priv struct DfsFrame {
+    node: u32
+    state: JsonState
+}
+
+priv fn fill_bitmask_candidates(
+    vocab: ToolVocabIndex,
+    ts: CompiledToolSet,
+    st: JsonState,
+    cands: [u32],
+    mut mask: [u32],
+) {
+    for i in 0..cands.len() {
+        let id = cands[i]
+        let s = vocab.tok_off[id.to_u64()].to_u64()
+        let e = vocab.tok_off[id.to_u64() + 1].to_u64()
+        if step_bytes(st, ts, vocab.tok_bytes.view_of()[s..e]) is .Some(_) {
+            set_bit(mut mask, id)
+        }
+    }
+}
+
+priv fn fill_bitmask_trie(
+    vocab: ToolVocabIndex,
+    ts: CompiledToolSet,
+    root_state: JsonState,
+    mut mask: [u32],
+) {
+    let mw = vocab.mask_words.to_u64()
+    for w in 0..mw {
+        mask[w] = 0
+    }
+    if root_state.phase == .Done {
+        set_bit(mut mask, vocab.end_token_id)
+    }
+
+    let stack: Vec<DfsFrame> = Vec.with_capacity(256)
+    let r_start = vocab.node_edge_off[0].to_u64()
+    let r_end = r_start + vocab.node_edge_len[0].to_u64()
+    for ei in r_start..r_end {
+        let b = vocab.edge_byte[ei]
+        if step_byte(root_state, ts, b) is .Some(next_st) {
+            stack.push(DfsFrame {
+                node: vocab.edge_child[ei]
+                state: next_st
+            })
+        }
+    }
+
+    while !stack.is_empty() {
+        let fr = stack.pop() catch { std.NotFound {} => break }
+        let u = fr.node.to_u64()
+        let t_start = vocab.node_tok_off[u].to_u64()
+        let t_end = t_start + vocab.node_tok_len[u].to_u64()
+        for ti in t_start..t_end {
+            set_bit(mut mask, vocab.node_toks[ti])
+        }
+        let e_start = vocab.node_edge_off[u].to_u64()
+        let e_end = e_start + vocab.node_edge_len[u].to_u64()
+        for ei in e_start..e_end {
+            let b = vocab.edge_byte[ei]
+            if step_byte(fr.state, ts, b) is .Some(next_st) {
+                stack.push(DfsFrame {
+                    node: vocab.edge_child[ei]
+                    state: next_st
+                })
+            }
+        }
+    }
+}
+
+priv fn fill_bitmask_for_state(
+    vocab: ToolVocabIndex,
+    ts: CompiledToolSet,
+    st: JsonState,
+    mut mask: [u32],
+) {
+    if st.phase == .StrFree && st.str_sub == STR_CLEAN {
+        let mw = vocab.mask_words.to_u64()
+        for w in 0..mw {
+            mask[w] = vocab.str_stay_clean_mask[w]
+        }
+        if st.str_is_key {
+            fill_bitmask_candidates(vocab, ts, st, vocab.str_exit_colon.view_of(), mut mask)
+        } else {
+            let top = state_top_container(st)
+            fill_bitmask_candidates(vocab, ts, st, vocab.str_exit_comma.view_of(), mut mask)
+            if top == CONT_ARR {
+                fill_bitmask_candidates(vocab, ts, st, vocab.str_exit_rbracket.view_of(), mut mask)
+            } else {
+                fill_bitmask_candidates(vocab, ts, st, vocab.str_exit_rbrace.view_of(), mut mask)
+            }
+        }
+        return
+    }
+    fill_bitmask_trie(vocab, ts, st, mut mask)
+}
+
+@overflow(wrap)
+pub fn apply_bitmask_to_logits(mut logits: [f32], bitmask: [u32]) {
+    let n = logits.len()
+    let full_words = n >> 5
+    let neg_inf = std.f32.NEG_INFINITY
+    for w in 0..full_words {
+        let bits = bitmask[w]
+        if bits == 0xFFFF_FFFF {
+            continue
+        }
+        let base = w << 5
+        if bits == 0 {
+            for k in 0..32u64 {
+                logits[base + k] = neg_inf
+            }
+            continue
+        }
+        let inv = bits ^ 0xFFFF_FFFF
+        while inv != 0 {
+            let tz = std.u32.trailing_zeros(inv).to_u64()
+            logits[base + tz] = neg_inf
+            inv = inv & (inv - 1)
+        }
+    }
+    let rem_start = full_words << 5
+    if rem_start < n {
+        let bits = bitmask[full_words]
+        for idx in rem_start..n {
+            let bit = (idx - rem_start).to_u32()
+            if ((bits >> bit) & 1u32) == 0 {
+                logits[idx] = neg_inf
+            }
+        }
+    }
+}
+
+priv fn bitmask_has_any_bit(bitmask: [u32], vocab_size: u32) -> bool {
+    let full_words = (vocab_size >> 5).to_u64()
+    for w in 0..full_words {
+        if bitmask[w] != 0 {
+            return true
+        }
+    }
+    let rem = vocab_size & 31
+    if rem != 0 {
+        let mask: u32 = (1u32 << rem) - 1
+        if (bitmask[full_words] & mask) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub struct ToolCallGrammar {
+    priv tool_set: CompiledToolSet
+    priv state: JsonState
+    priv active: bool
+    priv mask_ready: bool
+    priv bitmask: Vec<u32>
+    pub vocab_size: u32
+    pub mask_words: u32
+    pub trigger_token_id: u32
+    pub end_token_id: u32
+    pub mask_calls: u64
+    pub mask_ns: u64
+}
+
+pub fn ToolCallGrammar.new(
+    vocab: ToolVocabIndex,
+    tools: [redquill_core.chat.ToolDef],
+) -> ToolCallGrammar fails { ToolGrammarError } {
+    if tools.len() == 0 {
+        fail ToolGrammarError.EmptyTools
+    }
+    ToolCallGrammar {
+        tool_set: compile_tool_set(tools)
+        state: initial_json_state()
+        active: false
+        mask_ready: false
+        bitmask: Vec.filled(vocab.mask_words.to_u64(), 0)
+        vocab_size: vocab.vocab_size
+        mask_words: vocab.mask_words
+        trigger_token_id: vocab.trigger_token_id
+        end_token_id: vocab.end_token_id
+        mask_calls: 0
+        mask_ns: 0
+    }
+}
+
+pub fn ToolCallGrammar.is_active(g: ToolCallGrammar) -> bool {
+    g.active
+}
+
+pub fn ToolCallGrammar.mask_us_per_tok(g: ToolCallGrammar) -> f64 {
+    if g.mask_calls == 0 {
+        0.0
+    } else {
+        (g.mask_ns.to_f64() / 1000.0) / g.mask_calls.to_f64()
+    }
+}
+
+pub fn ToolCallGrammar.is_token_allowed(g: ToolCallGrammar, vocab: ToolVocabIndex, tok_id: u32) -> bool {
+    if !g.active {
+        return true
+    }
+    if tok_id >= g.vocab_size {
+        return false
+    }
+    if g.mask_ready {
+        let word = (tok_id >> 5).to_u64()
+        let bit = tok_id & 31
+        return ((g.bitmask[word] >> bit) & 1u32) != 0
+    }
+    if tok_id == g.end_token_id {
+        return g.state.phase == .Done
+    }
+    let s = vocab.tok_off[tok_id.to_u64()].to_u64()
+    let e = vocab.tok_off[tok_id.to_u64() + 1].to_u64()
+    if e <= s {
+        return false
+    }
+    step_bytes(g.state, g.tool_set, vocab.tok_bytes.view_of()[s..e]) is .Some(_)
+}
+
+pub fn ToolCallGrammar.on_emitted_token(
+    mut g: ToolCallGrammar,
+    vocab: ToolVocabIndex,
+    tok_id: u32,
+) -> bool {
+    if !g.active {
+        if tok_id != g.trigger_token_id {
+            return true
+        }
+        g.state = initial_json_state()
+        g.active = true
+        g.mask_ready = false
+        return true
+    }
+
+    if tok_id == g.end_token_id {
+        let ok = g.state.phase == .Done
+        g.state = initial_json_state()
+        g.active = false
+        g.mask_ready = false
+        return ok
+    }
+
+    if tok_id >= g.vocab_size {
+        g.state = initial_json_state()
+        g.active = false
+        g.mask_ready = false
+        return false
+    }
+
+    let s = vocab.tok_off[tok_id.to_u64()].to_u64()
+    let e = vocab.tok_off[tok_id.to_u64() + 1].to_u64()
+    if e <= s {
+        g.state = initial_json_state()
+        g.active = false
+        g.mask_ready = false
+        return false
+    }
+
+    let t0 = std.perf.now_ns()
+    let next_opt = step_bytes(g.state, g.tool_set, vocab.tok_bytes.view_of()[s..e])
+    g.mask_ns += std.perf.now_ns() - t0
+    match next_opt {
+        .Some(next_st) => {
+            g.state = next_st
+            g.mask_ready = false
+            true
+        }
+        .None => {
+            g.state = initial_json_state()
+            g.active = false
+            g.mask_ready = false
+            false
+        }
+    }
+}
+
+pub fn ToolCallGrammar.apply_mask(
+    mut g: ToolCallGrammar,
+    vocab: ToolVocabIndex,
+    mut logits: [f32],
+) -> bool {
+    if !g.active {
+        return true
+    }
+    let t0 = std.perf.now_ns()
+    if !g.mask_ready {
+        let mw = g.mask_words.to_u64()
+        fill_bitmask_for_state(vocab, g.tool_set, g.state, mut g.bitmask.slice_mut(0, mw))
+        g.mask_ready = true
+    }
+    if !bitmask_has_any_bit(g.bitmask.view_of(), g.vocab_size) {
+        g.state = initial_json_state()
+        g.active = false
+        g.mask_ready = false
+        return false
+    }
+    apply_bitmask_to_logits(mut logits, g.bitmask.view_of())
+    g.mask_ns += std.perf.now_ns() - t0
+    g.mask_calls += 1
+    true
+}
