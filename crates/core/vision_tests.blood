@@ -1,0 +1,227 @@
+namespace redquill_core.vision
+
+priv fn approx_eq(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn f32_bytes(xs: [f32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..xs.len() {
+        b.push_u32_le(std.f32.to_bits(xs[i]))
+    }
+    b
+}
+
+test "preprocess aligns dimensions and applies negative one pad before normalization" {
+    let w: u32 = 256
+    let h: u32 = 256
+    let rgb: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 3, 0)
+    rgb[0] = 255
+    rgb[1] = 128
+    rgb[2] = 0
+
+    let inp = preprocess_rgb_inkling2v(rgb.view_of(), w, h, DEFAULT_MAX_PIXELS)?
+    assert inp.orig_width == 256
+    assert inp.orig_height == 256
+    assert inp.resized_width == 256
+    assert inp.resized_height == 256
+    assert inp.width == 280
+    assert inp.height == 280
+    assert inp.patch_w == 14
+    assert inp.patch_h == 14
+    assert inp.merged_w == 7
+    assert inp.merged_h == 7
+    assert inp.pixels_chw.len() == 3 * 280 * 280
+
+    let plane: u64 = 280 * 280
+    assert approx_eq(inp.pixels_chw[0], 1.0, 1.0e-6)
+    assert approx_eq(inp.pixels_chw[plane], (128.0 - 127.5) / 127.5, 1.0e-6)
+    assert approx_eq(inp.pixels_chw[2 * plane], -1.0, 1.0e-6)
+
+    let pad_expected: f32 = (-1.0 - 127.5) / 127.5
+    assert approx_eq(pad_expected, -1.0078431, 1.0e-6)
+    let pad_x_idx: u64 = 256
+    assert approx_eq(inp.pixels_chw[pad_x_idx], pad_expected, 1.0e-6)
+    assert approx_eq(inp.pixels_chw[plane + pad_x_idx], pad_expected, 1.0e-6)
+    assert approx_eq(inp.pixels_chw[2 * plane + pad_x_idx], pad_expected, 1.0e-6)
+
+    let pad_y_idx: u64 = 256 * 280
+    assert approx_eq(inp.pixels_chw[pad_y_idx], pad_expected, 1.0e-6)
+    assert approx_eq(inp.pixels_chw[plane + pad_y_idx], pad_expected, 1.0e-6)
+    assert approx_eq(inp.pixels_chw[2 * plane + pad_y_idx], pad_expected, 1.0e-6)
+}
+
+test "preprocess aligns rectangular 512x192 to 520x200 without downscaling" {
+    let w: u32 = 512
+    let h: u32 = 192
+    let rgb: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 3, 64)
+    let inp = preprocess_rgb_inkling2v(rgb.view_of(), w, h, DEFAULT_MAX_PIXELS)?
+    assert inp.width == 520
+    assert inp.height == 200
+    assert inp.patch_w == 26
+    assert inp.patch_h == 10
+    assert inp.merged_w == 13
+    assert inp.merged_h == 5
+}
+
+test "preprocess triggers bicubic downscale when aligned area exceeds max pixels" {
+    let (rw, rh) = calc_downscale_size(2560, 1440, 40, DEFAULT_MAX_PIXELS)
+    assert rw % 40 == 0
+    assert rh % 40 == 0
+    assert rw.to_u64() * rh.to_u64() <= DEFAULT_MAX_PIXELS.to_u64()
+    assert rw > rh
+
+    let w: u32 = 120
+    let h: u32 = 80
+    let rgb: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 3, 200)
+    let inp = preprocess_rgb_inkling2v(rgb.view_of(), w, h, 3200)?
+    assert inp.width % 40 == 0
+    assert inp.height % 40 == 0
+    assert inp.width.to_u64() * inp.height.to_u64() <= 3200
+    assert inp.resized_width == inp.width
+    assert inp.resized_height == inp.height
+    let expected = (200.0 - 127.5) / 127.5
+    assert approx_eq(inp.pixels_chw[0], expected, 1.0e-2)
+}
+
+test "bilinear position embedding interpolation matches align_corners false for 14x14 and 26x10" {
+    let base: u64 = 32
+    let d_vit: u64 = 2
+    let grid: Vec<f32> = Vec.filled(base * base * d_vit, 0.0)
+    for y in 0..base {
+        for x in 0..base {
+            let off = (y * base + x) * d_vit
+            grid[off] = x.to_f32()
+            grid[off + 1] = y.to_f32()
+        }
+    }
+    let bytes = f32_bytes(grid.view_of())
+
+    let out14 = interpolate_pos_embd_bilinear(bytes.view_of(), base, d_vit, 14, 14)
+    assert out14.len() == 14 * 14 * d_vit
+    for y in 0..14u64 {
+        let sy = (y.to_f32() + 0.5) * (32.0 / 14.0) - 0.5
+        for x in 0..14u64 {
+            let sx = (x.to_f32() + 0.5) * (32.0 / 14.0) - 0.5
+            let off = (y * 14 + x) * d_vit
+            assert approx_eq(out14[off], sx, 1.0e-4)
+            assert approx_eq(out14[off + 1], sy, 1.0e-4)
+        }
+    }
+
+    let out26x10 = interpolate_pos_embd_bilinear(bytes.view_of(), base, d_vit, 26, 10)
+    assert out26x10.len() == 26 * 10 * d_vit
+    let sy0 = 0.5 * (32.0 / 10.0) - 0.5
+    let sx0 = 0.5 * (32.0 / 26.0) - 0.5
+    assert approx_eq(out26x10[0], sx0, 1.0e-4)
+    assert approx_eq(out26x10[1], sy0, 1.0e-4)
+    let last = (9 * 26 + 25) * d_vit
+    let sx_last = 25.5 * (32.0 / 26.0) - 0.5
+    let sy_last = 9.5 * (32.0 / 10.0) - 0.5
+    assert approx_eq(out26x10[last], sx_last, 1.0e-4)
+    assert approx_eq(out26x10[last + 1], sy_last, 1.0e-4)
+}
+
+test "2D adjacent-pair RoPE keeps CLS invariant and rotates width and height halves separately" {
+    let head_dim: u64 = 64
+    let table = build_rope_2d_table(2, 2, head_dim, 10000.0)
+    assert table.n_pos == 5
+    assert table.quarter_dim == 16
+
+    let x: Vec<f32> = Vec.filled(5 * head_dim, 0.0)
+    for t in 0..5u64 {
+        let base = t * head_dim
+        x[base] = 1.0
+        x[base + 1] = 0.0
+        x[base + 32] = 0.0
+        x[base + 33] = 1.0
+    }
+    apply_rope_2d_in_place(mut x.slice_mut(0, 5 * head_dim), 1, head_dim, table)
+
+    assert approx_eq(x[0], 1.0, 1.0e-6)
+    assert approx_eq(x[1], 0.0, 1.0e-6)
+    assert approx_eq(x[32], 0.0, 1.0e-6)
+    assert approx_eq(x[33], 1.0, 1.0e-6)
+
+    let p10_base = (1 + 0 * 2 + 1) * head_dim
+    let (s2, c2) = std.f32.sin_cos(2.0)
+    let (s1, c1) = std.f32.sin_cos(1.0)
+    assert approx_eq(x[p10_base], c2, 1.0e-5)
+    assert approx_eq(x[p10_base + 1], s2, 1.0e-5)
+    assert approx_eq(x[p10_base + 32], -s1, 1.0e-5)
+    assert approx_eq(x[p10_base + 33], c1, 1.0e-5)
+
+    let p01_base = (1 + 1 * 2 + 0) * head_dim
+    assert approx_eq(x[p01_base], c1, 1.0e-5)
+    assert approx_eq(x[p01_base + 1], s1, 1.0e-5)
+    assert approx_eq(x[p01_base + 32], -s2, 1.0e-5)
+    assert approx_eq(x[p01_base + 33], c2, 1.0e-5)
+}
+
+test "gelu_erf matches exact Gaussian CDF values including negative tail" {
+    assert approx_eq(gelu_erf(0.0), 0.0, 1.0e-7)
+    assert approx_eq(gelu_erf(1.0), 0.8413447, 1.0e-5)
+    assert approx_eq(gelu_erf(-1.0), -0.15865525, 1.0e-5)
+    assert approx_eq(gelu_erf(2.0), 1.9544997, 1.0e-5)
+    assert approx_eq(gelu_erf(-6.0), -5.9195e-9, 1.0e-7)
+}
+
+test "spatial merge 2x2 packs row-major (dy, dx) sub-patches" {
+    let patch_w: u64 = 4
+    let patch_h: u64 = 2
+    let d_vit: u64 = 2
+    let patches: Vec<f32> = Vec.filled(patch_w * patch_h * d_vit, 0.0)
+    for py in 0..patch_h {
+        for px in 0..patch_w {
+            let off = (py * patch_w + px) * d_vit
+            patches[off] = (py * 10 + px).to_f32()
+            patches[off + 1] = (py * 10 + px).to_f32() + 0.5
+        }
+    }
+    let merged = spatial_merge_2x2(patches.view_of(), patch_w, patch_h, d_vit)
+    assert merged.len() == 2 * 8
+
+    assert approx_eq(merged[0], 0.0, 1.0e-6)
+    assert approx_eq(merged[2], 1.0, 1.0e-6)
+    assert approx_eq(merged[4], 10.0, 1.0e-6)
+    assert approx_eq(merged[6], 11.0, 1.0e-6)
+
+    assert approx_eq(merged[8], 2.0, 1.0e-6)
+    assert approx_eq(merged[10], 3.0, 1.0e-6)
+    assert approx_eq(merged[12], 12.0, 1.0e-6)
+    assert approx_eq(merged[14], 13.0, 1.0e-6)
+}
+
+test "PNG, JPEG, BMP, and base64 data URL decode cleanly to RGB" {
+    let rgba: Vec<u8> = [
+        10, 20, 30, 255, 40, 50, 60, 255,
+        70, 80, 90, 255, 100, 110, 120, 255,
+    ]
+    let src = image.Image { w: 2, h: 2, pixels: rgba }
+    let png = image.png_encode(src)?
+    let rgb = decode_image_rgb(png.view_of())?
+    assert rgb.width == 2
+    assert rgb.height == 2
+    assert rgb.rgb.len() == 12
+    assert rgb.rgb[0] == 10 && rgb.rgb[1] == 20 && rgb.rgb[2] == 30
+    assert rgb.rgb[9] == 100 && rgb.rgb[10] == 110 && rgb.rgb[11] == 120
+
+    let bmp = image.bmp_encode(src)?
+    let rgb_bmp = decode_image_rgb(bmp.view_of())?
+    assert rgb_bmp.width == 2
+    assert rgb_bmp.height == 2
+    assert rgb_bmp.rgb[0] == 10 && rgb_bmp.rgb[1] == 20 && rgb_bmp.rgb[2] == 30
+
+    let jpg = image.jpeg_encode(src, 95)?
+    let rgb_jpg = decode_image_rgb(jpg.view_of())?
+    assert rgb_jpg.width == 2
+    assert rgb_jpg.height == 2
+    assert rgb_jpg.rgb.len() == 12
+
+    let b64 = std.enc.base64_str(png.view_of(), .Standard)
+    let url = "data:image/png;base64,$b64"
+    let from_url = decode_data_url_rgb(url)?
+    assert from_url.width == 2
+    assert from_url.height == 2
+    assert from_url.rgb[3] == 40 && from_url.rgb[4] == 50 && from_url.rgb[5] == 60
+}

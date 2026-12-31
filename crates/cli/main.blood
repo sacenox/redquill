@@ -2159,15 +2159,267 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
     write_stdout(text)
 }
 
+priv struct VisionCheckArgs {
+    mmproj_path: str
+    image_path: str
+    oracle_path: Option<str>
+    max_pixels: u32
+}
+
+priv fn parse_vision_check_args(args: [str]) -> VisionCheckArgs fails { CliArgError } {
+    if args.len() < 3 {
+        fail CliArgError.Usage
+    }
+    let mmproj_path = args[1].clone()
+    let image_path = args[2].clone()
+    let oracle_path: Option<str> = .None
+    let max_pixels: u32 = redquill_core.vision.DEFAULT_MAX_PIXELS
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if a == "--oracle" {
+            if i + 1 >= args.len() {
+                fail CliArgError.Message { text: "missing path after --oracle" }
+            }
+            oracle_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--max-pixels" {
+            if i + 1 >= args.len() {
+                fail CliArgError.Message { text: "missing integer after --max-pixels" }
+            }
+            let .Some(v) = parse_u32_arg(args[i + 1], true) else {
+                fail CliArgError.Message { text: "invalid --max-pixels value '${args[i + 1]}'" }
+            }
+            max_pixels = v
+            i += 2
+        } else {
+            fail CliArgError.Message { text: "unknown vision-check flag '$a'" }
+        }
+    }
+    VisionCheckArgs { mmproj_path, image_path, oracle_path, max_pixels }
+}
+
+priv fn format_f64_6(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "nan"
+    }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = std.f64.floor(av * 1_000_000.0 + 0.5).to_u64()
+    let whole = scaled / 1_000_000
+    let frac = scaled % 1_000_000
+    let sign = if neg { "-" } else { "" }
+    let pad = if frac < 10 {
+        "00000"
+    } else if frac < 100 {
+        "0000"
+    } else if frac < 1000 {
+        "000"
+    } else if frac < 10000 {
+        "00"
+    } else if frac < 100000 {
+        "0"
+    } else {
+        ""
+    }
+    "$sign$whole.$pad$frac"
+}
+
+priv fn close_mmproj(move mmproj: redquill_core.vision.MmprojModel, path: str) -> bool needs { std.sys.Stdio } {
+    mmproj.close() catch {
+        err => {
+            std.sys.Stdio.eprintln("error: munmap '$path' failed (${err.name()}: ${err.message()})")
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let map = std.os.mmap_ro(cfg_args.mmproj_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap '${cfg_args.mmproj_path}' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let mmproj = redquill_core.vision.MmprojModel.from_map(move map) catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code }
+            std.sys.Stdio.eprintln("error: munmap '${cfg_args.mmproj_path}' failed (${e.name()}: ${e.message()})")
+            return 1
+        }
+        err => {
+            std.sys.Stdio.eprintln("error: parse mmproj '${cfg_args.mmproj_path}' failed: ${err.describe()}")
+            return 1
+        }
+    }
+
+    let img_bytes = std.sys.Fs.read(cfg_args.image_path) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: failed to read image '$path'")
+            let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+            return 1
+        }
+    }
+    let rgb = redquill_core.vision.decode_image_rgb(img_bytes.view_of()) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: decode image '${cfg_args.image_path}' failed: ${err.describe()}")
+            let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+            return 1
+        }
+    }
+    let inp = redquill_core.vision.preprocess_rgb_with_config(
+        rgb.rgb.view_of(),
+        rgb.width,
+        rgb.height,
+        mmproj.parsed.config,
+        cfg_args.max_pixels,
+    ) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: preprocess '${cfg_args.image_path}' failed: ${err.describe()}")
+            let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+            return 1
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let emb = redquill_core.vision.encode_vision_cpu(mmproj, inp) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: vision encode failed: ${err.describe()}")
+            let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+            return 1
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let elapsed_ms = elapsed_ns.to_f64() / 1_000_000.0
+
+    let mc = mmproj.parsed.config
+    let dc = mmproj.parsed.dtype_counts
+    let total_tensors = mmproj.parsed.tensors.len()
+
+    let n = emb.data.len()
+    let nan_count: u64 = 0
+    let min_v = std.f32.INFINITY
+    let max_v = std.f32.NEG_INFINITY
+    let sum_v: f64 = 0.0
+    for i in 0..n {
+        let v = emb.data[i]
+        if !std.f32.is_finite(v) {
+            nan_count += 1
+        } else {
+            if v < min_v { min_v = v }
+            if v > max_v { max_v = v }
+            sum_v += v.to_f64()
+        }
+    }
+    let mean_v = if n > 0 { sum_v / n.to_f64() } else { 0.0 }
+    let var_sum: f64 = 0.0
+    for i in 0..n {
+        let v = emb.data[i]
+        if std.f32.is_finite(v) {
+            let d = v.to_f64() - mean_v
+            var_sum += d * d
+        }
+    }
+    let std_v = if n > 0 { std.f64.sqrt(var_sum / n.to_f64()) } else { 0.0 }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("mmproj: ${cfg_args.mmproj_path} | tensors=$total_tensors (F32=${dc.f32}, BF16=${dc.bf16}) | d_vit=${mc.embedding_length} | layers=${mc.block_count} | proj_dim=${mc.projection_dim}\n")
+    out.push_str("image: ${cfg_args.image_path} | orig=${inp.orig_width}x${inp.orig_height} -> aligned=${inp.width}x${inp.height} | patches=${inp.patch_w}x${inp.patch_h} | merged=${emb.merged_w}x${emb.merged_h} (${emb.n_tokens} tokens)\n")
+    out.push_str("encode: ${format_f64_2(elapsed_ms)} ms | floats=$n | nan=$nan_count | min=${format_f64_6(min_v.to_f64())} | max=${format_f64_6(max_v.to_f64())} | mean=${format_f64_6(mean_v)} | std=${format_f64_6(std_v)}\n")
+    out.push_str("first_8: [")
+    let f8 = if n < 8 { n } else { 8 }
+    for i in 0..f8 {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(format_f64_6(emb.data[i].to_f64()))
+    }
+    out.push_str("]\n")
+
+    let exit_code: u8 = if nan_count > 0 { 1 } else { 0 }
+
+    if cfg_args.oracle_path is .Some(opath) {
+        let obytes = std.sys.Fs.read(opath) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("error: failed to read oracle '$path'")
+                let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+                return 1
+            }
+        }
+        let expected_bytes = n * 4
+        if obytes.len() != expected_bytes {
+            std.sys.Stdio.eprintln("error: oracle '$opath' has ${obytes.len()} bytes, expected $expected_bytes (${emb.n_tokens} x ${emb.proj_dim} f32)")
+            let _ = close_mmproj(move mmproj, cfg_args.mmproj_path)
+            return 1
+        }
+        let dot: f64 = 0.0
+        let na: f64 = 0.0
+        let nb: f64 = 0.0
+        let sq_err: f64 = 0.0
+        let sum_abs: f64 = 0.0
+        let max_abs: f64 = 0.0
+        for i in 0..n {
+            let a = emb.data[i].to_f64()
+            let b = redquill_core.dequant.read_f32(obytes.view_of(), i).to_f64()
+            dot += a * b
+            na += a * a
+            nb += b * b
+            let diff = a - b
+            let ad = if diff < 0.0 { -diff } else { diff }
+            sq_err += diff * diff
+            sum_abs += ad
+            if ad > max_abs {
+                max_abs = ad
+            }
+        }
+        let cos_global = if na > 0.0 && nb > 0.0 { dot / (std.f64.sqrt(na) * std.f64.sqrt(nb)) } else { 0.0 }
+        let rmse = if n > 0 { std.f64.sqrt(sq_err / n.to_f64()) } else { 0.0 }
+        let mean_abs = if n > 0 { sum_abs / n.to_f64() } else { 0.0 }
+
+        let min_tok_cos: f64 = 1.0
+        let pdim = emb.proj_dim.to_u64()
+        for t in 0..emb.n_tokens.to_u64() {
+            let base = t * pdim
+            let td: f64 = 0.0
+            let tna: f64 = 0.0
+            let tnb: f64 = 0.0
+            for d in 0..pdim {
+                let a = emb.data[base + d].to_f64()
+                let b = redquill_core.dequant.read_f32(obytes.view_of(), base + d).to_f64()
+                td += a * b
+                tna += a * a
+                tnb += b * b
+            }
+            let tc = if tna > 0.0 && tnb > 0.0 { td / (std.f64.sqrt(tna) * std.f64.sqrt(tnb)) } else { 0.0 }
+            if tc < min_tok_cos {
+                min_tok_cos = tc
+            }
+        }
+        out.push_str("oracle: $opath | cosine=${format_f64_6(cos_global)} | min_tok_cosine=${format_f64_6(min_tok_cos)} | rmse=${format_f64_6(rmse)} | mean_abs=${format_f64_6(mean_abs)} | max_abs=${format_f64_6(max_abs)}\n")
+    }
+
+    if !close_mmproj(move mmproj, cfg_args.mmproj_path) {
+        return 1
+    }
+    let text = out.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: UTF-8 formatting failure")
+            return 1
+        }
+    }
+    let wr = write_stdout(text)
+    if wr != 0 { wr } else { exit_code }
+}
+
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: redquill <command> [args]")
-    std.sys.Stdio.eprintln("  inspect  <model.gguf>")
+    std.sys.Stdio.eprintln("  inspect      <model.gguf>")
     std.sys.Stdio.eprintln("  probe")
-    std.sys.Stdio.eprintln("  tokenize <model.gguf> <text> [--no-parse-special]")
-    std.sys.Stdio.eprintln("  run      <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  eval-ids <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  bench    <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  serve    <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  tokenize     <model.gguf> <text> [--no-parse-special]")
+    std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  eval-ids     <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  bench        <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  vision-check <mmproj.gguf> <image> [--oracle <embd.f32>] [--max-pixels N]")
     2
 }
 
@@ -2240,6 +2492,12 @@ pub fn main() -> u8 {
                 }
             }
             return redquill.server.run_serve(serve_cfg)
+        }
+        if cmd == "vision-check" {
+            let vc_cfg = parse_vision_check_args(args.view_of()) catch {
+                err => return handle_arg_error(err)
+            }
+            return run_vision_check(vc_cfg)
         }
         usage()
     }

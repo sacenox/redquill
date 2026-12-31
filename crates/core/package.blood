@@ -1,4 +1,5 @@
 Package {
     name: "redquill_core"
     caps: []
+    deps: [Dep { name: "image", source: .Blood }]
 }

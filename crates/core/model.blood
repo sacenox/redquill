@@ -84,12 +84,14 @@ pub struct ForwardResult {
 pub enum ModelError {
     TokenOutOfRange { token_id: u32, vocab_size: u32 }
     ContextFull { pos: u32, max_ctx: u32 }
+    EmbeddingLengthMismatch { got: u64, expected: u64 }
 }
 
 pub fn ModelError.describe(e: ModelError) -> str {
     match e {
         .TokenOutOfRange { token_id, vocab_size } => "token id $token_id out of range (vocab_size=$vocab_size)"
         .ContextFull { pos, max_ctx } => "context position $pos exceeds max_ctx $max_ctx"
+        .EmbeddingLengthMismatch { got, expected } => "embedding length $got does not match model dimension $expected"
     }
 }
 
@@ -675,51 +677,22 @@ priv fn run_layer(
     l_out
 }
 
-pub fn forward_token(
+priv fn forward_hidden_cpu(
     gguf: redquill_core.gguf.MappedGguf,
     weights: Inkling2Weights,
-    token_id: u32,
+    move cur_in: Vec<f32>,
     mode: ForwardMode,
     record_checkpoints: bool,
+    move checkpoints_in: Vec<Checkpoint>,
     mut state: redquill_core.state.InferenceState,
-) -> ForwardResult needs { std.tasks.Tasks } fails { ModelError } {
+) -> ForwardResult needs { std.tasks.Tasks } {
     let cfg = gguf.parsed.config
-    if token_id >= cfg.vocab_size {
-        fail ModelError.TokenOutOfRange { token_id, vocab_size: cfg.vocab_size }
-    }
-    if state.full_kv_len >= state.max_ctx {
-        fail ModelError.ContextFull { pos: state.full_kv_len, max_ctx: state.max_ctx }
-    }
-
     let pos = state.pos
     let file_bytes = gguf.bytes()
     let d_model = cfg.embedding_length.to_u64()
     let eps = cfg.rms_norm_eps
-    let checkpoints: Vec<Checkpoint> = []
-
-    let embd_all = slice_tref(file_bytes, weights.token_embd)
-    let embd_row_bytes = (d_model / weights.token_embd.dtype.block_elements()) * weights.token_embd.dtype.block_bytes()
-    let embd_off = token_id.to_u64() * embd_row_bytes
-    let embd: Vec<f32> = Vec.filled(d_model, 0.0)
-    redquill_core.dequant.dequant_row(
-        weights.token_embd.dtype,
-        embd_all[embd_off..embd_off + embd_row_bytes],
-        mut embd.slice_mut(0, d_model),
-    )
-
-    if record_checkpoints {
-        checkpoints.push(make_checkpoint("embd", embd.view_of()))
-    }
-
-    let cur: Vec<f32> = Vec.filled(d_model, 0.0)
-    redquill_core.ops.rms_norm_no_weight(embd.view_of(), eps, mut cur.slice_mut(0, d_model))
-    if record_checkpoints {
-        checkpoints.push(make_checkpoint("norm", cur.view_of()))
-    }
-    let tok_norm_bytes = slice_tref(file_bytes, weights.token_embd_norm)
-    for i in 0..d_model {
-        cur[i] = cur[i] * redquill_core.dequant.read_f32(tok_norm_bytes, i)
-    }
+    let cur = cur_in
+    let checkpoints = checkpoints_in
 
     let tau = redquill_core.ops.full_layer_tau(pos, cfg.log_scale_floor, cfg.log_scale_alpha)
     let blocks: Vec<Vec<f32>> = []
@@ -836,4 +809,76 @@ pub fn forward_token(
     }
 
     ForwardResult { logits, checkpoints }
+}
+
+pub fn forward_embedding_cpu(
+    gguf: redquill_core.gguf.MappedGguf,
+    weights: Inkling2Weights,
+    embedding: [f32],
+    mode: ForwardMode,
+    record_checkpoints: bool,
+    mut state: redquill_core.state.InferenceState,
+) -> ForwardResult needs { std.tasks.Tasks } fails { ModelError } {
+    let cfg = gguf.parsed.config
+    let d_model = cfg.embedding_length.to_u64()
+    if embedding.len() != d_model {
+        fail ModelError.EmbeddingLengthMismatch { got: embedding.len(), expected: d_model }
+    }
+    if state.full_kv_len >= state.max_ctx {
+        fail ModelError.ContextFull { pos: state.full_kv_len, max_ctx: state.max_ctx }
+    }
+    let cur = embedding.to_vec()
+    let checkpoints: Vec<Checkpoint> = []
+    if record_checkpoints {
+        checkpoints.push(make_checkpoint("embd_direct", cur.view_of()))
+    }
+    forward_hidden_cpu(gguf, weights, move cur, mode, record_checkpoints, move checkpoints, mut state)
+}
+
+pub fn forward_token(
+    gguf: redquill_core.gguf.MappedGguf,
+    weights: Inkling2Weights,
+    token_id: u32,
+    mode: ForwardMode,
+    record_checkpoints: bool,
+    mut state: redquill_core.state.InferenceState,
+) -> ForwardResult needs { std.tasks.Tasks } fails { ModelError } {
+    let cfg = gguf.parsed.config
+    if token_id >= cfg.vocab_size {
+        fail ModelError.TokenOutOfRange { token_id, vocab_size: cfg.vocab_size }
+    }
+    if state.full_kv_len >= state.max_ctx {
+        fail ModelError.ContextFull { pos: state.full_kv_len, max_ctx: state.max_ctx }
+    }
+
+    let file_bytes = gguf.bytes()
+    let d_model = cfg.embedding_length.to_u64()
+    let eps = cfg.rms_norm_eps
+    let checkpoints: Vec<Checkpoint> = []
+
+    let embd_all = slice_tref(file_bytes, weights.token_embd)
+    let embd_row_bytes = (d_model / weights.token_embd.dtype.block_elements()) * weights.token_embd.dtype.block_bytes()
+    let embd_off = token_id.to_u64() * embd_row_bytes
+    let embd: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.dequant.dequant_row(
+        weights.token_embd.dtype,
+        embd_all[embd_off..embd_off + embd_row_bytes],
+        mut embd.slice_mut(0, d_model),
+    )
+
+    if record_checkpoints {
+        checkpoints.push(make_checkpoint("embd", embd.view_of()))
+    }
+
+    let cur: Vec<f32> = Vec.filled(d_model, 0.0)
+    redquill_core.ops.rms_norm_no_weight(embd.view_of(), eps, mut cur.slice_mut(0, d_model))
+    if record_checkpoints {
+        checkpoints.push(make_checkpoint("norm", cur.view_of()))
+    }
+    let tok_norm_bytes = slice_tref(file_bytes, weights.token_embd_norm)
+    for i in 0..d_model {
+        cur[i] = cur[i] * redquill_core.dequant.read_f32(tok_norm_bytes, i)
+    }
+
+    forward_hidden_cpu(gguf, weights, move cur, mode, record_checkpoints, move checkpoints, mut state)
 }

@@ -1,0 +1,1869 @@
+namespace redquill_core.vision
+
+const GGUF_MAGIC: [u8; 4] = b"GGUF"
+const GGUF_VERSION_3: u32 = 3
+const DEFAULT_ALIGNMENT: u64 = 32
+const MAX_TENSOR_DIMS: u32 = 4
+
+const KV_UINT8: u32 = 0
+const KV_INT8: u32 = 1
+const KV_UINT16: u32 = 2
+const KV_INT16: u32 = 3
+const KV_UINT32: u32 = 4
+const KV_INT32: u32 = 5
+const KV_FLOAT32: u32 = 6
+const KV_BOOL: u32 = 7
+const KV_STRING: u32 = 8
+const KV_ARRAY: u32 = 9
+const KV_UINT64: u32 = 10
+const KV_INT64: u32 = 11
+const KV_FLOAT64: u32 = 12
+
+const INV_SQRT_2: f32 = 0.7071067811865475
+
+pub const DEFAULT_PATCH_SIZE: u32 = 20
+pub const DEFAULT_MERGE_SIZE: u32 = 2
+pub const DEFAULT_ALIGN: u32 = 40
+pub const DEFAULT_MIN_PIXELS: u32 = 1600
+pub const DEFAULT_MAX_PIXELS: u32 = 1_638_400
+pub const DEFAULT_ROPE_THETA: f32 = 10000.0
+
+priv enum KvValue {
+    U8(u8)
+    I8(i8)
+    U16(u16)
+    I16(i16)
+    U32(u32)
+    I32(i32)
+    F32(f32)
+    Bool(bool)
+    Str(str)
+    U64(u64)
+    I64(i64)
+    F64(f64)
+    Array { elem_type: u32, len: u64, data_offset: u64, data_end: u64 }
+}
+
+pub enum VisionError {
+    InvalidImage { reason: str }
+    UnsupportedImage { reason: str }
+    ImageTooLarge { w: u32, h: u32 }
+    InvalidDimensions { w: u32, h: u32 }
+    InvalidInput { reason: str }
+}
+
+pub fn VisionError.describe(e: VisionError) -> str {
+    match e {
+        .InvalidImage { reason } => "invalid image data: $reason"
+        .UnsupportedImage { reason } => "unsupported image format: $reason"
+        .ImageTooLarge { w, h } => "image ${w}x${h} exceeds pixel decode limit"
+        .InvalidDimensions { w, h } => "invalid image dimensions ${w}x${h}"
+        .InvalidInput { reason } => "invalid vision input: $reason"
+    }
+}
+
+pub struct RgbImage {
+    pub width: u32
+    pub height: u32
+    pub rgb: Vec<u8>
+}
+
+pub struct VisionInput {
+    pub orig_width: u32
+    pub orig_height: u32
+    pub resized_width: u32
+    pub resized_height: u32
+    pub width: u32
+    pub height: u32
+    pub patch_w: u32
+    pub patch_h: u32
+    pub merged_w: u32
+    pub merged_h: u32
+    pub pixels_chw: Vec<f32>
+}
+
+pub struct VisionEmbeddings {
+    pub n_tokens: u32
+    pub proj_dim: u32
+    pub merged_w: u32
+    pub merged_h: u32
+    pub data: Vec<f32>
+}
+
+pub struct MmprojConfig {
+    pub name: str
+    pub architecture: str
+    pub projector_type: str
+    pub image_size: u32
+    pub patch_size: u32
+    pub spatial_merge_size: u32
+    pub embedding_length: u32
+    pub feed_forward_length: u32
+    pub block_count: u32
+    pub head_count: u32
+    pub head_dim: u32
+    pub projection_dim: u32
+    pub layer_norm_eps: f32
+    pub rope_theta: f32
+    pub image_mean: [f32; 3]
+    pub image_std: [f32; 3]
+}
+
+pub struct VitLayerWeights {
+    pub ln1_weight: redquill_core.gguf.TensorRef
+    pub ln1_bias: redquill_core.gguf.TensorRef
+    pub attn_q_weight: redquill_core.gguf.TensorRef
+    pub attn_q_bias: redquill_core.gguf.TensorRef
+    pub attn_k_weight: redquill_core.gguf.TensorRef
+    pub attn_k_bias: redquill_core.gguf.TensorRef
+    pub attn_v_weight: redquill_core.gguf.TensorRef
+    pub attn_v_bias: redquill_core.gguf.TensorRef
+    pub attn_out_weight: redquill_core.gguf.TensorRef
+    pub attn_out_bias: redquill_core.gguf.TensorRef
+    pub ls1_weight: redquill_core.gguf.TensorRef
+    pub ln2_weight: redquill_core.gguf.TensorRef
+    pub ln2_bias: redquill_core.gguf.TensorRef
+    pub ffn_up_weight: redquill_core.gguf.TensorRef
+    pub ffn_up_bias: redquill_core.gguf.TensorRef
+    pub ffn_down_weight: redquill_core.gguf.TensorRef
+    pub ffn_down_bias: redquill_core.gguf.TensorRef
+    pub ls2_weight: redquill_core.gguf.TensorRef
+}
+
+pub struct MmprojWeights {
+    pub patch_embd_weight: redquill_core.gguf.TensorRef
+    pub position_embd_weight: redquill_core.gguf.TensorRef
+    pub class_embd: redquill_core.gguf.TensorRef
+    pub class_position_embd_weight: redquill_core.gguf.TensorRef
+    pub pre_ln_weight: redquill_core.gguf.TensorRef
+    pub pre_ln_bias: redquill_core.gguf.TensorRef
+    pub mm_1_weight: redquill_core.gguf.TensorRef
+    pub mm_2_weight: redquill_core.gguf.TensorRef
+    pub layers: Vec<VitLayerWeights>
+}
+
+pub struct ParsedMmprojGguf {
+    pub version: u32
+    pub alignment: u64
+    pub file_size: u64
+    pub data_offset: u64
+    pub kv_count: u64
+    pub config: MmprojConfig
+    pub weights: MmprojWeights
+    pub tensors: Vec<redquill_core.gguf.TensorInfo>
+    pub tensor_index: Map<str, u64>
+    pub dtype_counts: redquill_core.gguf.DtypeCounts
+    pub total_weight_bytes: u64
+}
+
+pub linear struct MmprojModel {
+    priv map: std.ReadMap
+    pub parsed: ParsedMmprojGguf
+}
+
+pub fn MmprojModel.from_map(move map: std.ReadMap) -> MmprojModel fails { redquill_core.gguf.GgufError, std.os.Errno } {
+    let res = try parse_mmproj_bytes(map.view_of())
+    match move res {
+        .Ok(parsed) => MmprojModel { map, parsed }
+        .Err(err) => {
+            map.close()?
+            fail err
+        }
+    }
+}
+
+pub fn MmprojModel.bytes(m: MmprojModel) -> [u8] {
+    m.map.view_of()
+}
+
+pub fn MmprojModel.tensor_slice(m: MmprojModel, tref: redquill_core.gguf.TensorRef) -> [u8] {
+    m.map.view_of()[tref.start..tref.end]
+}
+
+pub fn MmprojModel.close(move m: MmprojModel) fails { std.os.Errno } {
+    let MmprojModel { map, .. } = m
+    map.close()?
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u8() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 1 } }
+    v
+}
+
+priv fn read_i8(mut r: std.bytes.Reader) -> i8 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i8() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 1 } }
+    v
+}
+
+priv fn read_u16(mut r: std.bytes.Reader) -> u16 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u16_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 2 } }
+    v
+}
+
+priv fn read_i16(mut r: std.bytes.Reader) -> i16 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i16_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 2 } }
+    v
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u32_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 4 } }
+    v
+}
+
+priv fn read_i32(mut r: std.bytes.Reader) -> i32 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i32_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 4 } }
+    v
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.u64_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 8 } }
+    v
+}
+
+priv fn read_i64(mut r: std.bytes.Reader) -> i64 fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let .Some(v) = r.i64_le() else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: 8 } }
+    v
+}
+
+priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let raw = read_u8(mut r)?
+    if raw == 0 {
+        false
+    } else if raw == 1 {
+        true
+    } else {
+        fail redquill_core.gguf.GgufError.InvalidBool { at, raw }
+    }
+}
+
+priv fn read_gguf_str(mut r: std.bytes.Reader) -> str fails { redquill_core.gguf.GgufError } {
+    let n = read_u64(mut r)?
+    let at = r.pos()
+    let .Some(slice) = r.take(n) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: n } }
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail redquill_core.gguf.GgufError.InvalidUtf8 { at }
+    }
+}
+
+priv fn scalar_fixed_width(vtype: u32) -> Option<u64> {
+    match vtype {
+        0 | 1 | 7 => .Some(1)
+        2 | 3 => .Some(2)
+        4 | 5 | 6 => .Some(4)
+        10 | 11 | 12 => .Some(8)
+        _ => .None
+    }
+}
+
+priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64) fails { redquill_core.gguf.GgufError } {
+    if scalar_fixed_width(elem_type) is .Some(w) {
+        let at = r.pos()
+        if w > 0 && len > std.u64.MAX / w {
+            fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: std.u64.MAX }
+        }
+        let need = w * len
+        let .Some(_) = r.skip(need) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need } }
+        return
+    }
+    if elem_type == KV_STRING {
+        for _ in 0..len {
+            let n = read_u64(mut r)?
+            let at = r.pos()
+            let .Some(_) = r.skip(n) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: n } }
+        }
+        return
+    }
+    if elem_type == KV_ARRAY {
+        for _ in 0..len {
+            let nested_type = read_u32(mut r)?
+            let nested_len = read_u64(mut r)?
+            skip_array_elements(mut r, nested_type, nested_len)?
+        }
+        return
+    }
+    fail redquill_core.gguf.GgufError.UnknownValueType { at: r.pos(), raw: elem_type }
+}
+
+priv fn read_kv_value(mut r: std.bytes.Reader) -> KvValue fails { redquill_core.gguf.GgufError } {
+    let at = r.pos()
+    let vtype = read_u32(mut r)?
+    if vtype == KV_UINT8 { return KvValue.U8(read_u8(mut r)?) }
+    if vtype == KV_INT8 { return KvValue.I8(read_i8(mut r)?) }
+    if vtype == KV_UINT16 { return KvValue.U16(read_u16(mut r)?) }
+    if vtype == KV_INT16 { return KvValue.I16(read_i16(mut r)?) }
+    if vtype == KV_UINT32 { return KvValue.U32(read_u32(mut r)?) }
+    if vtype == KV_INT32 { return KvValue.I32(read_i32(mut r)?) }
+    if vtype == KV_FLOAT32 { return KvValue.F32(std.f32.from_bits(read_u32(mut r)?)) }
+    if vtype == KV_BOOL { return KvValue.Bool(read_bool(mut r)?) }
+    if vtype == KV_STRING { return KvValue.Str(read_gguf_str(mut r)?) }
+    if vtype == KV_UINT64 { return KvValue.U64(read_u64(mut r)?) }
+    if vtype == KV_INT64 { return KvValue.I64(read_i64(mut r)?) }
+    if vtype == KV_FLOAT64 { return KvValue.F64(std.f64.from_bits(read_u64(mut r)?)) }
+    if vtype == KV_ARRAY {
+        let elem_type = read_u32(mut r)?
+        let len = read_u64(mut r)?
+        let data_offset = r.pos()
+        skip_array_elements(mut r, elem_type, len)?
+        let data_end = r.pos()
+        return KvValue.Array { elem_type, len, data_offset, data_end }
+    }
+    fail redquill_core.gguf.GgufError.UnknownValueType { at, raw: vtype }
+}
+
+priv fn is_power_of_two(v: u64) -> bool {
+    v != 0 && (v & (v - 1)) == 0
+}
+
+priv fn align_up_u64(offset: u64, alignment: u64) -> u64 fails { redquill_core.gguf.GgufError } {
+    let rem = offset % alignment
+    if rem == 0 {
+        return offset
+    }
+    let pad = alignment - rem
+    if offset > std.u64.MAX - pad {
+        fail redquill_core.gguf.GgufError.InvalidAlignment { alignment }
+    }
+    offset + pad
+}
+
+priv fn kv_str(kvs: Map<str, KvValue>, key: str) -> str fails { redquill_core.gguf.GgufError } {
+    let .Some(val) = kvs.get_view(key) else {
+        fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() }
+    }
+    match val {
+        .Str(s) => s.clone()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "string" }
+    }
+}
+
+priv fn kv_str_opt(kvs: Map<str, KvValue>, key: str, fallback: str) -> str fails { redquill_core.gguf.GgufError } {
+    let .Some(val) = kvs.get_view(key) else {
+        return fallback.clone()
+    }
+    match val {
+        .Str(s) => s.clone()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "string" }
+    }
+}
+
+priv fn kv_bool(kvs: Map<str, KvValue>, key: str) -> bool fails { redquill_core.gguf.GgufError } {
+    let .Some(val) = kvs.get_view(key) else {
+        fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() }
+    }
+    match val {
+        .Bool(b) => b
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "bool" }
+    }
+}
+
+priv fn kv_u32(kvs: Map<str, KvValue>, key: str) -> u32 fails { redquill_core.gguf.GgufError } {
+    let .Some(val) = kvs.get_view(key) else {
+        fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() }
+    }
+    match val {
+        .U32(v) => v
+        .I32(v) => {
+            if v < 0 {
+                fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "non-negative u32" }
+            }
+            v.to_u32()
+        }
+        .U64(v) => {
+            if v > std.u32.MAX.to_u64() {
+                fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "u32" }
+            }
+            v.to_u32()
+        }
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "u32" }
+    }
+}
+
+priv fn kv_u64_opt(kvs: Map<str, KvValue>, key: str, fallback: u64) -> u64 fails { redquill_core.gguf.GgufError } {
+    let .Some(val) = kvs.get_view(key) else {
+        return fallback
+    }
+    match val {
+        .U64(v) => v
+        .U32(v) => v.to_u64()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "u64" }
+    }
+}
+
+priv fn kv_f32(kvs: Map<str, KvValue>, key: str) -> f32 fails { redquill_core.gguf.GgufError } {
+    let .Some(val) = kvs.get_view(key) else {
+        fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() }
+    }
+    match val {
+        .F32(v) => v
+        .F64(v) => v.to_f32()
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "f32" }
+    }
+}
+
+priv fn kv_f32_3(kvs: Map<str, KvValue>, key: str, bytes: [u8]) -> [f32; 3] fails { redquill_core.gguf.GgufError } {
+    let .Some(val) = kvs.get_view(key) else {
+        fail redquill_core.gguf.GgufError.MissingKey { key: key.clone() }
+    }
+    match val {
+        .Array { elem_type, len, data_offset, data_end } => {
+            if elem_type != KV_FLOAT32 || len != 3 || data_end - data_offset != 12 {
+                fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "f32[3]" }
+            }
+            let r = std.bytes.Reader.new(bytes[data_offset..data_end])
+            let c0 = std.f32.from_bits(read_u32(mut r)?)
+            let c1 = std.f32.from_bits(read_u32(mut r)?)
+            let c2 = std.f32.from_bits(read_u32(mut r)?)
+            [c0, c1, c2]
+        }
+        _ => fail redquill_core.gguf.GgufError.WrongKeyType { key: key.clone(), expected: "f32[3]" }
+    }
+}
+
+priv fn format_dims(dims: [u64]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    for i in 0..dims.len() {
+        if i > 0 {
+            b.push_str(", ")
+        }
+        b.push_u64(dims[i])
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+priv fn describe_shape_error(err: redquill_core.dtype.ShapeError) -> str {
+    match err {
+        .EmptyShape => "empty tensor shape"
+        .ZeroDim { dim_index } => "zero dimension at axis $dim_index"
+        .UnalignedInnerDim { inner_dim, block_elements, dtype } => "inner dim $inner_dim not divisible by ${dtype.name()} block size $block_elements"
+        .ByteSizeOverflow => "tensor byte size overflow"
+    }
+}
+
+priv fn resolve_tensor_ref(
+    tensors: [redquill_core.gguf.TensorInfo],
+    tensor_index: Map<str, u64>,
+    data_offset: u64,
+    name: str,
+    expected_dims: [u64],
+) -> redquill_core.gguf.TensorRef fails { redquill_core.gguf.GgufError } {
+    let .Some(idx) = tensor_index.get_view(name) else {
+        fail redquill_core.gguf.GgufError.MissingTensor { name: name.clone() }
+    }
+    let info = tensors[idx]
+    let n_dims = info.n_dims.to_u64()
+    let matches = if n_dims == expected_dims.len() {
+        let ok = true
+        for d in 0..n_dims {
+            if info.dims[d] != expected_dims[d] {
+                ok = false
+            }
+        }
+        ok
+    } else {
+        false
+    }
+    if !matches {
+        fail redquill_core.gguf.GgufError.TensorShapeMismatch {
+            name: name.clone()
+            expected: format_dims(expected_dims)
+            got: format_dims(info.dims[0..n_dims])
+        }
+    }
+    let start = data_offset + info.offset
+    let end = start + info.byte_size
+    redquill_core.gguf.TensorRef {
+        index: idx
+        dtype: info.dtype
+        start
+        end
+        n_dims: info.n_dims
+        dims: info.dims
+    }
+}
+
+priv fn resolve_tensor_ref_typed(
+    tensors: [redquill_core.gguf.TensorInfo],
+    tensor_index: Map<str, u64>,
+    data_offset: u64,
+    name: str,
+    expected_dtype: redquill_core.dtype.TensorDtype,
+    expected_dims: [u64],
+) -> redquill_core.gguf.TensorRef fails { redquill_core.gguf.GgufError } {
+    let tref = resolve_tensor_ref(tensors, tensor_index, data_offset, name, expected_dims)?
+    if tref.dtype != expected_dtype {
+        fail redquill_core.gguf.GgufError.TensorDtypeMismatch {
+            name: name.clone()
+            expected: expected_dtype
+            got: tref.dtype
+        }
+    }
+    tref
+}
+
+priv fn resolve_tensor_ref_bf16_or_f32(
+    tensors: [redquill_core.gguf.TensorInfo],
+    tensor_index: Map<str, u64>,
+    data_offset: u64,
+    name: str,
+    expected_dims: [u64],
+) -> redquill_core.gguf.TensorRef fails { redquill_core.gguf.GgufError } {
+    let tref = resolve_tensor_ref(tensors, tensor_index, data_offset, name, expected_dims)?
+    match tref.dtype {
+        .Bf16 | .F32 => tref
+        other => fail redquill_core.gguf.GgufError.TensorDtypeMismatch {
+            name: name.clone()
+            expected: .Bf16
+            got: other
+        }
+    }
+}
+
+priv fn validate_mmproj_config(kvs: Map<str, KvValue>, bytes: [u8]) -> MmprojConfig fails { redquill_core.gguf.GgufError } {
+    let architecture = kv_str(kvs, "general.architecture")?
+    if architecture != "clip" {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected general.architecture == 'clip', got '$architecture'" }
+    }
+    let gtype = kv_str_opt(kvs, "general.type", "mmproj")?
+    if gtype != "mmproj" {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected general.type == 'mmproj', got '$gtype'" }
+    }
+    let has_vision = kv_bool(kvs, "clip.has_vision_encoder")?
+    if !has_vision {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "clip.has_vision_encoder must be true" }
+    }
+    let projector_type = kv_str(kvs, "clip.vision.projector_type")?
+    if projector_type != "inkling2v" {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "expected clip.vision.projector_type == 'inkling2v', got '$projector_type'" }
+    }
+    let name = kv_str_opt(kvs, "general.name", "inkling2v")?
+    let image_size = kv_u32(kvs, "clip.vision.image_size")?
+    let patch_size = kv_u32(kvs, "clip.vision.patch_size")?
+    let spatial_merge_size = kv_u32(kvs, "clip.vision.spatial_merge_size")?
+    let embedding_length = kv_u32(kvs, "clip.vision.embedding_length")?
+    let feed_forward_length = kv_u32(kvs, "clip.vision.feed_forward_length")?
+    let block_count = kv_u32(kvs, "clip.vision.block_count")?
+    let head_count = kv_u32(kvs, "clip.vision.attention.head_count")?
+    let projection_dim = kv_u32(kvs, "clip.vision.projection_dim")?
+    let layer_norm_eps = kv_f32(kvs, "clip.vision.attention.layer_norm_epsilon")?
+    let image_mean = kv_f32_3(kvs, "clip.vision.image_mean", bytes)?
+    let image_std = kv_f32_3(kvs, "clip.vision.image_std", bytes)?
+
+    if image_size == 0 || patch_size == 0 || image_size % patch_size != 0 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "image_size ($image_size) must be a positive multiple of patch_size ($patch_size)" }
+    }
+    if spatial_merge_size == 0 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "spatial_merge_size must be positive" }
+    }
+    if embedding_length == 0 || feed_forward_length == 0 || block_count == 0 || head_count == 0 || projection_dim == 0 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "vision dimensions must be positive" }
+    }
+    if embedding_length % head_count != 0 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "embedding_length ($embedding_length) must divide by head_count ($head_count)" }
+    }
+    let head_dim = embedding_length / head_count
+    if head_dim == 0 || head_dim % 4 != 0 {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "head_dim ($head_dim) must be a positive multiple of 4 for 2D RoPE" }
+    }
+    if !(layer_norm_eps > 0.0) || !std.f32.is_finite(layer_norm_eps) {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "layer_norm_epsilon must be positive and finite" }
+    }
+    for c in 0..3 {
+        if !std.f32.is_finite(image_mean[c]) || !(image_std[c] > 0.0) || !std.f32.is_finite(image_std[c]) {
+            fail redquill_core.gguf.GgufError.InvalidConfig { reason: "image_mean must be finite and image_std must be positive" }
+        }
+    }
+
+    MmprojConfig {
+        name
+        architecture
+        projector_type
+        image_size
+        patch_size
+        spatial_merge_size
+        embedding_length
+        feed_forward_length
+        block_count
+        head_count
+        head_dim
+        projection_dim
+        layer_norm_eps
+        rope_theta: DEFAULT_ROPE_THETA
+        image_mean
+        image_std
+    }
+}
+
+priv fn validate_mmproj_weights(
+    cfg: MmprojConfig,
+    tensors: [redquill_core.gguf.TensorInfo],
+    tensor_index: Map<str, u64>,
+    data_offset: u64,
+) -> MmprojWeights fails { redquill_core.gguf.GgufError } {
+    let p = cfg.patch_size.to_u64()
+    let d_vit = cfg.embedding_length.to_u64()
+    let d_ff = cfg.feed_forward_length.to_u64()
+    let proj_dim = cfg.projection_dim.to_u64()
+    let merge = cfg.spatial_merge_size.to_u64()
+    let base_side = (cfg.image_size / cfg.patch_size).to_u64()
+    let base_patches = base_side * base_side
+    let merged_dim = d_vit * merge * merge
+
+    let d4_patch: [u64; 4] = [p, p, 3, d_vit]
+    let d2_pos: [u64; 2] = [d_vit, base_patches]
+    let d1_vit: [u64; 1] = [d_vit]
+    let d1_ff: [u64; 1] = [d_ff]
+    let d2_vv: [u64; 2] = [d_vit, d_vit]
+    let d2_up: [u64; 2] = [d_vit, d_ff]
+    let d2_down: [u64; 2] = [d_ff, d_vit]
+    let d2_mm1: [u64; 2] = [merged_dim, merged_dim]
+    let d2_mm2: [u64; 2] = [merged_dim, proj_dim]
+
+    let patch_embd_weight = resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.patch_embd.weight", .F32, d4_patch)?
+    let position_embd_weight = resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.position_embd.weight", .F32, d2_pos)?
+    let class_embd = resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.class_embd", .F32, d1_vit)?
+    let class_position_embd_weight = resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.class_position_embd.weight", .F32, d1_vit)?
+    let pre_ln_weight = resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.pre_ln.weight", .F32, d1_vit)?
+    let pre_ln_bias = resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.pre_ln.bias", .F32, d1_vit)?
+    let mm_1_weight = resolve_tensor_ref_bf16_or_f32(tensors, tensor_index, data_offset, "mm.1.weight", d2_mm1)?
+    let mm_2_weight = resolve_tensor_ref_bf16_or_f32(tensors, tensor_index, data_offset, "mm.2.weight", d2_mm2)?
+
+    let layers: Vec<VitLayerWeights> = Vec.with_capacity(cfg.block_count.to_u64())
+    for i in 0..cfg.block_count {
+        layers.push(VitLayerWeights {
+            ln1_weight: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.ln1.weight", .F32, d1_vit)?
+            ln1_bias: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.ln1.bias", .F32, d1_vit)?
+            attn_q_weight: resolve_tensor_ref_bf16_or_f32(tensors, tensor_index, data_offset, "v.blk.$i.attn_q.weight", d2_vv)?
+            attn_q_bias: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.attn_q.bias", .F32, d1_vit)?
+            attn_k_weight: resolve_tensor_ref_bf16_or_f32(tensors, tensor_index, data_offset, "v.blk.$i.attn_k.weight", d2_vv)?
+            attn_k_bias: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.attn_k.bias", .F32, d1_vit)?
+            attn_v_weight: resolve_tensor_ref_bf16_or_f32(tensors, tensor_index, data_offset, "v.blk.$i.attn_v.weight", d2_vv)?
+            attn_v_bias: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.attn_v.bias", .F32, d1_vit)?
+            attn_out_weight: resolve_tensor_ref_bf16_or_f32(tensors, tensor_index, data_offset, "v.blk.$i.attn_out.weight", d2_vv)?
+            attn_out_bias: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.attn_out.bias", .F32, d1_vit)?
+            ls1_weight: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.ls1.weight", .F32, d1_vit)?
+            ln2_weight: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.ln2.weight", .F32, d1_vit)?
+            ln2_bias: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.ln2.bias", .F32, d1_vit)?
+            ffn_up_weight: resolve_tensor_ref_bf16_or_f32(tensors, tensor_index, data_offset, "v.blk.$i.ffn_up.weight", d2_up)?
+            ffn_up_bias: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.ffn_up.bias", .F32, d1_ff)?
+            ffn_down_weight: resolve_tensor_ref_bf16_or_f32(tensors, tensor_index, data_offset, "v.blk.$i.ffn_down.weight", d2_down)?
+            ffn_down_bias: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.ffn_down.bias", .F32, d1_vit)?
+            ls2_weight: resolve_tensor_ref_typed(tensors, tensor_index, data_offset, "v.blk.$i.ls2.weight", .F32, d1_vit)?
+        })
+    }
+
+    MmprojWeights {
+        patch_embd_weight
+        position_embd_weight
+        class_embd
+        class_position_embd_weight
+        pre_ln_weight
+        pre_ln_bias
+        mm_1_weight
+        mm_2_weight
+        layers
+    }
+}
+
+pub fn parse_mmproj_bytes(bytes: [u8]) -> ParsedMmprojGguf fails { redquill_core.gguf.GgufError } {
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.take(4) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at: 0, need: 4 } }
+    if !magic.eq(GGUF_MAGIC) {
+        fail redquill_core.gguf.GgufError.BadMagic
+    }
+    let version = read_u32(mut r)?
+    if version != GGUF_VERSION_3 {
+        fail redquill_core.gguf.GgufError.UnsupportedVersion { version }
+    }
+    let tensor_count = read_u64(mut r)?
+    let kv_count = read_u64(mut r)?
+
+    let kvs: Map<str, KvValue> = Map.new()
+    for _ in 0..kv_count {
+        let key = read_gguf_str(mut r)?
+        let val = read_kv_value(mut r)?
+        kvs.insert(move key, move val)
+    }
+
+    let alignment = kv_u64_opt(kvs, "general.alignment", DEFAULT_ALIGNMENT)?
+    if !is_power_of_two(alignment) {
+        fail redquill_core.gguf.GgufError.InvalidAlignment { alignment }
+    }
+    let config = validate_mmproj_config(kvs, bytes)?
+
+    let tensors: Vec<redquill_core.gguf.TensorInfo> = Vec.with_capacity(tensor_count)
+    let tensor_index: Map<str, u64> = Map.new()
+    let counts = redquill_core.gguf.DtypeCounts { f32: 0, q8_0: 0, bf16: 0, nvfp4: 0 }
+    let total_weight_bytes: u64 = 0
+
+    for t_idx in 0..tensor_count {
+        let name = read_gguf_str(mut r)?
+        let n_dims = read_u32(mut r)?
+        if n_dims == 0 || n_dims > MAX_TENSOR_DIMS {
+            fail redquill_core.gguf.GgufError.InvalidTensorRank { name, n_dims }
+        }
+        let dims: [u64; 4] = [1, 1, 1, 1]
+        for d in 0..n_dims.to_u64() {
+            dims[d] = read_u64(mut r)?
+        }
+        let raw_dtype = read_u32(mut r)?
+        let dtype = redquill_core.dtype.TensorDtype.from_ggml_id(raw_dtype) catch {
+            redquill_core.dtype.UnsupportedDtype { raw_id } => fail redquill_core.gguf.GgufError.UnsupportedDtype { name, raw_id }
+        }
+        let offset = read_u64(mut r)?
+        if offset % alignment != 0 {
+            fail redquill_core.gguf.GgufError.UnalignedTensorOffset { name, offset, alignment }
+        }
+        let byte_size = dtype.byte_size(dims[0..n_dims.to_u64()]) catch {
+            err => fail redquill_core.gguf.GgufError.InvalidTensorShape { name, reason: describe_shape_error(err) }
+        }
+        match dtype {
+            .F32 => counts.f32 += 1
+            .Q8_0 => counts.q8_0 += 1
+            .Bf16 => counts.bf16 += 1
+            .Nvfp4 => counts.nvfp4 += 1
+        }
+        if total_weight_bytes > std.u64.MAX - byte_size {
+            fail redquill_core.gguf.GgufError.InvalidTensorShape { name, reason: "total weight bytes overflow" }
+        }
+        total_weight_bytes += byte_size
+        tensor_index.insert(name.clone(), t_idx)
+        tensors.push(redquill_core.gguf.TensorInfo { name, n_dims, dims, dtype, offset, byte_size })
+    }
+
+    let data_offset = align_up_u64(r.pos(), alignment)?
+    let file_size = bytes.len()
+    if data_offset > file_size {
+        fail redquill_core.gguf.GgufError.UnexpectedEof { at: r.pos(), need: data_offset - r.pos() }
+    }
+    for i in 0..tensors.len() {
+        let off = tensors[i].offset
+        let sz = tensors[i].byte_size
+        if data_offset > std.u64.MAX - off || data_offset + off > std.u64.MAX - sz {
+            fail redquill_core.gguf.GgufError.TensorOutOfBounds { name: tensors[i].name.clone(), end: std.u64.MAX, file_size }
+        }
+        let end = data_offset + off + sz
+        if end > file_size {
+            fail redquill_core.gguf.GgufError.TensorOutOfBounds { name: tensors[i].name.clone(), end, file_size }
+        }
+    }
+
+    let weights = validate_mmproj_weights(config, tensors.view_of(), tensor_index, data_offset)?
+
+    ParsedMmprojGguf {
+        version
+        alignment
+        file_size
+        data_offset
+        kv_count
+        config
+        weights
+        tensors
+        tensor_index
+        dtype_counts: counts
+        total_weight_bytes
+    }
+}
+
+@overflow(wrap)
+pub fn decode_image_rgb(bytes: [u8]) -> RgbImage fails { VisionError } {
+    let img = image.decode(bytes, image.Caps.default()) catch {
+        image.Error.Malformed => fail VisionError.InvalidImage { reason: "malformed image stream" }
+        image.Error.Unsupported => fail VisionError.UnsupportedImage { reason: "unsupported image encoding" }
+        image.Error.PixelLimit { w, h } => fail VisionError.ImageTooLarge { w, h }
+    }
+    let w = img.w
+    let h = img.h
+    if w == 0 || h == 0 {
+        fail VisionError.InvalidDimensions { w, h }
+    }
+    let n_px = w.to_u64() * h.to_u64()
+    if img.pixels.len() < n_px * 4 {
+        fail VisionError.InvalidImage { reason: "decoded RGBA buffer shorter than dimensions" }
+    }
+    let rgb: Vec<u8> = Vec.filled(n_px * 3, 0)
+    for i in 0..n_px {
+        let src = i * 4
+        let dst = i * 3
+        rgb[dst] = img.pixels[src]
+        rgb[dst + 1] = img.pixels[src + 1]
+        rgb[dst + 2] = img.pixels[src + 2]
+    }
+    RgbImage { width: w, height: h, rgb }
+}
+
+pub fn decode_data_url_rgb(url: str) -> RgbImage fails { VisionError } {
+    let raw_vec = std.bytes.of_str(url)
+    let raw = raw_vec.view_of()
+    if raw.len() < 18 {
+        fail VisionError.InvalidImage { reason: "data URL too short" }
+    }
+    let prefix = b"data:image/"
+    for i in 0..prefix.len() {
+        if raw[i] != prefix[i] {
+            fail VisionError.InvalidImage { reason: "expected data:image/ URL prefix" }
+        }
+    }
+    let comma: u64 = 0
+    let found_comma = for i in prefix.len()..raw.len() {
+        if raw[i] == ',' {
+            comma = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_comma || comma < 7 {
+        fail VisionError.InvalidImage { reason: "missing comma in data URL" }
+    }
+    let b64_tag = b";base64"
+    let tag_start = comma - b64_tag.len()
+    for i in 0..b64_tag.len() {
+        if raw[tag_start + i] != b64_tag[i] {
+            fail VisionError.InvalidImage { reason: "expected ;base64 encoding in data URL" }
+        }
+    }
+    let cleaned: Vec<u8> = Vec.with_capacity(raw.len() - comma - 1)
+    for i in (comma + 1)..raw.len() {
+        let c = raw[i]
+        if c != ' ' && c != 10 && c != 13 && c != 9 {
+            cleaned.push(c)
+        }
+    }
+    let decoded = std.enc.base64_decode_vec(cleaned.view_of(), .Standard) catch {
+        std.Malformed { .. } => fail VisionError.InvalidImage { reason: "invalid base64 payload in data URL" }
+    }
+    decode_image_rgb(decoded.view_of())?
+}
+
+priv fn align_up_u32(v: u32, align: u32) -> u32 {
+    ((v + align - 1) / align) * align
+}
+
+priv fn round_by_factor(x: f64, factor: u32) -> u32 {
+    let f = factor.to_f64()
+    let q = std.f64.round(x / f)
+    if q < 1.0 {
+        factor
+    } else {
+        q.to_u32() * factor
+    }
+}
+
+priv fn floor_by_factor(x: f64, factor: u32) -> u32 {
+    let f = factor.to_f64()
+    let q = std.f64.floor(x / f)
+    if q < 1.0 {
+        factor
+    } else {
+        q.to_u32() * factor
+    }
+}
+
+pub fn calc_downscale_size(w: u32, h: u32, align: u32, max_pixels: u32) -> (u32, u32) {
+    let aligned_w = align_up_u32(w, align)
+    let aligned_h = align_up_u32(h, align)
+    if max_pixels == 0 || aligned_w.to_u64() * aligned_h.to_u64() <= max_pixels.to_u64() {
+        return (w, h)
+    }
+    let max_px = max_pixels.to_u64()
+    let w_bar = round_by_factor(w.to_f64(), align)
+    let h_bar = round_by_factor(h.to_f64(), align)
+    if w_bar.to_u64() * h_bar.to_u64() > max_px {
+        let beta = std.f64.sqrt((h.to_f64() * w.to_f64()) / max_pixels.to_f64())
+        h_bar = floor_by_factor(h.to_f64() / beta, align)
+        w_bar = floor_by_factor(w.to_f64() / beta, align)
+    }
+    if w_bar.to_u64() * h_bar.to_u64() > max_px {
+        if w_bar > h_bar {
+            let lim = (max_px / h_bar.to_u64() / align.to_u64()) * align.to_u64()
+            w_bar = if lim < align.to_u64() { align } else { lim.to_u32() }
+        } else {
+            let lim = (max_px / w_bar.to_u64() / align.to_u64()) * align.to_u64()
+            h_bar = if lim < align.to_u64() { align } else { lim.to_u32() }
+        }
+    }
+    (w_bar, h_bar)
+}
+
+priv fn bicubic_kernel(x: f64) -> f64 {
+    let ax = if x < 0.0 { -x } else { x }
+    if ax < 1.0 {
+        ((1.5 * ax - 2.5) * ax) * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+priv fn clamp_u8_round(v: f64) -> u8 {
+    if v <= 0.0 {
+        return 0
+    }
+    if v >= 255.0 {
+        return 255
+    }
+    std.f64.floor(v + 0.5).to_u8()
+}
+
+@overflow(wrap)
+priv fn resize_rgb_bicubic(src: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return src.to_vec()
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+
+    let scale_x = sw.to_f64() / dw.to_f64()
+    let filter_scale_x = if scale_x > 1.0 { scale_x } else { 1.0 }
+    let support_x = 2.0 * filter_scale_x
+    let inv_scale_x = 1.0 / filter_scale_x
+
+    let horiz: Vec<f32> = Vec.filled(sh * dw * 3, 0.0)
+    for dx in 0..dw {
+        let center = (dx.to_f64() + 0.5) * scale_x
+        let xmin_f = std.f64.floor(center - support_x)
+        let xmax_f = std.f64.ceil(center + support_x)
+        let xmin: u64 = if xmin_f < 0.0 { 0 } else { xmin_f.to_u64() }
+        let xmax: u64 = if xmax_f > sw.to_f64() { sw } else if xmax_f < 0.0 { 0 } else { xmax_f.to_u64() }
+        let klen = if xmax > xmin { xmax - xmin } else { 1 }
+        let weights: Vec<f64> = Vec.filled(klen, 0.0)
+        let wsum: f64 = 0.0
+        for j in 0..klen {
+            let sx = xmin + j
+            let w = bicubic_kernel((sx.to_f64() + 0.5 - center) * inv_scale_x)
+            weights[j] = w
+            wsum += w
+        }
+        let inv_wsum = if wsum != 0.0 { 1.0 / wsum } else { 1.0 }
+        for j in 0..klen {
+            weights[j] = weights[j] * inv_wsum
+        }
+        for sy in 0..sh {
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            let row_off = sy * sw * 3
+            for j in 0..klen {
+                let sx = xmin + j
+                let idx = if sx < sw { sx } else { sw - 1 }
+                let p = row_off + idx * 3
+                let w = weights[j]
+                r += src[p].to_f64() * w
+                g += src[p + 1].to_f64() * w
+                b += src[p + 2].to_f64() * w
+            }
+            let out_p = (sy * dw + dx) * 3
+            horiz[out_p] = r.to_f32()
+            horiz[out_p + 1] = g.to_f32()
+            horiz[out_p + 2] = b.to_f32()
+        }
+    }
+
+    let scale_y = sh.to_f64() / dh.to_f64()
+    let filter_scale_y = if scale_y > 1.0 { scale_y } else { 1.0 }
+    let support_y = 2.0 * filter_scale_y
+    let inv_scale_y = 1.0 / filter_scale_y
+
+    let dst: Vec<u8> = Vec.filled(dh * dw * 3, 0)
+    for dy in 0..dh {
+        let center = (dy.to_f64() + 0.5) * scale_y
+        let ymin_f = std.f64.floor(center - support_y)
+        let ymax_f = std.f64.ceil(center + support_y)
+        let ymin: u64 = if ymin_f < 0.0 { 0 } else { ymin_f.to_u64() }
+        let ymax: u64 = if ymax_f > sh.to_f64() { sh } else if ymax_f < 0.0 { 0 } else { ymax_f.to_u64() }
+        let klen = if ymax > ymin { ymax - ymin } else { 1 }
+        let weights: Vec<f64> = Vec.filled(klen, 0.0)
+        let wsum: f64 = 0.0
+        for j in 0..klen {
+            let sy = ymin + j
+            let w = bicubic_kernel((sy.to_f64() + 0.5 - center) * inv_scale_y)
+            weights[j] = w
+            wsum += w
+        }
+        let inv_wsum = if wsum != 0.0 { 1.0 / wsum } else { 1.0 }
+        for j in 0..klen {
+            weights[j] = weights[j] * inv_wsum
+        }
+        for dx in 0..dw {
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            for j in 0..klen {
+                let sy = ymin + j
+                let idx = if sy < sh { sy } else { sh - 1 }
+                let p = (idx * dw + dx) * 3
+                let w = weights[j]
+                r += horiz[p].to_f64() * w
+                g += horiz[p + 1].to_f64() * w
+                b += horiz[p + 2].to_f64() * w
+            }
+            let out_p = (dy * dw + dx) * 3
+            dst[out_p] = clamp_u8_round(r)
+            dst[out_p + 1] = clamp_u8_round(g)
+            dst[out_p + 2] = clamp_u8_round(b)
+        }
+    }
+    dst
+}
+
+@overflow(wrap)
+pub fn preprocess_rgb_with_params(
+    rgb: [u8],
+    w: u32,
+    h: u32,
+    patch_size: u32,
+    merge_size: u32,
+    mean: [f32; 3],
+    std_dev: [f32; 3],
+    max_pixels: u32,
+) -> VisionInput fails { VisionError } {
+    if w == 0 || h == 0 {
+        fail VisionError.InvalidDimensions { w, h }
+    }
+    let expected_len = w.to_u64() * h.to_u64() * 3
+    if rgb.len() != expected_len {
+        fail VisionError.InvalidInput { reason: "RGB buffer length ${rgb.len()} does not match ${w}x${h}x3 ($expected_len)" }
+    }
+    if patch_size == 0 || merge_size == 0 {
+        fail VisionError.InvalidInput { reason: "patch_size and merge_size must be positive" }
+    }
+    let align = patch_size * merge_size
+    let (res_w, res_h) = calc_downscale_size(w, h, align, max_pixels)
+    let work_rgb = if res_w != w || res_h != h {
+        resize_rgb_bicubic(rgb, w, h, res_w, res_h)
+    } else {
+        rgb.to_vec()
+    }
+    let aligned_w = align_up_u32(res_w, align)
+    let aligned_h = align_up_u32(res_h, align)
+    let aw = aligned_w.to_u64()
+    let ah = aligned_h.to_u64()
+    let rw = res_w.to_u64()
+    let rh = res_h.to_u64()
+    let plane = aw * ah
+
+    let mean0 = mean[0] * 255.0
+    let mean1 = mean[1] * 255.0
+    let mean2 = mean[2] * 255.0
+    let inv_std0 = 1.0 / (std_dev[0] * 255.0)
+    let inv_std1 = 1.0 / (std_dev[1] * 255.0)
+    let inv_std2 = 1.0 / (std_dev[2] * 255.0)
+
+    let pad0 = (-1.0 - mean0) * inv_std0
+    let pad1 = (-1.0 - mean1) * inv_std1
+    let pad2 = (-1.0 - mean2) * inv_std2
+
+    let pixels_chw: Vec<f32> = Vec.filled(3 * plane, 0.0)
+    for i in 0..plane {
+        pixels_chw[i] = pad0
+        pixels_chw[plane + i] = pad1
+        pixels_chw[2 * plane + i] = pad2
+    }
+
+    for y in 0..rh {
+        let src_row = y * rw * 3
+        let dst_row = y * aw
+        for x in 0..rw {
+            let sp = src_row + x * 3
+            let dp = dst_row + x
+            pixels_chw[dp] = (work_rgb[sp].to_f32() - mean0) * inv_std0
+            pixels_chw[plane + dp] = (work_rgb[sp + 1].to_f32() - mean1) * inv_std1
+            pixels_chw[2 * plane + dp] = (work_rgb[sp + 2].to_f32() - mean2) * inv_std2
+        }
+    }
+
+    let patch_w = aligned_w / patch_size
+    let patch_h = aligned_h / patch_size
+    VisionInput {
+        orig_width: w
+        orig_height: h
+        resized_width: res_w
+        resized_height: res_h
+        width: aligned_w
+        height: aligned_h
+        patch_w
+        patch_h
+        merged_w: patch_w / merge_size
+        merged_h: patch_h / merge_size
+        pixels_chw
+    }
+}
+
+pub fn preprocess_rgb_inkling2v(rgb: [u8], w: u32, h: u32, max_pixels: u32) -> VisionInput fails { VisionError } {
+    let mean: [f32; 3] = [0.5, 0.5, 0.5]
+    let std_dev: [f32; 3] = [0.5, 0.5, 0.5]
+    preprocess_rgb_with_params(rgb, w, h, DEFAULT_PATCH_SIZE, DEFAULT_MERGE_SIZE, mean, std_dev, max_pixels)?
+}
+
+pub fn preprocess_rgb_with_config(rgb: [u8], w: u32, h: u32, cfg: MmprojConfig, max_pixels: u32) -> VisionInput fails { VisionError } {
+    preprocess_rgb_with_params(
+        rgb,
+        w,
+        h,
+        cfg.patch_size,
+        cfg.spatial_merge_size,
+        cfg.image_mean,
+        cfg.image_std,
+        max_pixels,
+    )?
+}
+
+pub fn gelu_erf(x: f32) -> f32 {
+    if x < -5.5 {
+        0.5 * x * std.f32.erfc(-x * INV_SQRT_2)
+    } else {
+        0.5 * x * (1.0 + std.f32.erf(x * INV_SQRT_2))
+    }
+}
+
+@overflow(wrap)
+pub fn interpolate_pos_embd_bilinear(
+    src_f32_bytes: [u8],
+    base_side: u64,
+    d_vit: u64,
+    dst_w: u64,
+    dst_h: u64,
+) -> Vec<f32> {
+    let n_dst = dst_w * dst_h
+    let out: Vec<f32> = Vec.filled(n_dst * d_vit, 0.0)
+    if dst_w == base_side && dst_h == base_side {
+        for i in 0..(n_dst * d_vit) {
+            out[i] = redquill_core.dequant.read_f32(src_f32_bytes, i)
+        }
+        return out
+    }
+    let sf_x = dst_w.to_f32() / base_side.to_f32()
+    let sf_y = dst_h.to_f32() / base_side.to_f32()
+    let max_idx = (base_side - 1).to_i64()
+
+    for y in 0..dst_h {
+        let sy = (y.to_f32() + 0.5) / sf_y - 0.5
+        let y0_raw = std.f32.floor(sy).to_i64()
+        let y1_raw = y0_raw + 1
+        let y0_clamped = if y0_raw < 0 { 0 } else if y0_raw > max_idx { max_idx } else { y0_raw }
+        let y1_clamped = if y1_raw < 0 { 0 } else if y1_raw > max_idx { max_idx } else { y1_raw }
+        let dy_raw = sy - y0_clamped.to_f32()
+        let dy = if dy_raw < 0.0 { 0.0 } else if dy_raw > 1.0 { 1.0 } else { dy_raw }
+        let wy0 = 1.0 - dy
+        let wy1 = dy
+        let y0 = y0_clamped.to_u64()
+        let y1 = y1_clamped.to_u64()
+
+        for x in 0..dst_w {
+            let sx = (x.to_f32() + 0.5) / sf_x - 0.5
+            let x0_raw = std.f32.floor(sx).to_i64()
+            let x1_raw = x0_raw + 1
+            let x0_clamped = if x0_raw < 0 { 0 } else if x0_raw > max_idx { max_idx } else { x0_raw }
+            let x1_clamped = if x1_raw < 0 { 0 } else if x1_raw > max_idx { max_idx } else { x1_raw }
+            let dx_raw = sx - x0_clamped.to_f32()
+            let dx = if dx_raw < 0.0 { 0.0 } else if dx_raw > 1.0 { 1.0 } else { dx_raw }
+            let wx0 = 1.0 - dx
+            let wx1 = dx
+            let x0 = x0_clamped.to_u64()
+            let x1 = x1_clamped.to_u64()
+
+            let w00 = wx0 * wy0
+            let w10 = wx1 * wy0
+            let w01 = wx0 * wy1
+            let w11 = wx1 * wy1
+
+            let b00 = (y0 * base_side + x0) * d_vit
+            let b10 = (y0 * base_side + x1) * d_vit
+            let b01 = (y1 * base_side + x0) * d_vit
+            let b11 = (y1 * base_side + x1) * d_vit
+            let dst_base = (y * dst_w + x) * d_vit
+
+            for d in 0..d_vit {
+                let v00 = redquill_core.dequant.read_f32(src_f32_bytes, b00 + d)
+                let v10 = redquill_core.dequant.read_f32(src_f32_bytes, b10 + d)
+                let v01 = redquill_core.dequant.read_f32(src_f32_bytes, b01 + d)
+                let v11 = redquill_core.dequant.read_f32(src_f32_bytes, b11 + d)
+                out[dst_base + d] = v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11
+            }
+        }
+    }
+    out
+}
+
+pub struct Rope2dTable {
+    pub n_pos: u64
+    pub quarter_dim: u64
+    pub cos_w: Vec<f32>
+    pub sin_w: Vec<f32>
+    pub cos_h: Vec<f32>
+    pub sin_h: Vec<f32>
+}
+
+@overflow(wrap)
+pub fn build_rope_2d_table(patch_w: u64, patch_h: u64, head_dim: u64, theta: f32) -> Rope2dTable {
+    let n_pos = patch_w * patch_h + 1
+    let half_dim = head_dim / 2
+    let quarter_dim = half_dim / 2
+    let inv_freq: Vec<f64> = Vec.filled(quarter_dim, 0.0)
+    let log_theta = std.f64.ln(theta.to_f64())
+    for k in 0..quarter_dim {
+        let exp_arg = -(2 * k).to_f64() / half_dim.to_f64()
+        inv_freq[k] = std.f64.exp(exp_arg * log_theta)
+    }
+
+    let total = n_pos * quarter_dim
+    let cos_w: Vec<f32> = Vec.filled(total, 1.0)
+    let sin_w: Vec<f32> = Vec.filled(total, 0.0)
+    let cos_h: Vec<f32> = Vec.filled(total, 1.0)
+    let sin_h: Vec<f32> = Vec.filled(total, 0.0)
+
+    for py in 0..patch_h {
+        let ph = (py + 1).to_f64()
+        for px in 0..patch_w {
+            let pw = (px + 1).to_f64()
+            let tok = 1 + py * patch_w + px
+            let base = tok * quarter_dim
+            for k in 0..quarter_dim {
+                let aw = pw * inv_freq[k]
+                let ah = ph * inv_freq[k]
+                let (sw, cw) = std.f64.sin_cos(aw)
+                let (sh, ch) = std.f64.sin_cos(ah)
+                cos_w[base + k] = cw.to_f32()
+                sin_w[base + k] = sw.to_f32()
+                cos_h[base + k] = ch.to_f32()
+                sin_h[base + k] = sh.to_f32()
+            }
+        }
+    }
+
+    Rope2dTable { n_pos, quarter_dim, cos_w, sin_w, cos_h, sin_h }
+}
+
+@overflow(wrap)
+pub fn apply_rope_2d_in_place(mut x: [f32], n_heads: u64, head_dim: u64, table: Rope2dTable) {
+    let d_model = n_heads * head_dim
+    let half_dim = head_dim / 2
+    let qdim = table.quarter_dim
+    for t in 0..table.n_pos {
+        let tb = t * qdim
+        let tok_off = t * d_model
+        for h in 0..n_heads {
+            let hb = tok_off + h * head_dim
+            for k in 0..qdim {
+                let cw = table.cos_w[tb + k]
+                let sw = table.sin_w[tb + k]
+                let i0 = hb + 2 * k
+                let x0 = x[i0]
+                let x1 = x[i0 + 1]
+                x[i0] = x0 * cw - x1 * sw
+                x[i0 + 1] = x0 * sw + x1 * cw
+
+                let ch = table.cos_h[tb + k]
+                let sh = table.sin_h[tb + k]
+                let j0 = hb + half_dim + 2 * k
+                let y0 = x[j0]
+                let y1 = x[j0 + 1]
+                x[j0] = y0 * ch - y1 * sh
+                x[j0 + 1] = y0 * sh + y1 * ch
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn spatial_merge_2x2(patches: [f32], patch_w: u64, patch_h: u64, d_vit: u64) -> Vec<f32> {
+    let nx = patch_w / 2
+    let ny = patch_h / 2
+    let merged_dim = d_vit * 4
+    let out: Vec<f32> = Vec.filled(nx * ny * merged_dim, 0.0)
+    for my in 0..ny {
+        for mx in 0..nx {
+            let dst_tok = (my * nx + mx) * merged_dim
+            let p00 = ((2 * my) * patch_w + (2 * mx)) * d_vit
+            let p01 = ((2 * my) * patch_w + (2 * mx + 1)) * d_vit
+            let p10 = ((2 * my + 1) * patch_w + (2 * mx)) * d_vit
+            let p11 = ((2 * my + 1) * patch_w + (2 * mx + 1)) * d_vit
+            for d in 0..d_vit {
+                out[dst_tok + d] = patches[p00 + d]
+                out[dst_tok + d_vit + d] = patches[p01 + d]
+                out[dst_tok + 2 * d_vit + d] = patches[p10 + d]
+                out[dst_tok + 3 * d_vit + d] = patches[p11 + d]
+            }
+        }
+    }
+    out
+}
+
+priv fn choose_chunk(n: u64, width: u64) -> u64 {
+    let target = width * 4
+    if n <= target {
+        1
+    } else {
+        (n + target - 1) / target
+    }
+}
+
+@overflow(wrap)
+priv fn layer_norm_rows(
+    x: [f32],
+    n_rows: u64,
+    dim: u64,
+    w_bytes: [u8],
+    b_bytes: [u8],
+    eps: f32,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || n_rows < 8 {
+        for r in 0..n_rows {
+            let off = r * dim
+            let sum: f64 = 0.0
+            for i in 0..dim {
+                sum += x[off + i].to_f64()
+            }
+            let mean = sum / dim.to_f64()
+            let var_sum: f64 = 0.0
+            for i in 0..dim {
+                let diff = x[off + i].to_f64() - mean
+                var_sum += diff * diff
+            }
+            let inv = (1.0 / std.f64.sqrt(var_sum / dim.to_f64() + eps.to_f64())).to_f32()
+            let mean_f = mean.to_f32()
+            for i in 0..dim {
+                let w = redquill_core.dequant.read_f32(w_bytes, i)
+                let b = redquill_core.dequant.read_f32(b_bytes, i)
+                out[off + i] = ((x[off + i] - mean_f) * inv) * w + b
+            }
+        }
+        return
+    }
+    let chunk_rows = choose_chunk(n_rows, width)
+    let chunk_elems = chunk_rows * dim
+    std.tasks.par_for_chunks_mut(mut out, chunk_elems) { chunk_idx, mut dst =>
+        let r0 = chunk_idx * chunk_rows
+        let count = dst.len() / dim
+        for j in 0..count {
+            let src_off = (r0 + j) * dim
+            let dst_off = j * dim
+            let sum: f64 = 0.0
+            for i in 0..dim {
+                sum += x[src_off + i].to_f64()
+            }
+            let mean = sum / dim.to_f64()
+            let var_sum: f64 = 0.0
+            for i in 0..dim {
+                let diff = x[src_off + i].to_f64() - mean
+                var_sum += diff * diff
+            }
+            let inv = (1.0 / std.f64.sqrt(var_sum / dim.to_f64() + eps.to_f64())).to_f32()
+            let mean_f = mean.to_f32()
+            for i in 0..dim {
+                let w = redquill_core.dequant.read_f32(w_bytes, i)
+                let b = redquill_core.dequant.read_f32(b_bytes, i)
+                dst[dst_off + i] = ((x[src_off + i] - mean_f) * inv) * w + b
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn unpack_weights_to_f32(
+    dtype: redquill_core.dtype.TensorDtype,
+    w_bytes: [u8],
+    n_elems: u64,
+    mut dst: [f32],
+) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let chunk = if width <= 1 || n_elems < 16384 {
+        n_elems
+    } else {
+        choose_chunk(n_elems, width)
+    }
+    match dtype {
+        .Bf16 => {
+            std.tasks.par_for_chunks_mut(mut dst, chunk) { cidx, mut out =>
+                let base = cidx * chunk
+                for i in 0..out.len() {
+                    let bits = std.bytes.load_u16_le(w_bytes, (base + i) * 2)
+                    out[i] = redquill_core.dequant.bf16_to_f32(bits)
+                }
+            }
+        }
+        .F32 => {
+            std.tasks.par_for_chunks_mut(mut dst, chunk) { cidx, mut out =>
+                let base = cidx * chunk
+                for i in 0..out.len() {
+                    out[i] = redquill_core.dequant.read_f32(w_bytes, base + i)
+                }
+            }
+        }
+        _ => {
+            for i in 0..n_elems {
+                dst[i] = 0.0
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dot_f32_slices(a: [f32], a_off: u64, b: [f32], b_off: u64, n: u64) -> f32 {
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let k: u64 = 0
+    while k + 16 <= n {
+        let a0 = std.simd.f32x8.load_slice(a, a_off + k)
+        let b0 = std.simd.f32x8.load_slice(b, b_off + k)
+        acc0 = std.simd.f32x8.fma(a0, b0, acc0)
+        let a1 = std.simd.f32x8.load_slice(a, a_off + k + 8)
+        let b1 = std.simd.f32x8.load_slice(b, b_off + k + 8)
+        acc1 = std.simd.f32x8.fma(a1, b1, acc1)
+        k += 16
+    }
+    let sum = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while k < n {
+        sum += a[a_off + k] * b[b_off + k]
+        k += 1
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn linear_f32_batch(
+    x: [f32],
+    w_f32: [f32],
+    bias_opt: Option<[u8]>,
+    n_tok: u64,
+    n_in: u64,
+    n_out: u64,
+    apply_gelu: bool,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let chunk_toks: u64 = if width <= 1 || n_tok < 4 {
+        n_tok
+    } else {
+        let target = width * 4
+        let c = (n_tok + target - 1) / target
+        if c < 4 { 4 } else { c }
+    }
+    let chunk_elems = chunk_toks * n_out
+    std.tasks.par_for_chunks_mut(mut out, chunk_elems) { cidx, mut dst =>
+        let t0 = cidx * chunk_toks
+        let count = dst.len() / n_out
+        let ti: u64 = 0
+        while ti + 4 <= count {
+            let x0 = (t0 + ti) * n_in
+            let x1 = (t0 + ti + 1) * n_in
+            let x2 = (t0 + ti + 2) * n_in
+            let x3 = (t0 + ti + 3) * n_in
+            let o0 = ti * n_out
+            let o1 = (ti + 1) * n_out
+            let o2 = (ti + 2) * n_out
+            let o3 = (ti + 3) * n_out
+            for r in 0..n_out {
+                let wr = r * n_in
+                let a0 = std.simd.f32x8.splat(0.0)
+                let a1 = std.simd.f32x8.splat(0.0)
+                let a2 = std.simd.f32x8.splat(0.0)
+                let a3 = std.simd.f32x8.splat(0.0)
+                let k: u64 = 0
+                while k + 8 <= n_in {
+                    let wv = std.simd.f32x8.load_slice(w_f32, wr + k)
+                    a0 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, x0 + k), a0)
+                    a1 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, x1 + k), a1)
+                    a2 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, x2 + k), a2)
+                    a3 = std.simd.f32x8.fma(wv, std.simd.f32x8.load_slice(x, x3 + k), a3)
+                    k += 8
+                }
+                let s0 = std.simd.f32x8.reduce_add(a0)
+                let s1 = std.simd.f32x8.reduce_add(a1)
+                let s2 = std.simd.f32x8.reduce_add(a2)
+                let s3 = std.simd.f32x8.reduce_add(a3)
+                while k < n_in {
+                    let w = w_f32[wr + k]
+                    s0 += w * x[x0 + k]
+                    s1 += w * x[x1 + k]
+                    s2 += w * x[x2 + k]
+                    s3 += w * x[x3 + k]
+                    k += 1
+                }
+                if bias_opt is .Some(bb) {
+                    let bv = redquill_core.dequant.read_f32(bb, r)
+                    s0 += bv
+                    s1 += bv
+                    s2 += bv
+                    s3 += bv
+                }
+                if apply_gelu {
+                    s0 = gelu_erf(s0)
+                    s1 = gelu_erf(s1)
+                    s2 = gelu_erf(s2)
+                    s3 = gelu_erf(s3)
+                }
+                dst[o0 + r] = s0
+                dst[o1 + r] = s1
+                dst[o2 + r] = s2
+                dst[o3 + r] = s3
+            }
+            ti += 4
+        }
+        while ti < count {
+            let x0 = (t0 + ti) * n_in
+            let o0 = ti * n_out
+            for r in 0..n_out {
+                let s = dot_f32_slices(w_f32, r * n_in, x, x0, n_in)
+                if bias_opt is .Some(bb) {
+                    s += redquill_core.dequant.read_f32(bb, r)
+                }
+                if apply_gelu {
+                    s = gelu_erf(s)
+                }
+                dst[o0 + r] = s
+            }
+            ti += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn bidirectional_mha(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    n_pos: u64,
+    n_heads: u64,
+    head_dim: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let d_model = n_heads * head_dim
+    let scale = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    let width = std.tasks.Tasks.width()
+    let chunk_toks = if width <= 1 || n_pos < 8 { n_pos } else { choose_chunk(n_pos, width) }
+    let chunk_elems = chunk_toks * d_model
+
+    std.tasks.par_for_chunks_mut(mut out, chunk_elems) { cidx, mut dst =>
+        let t0 = cidx * chunk_toks
+        let count = dst.len() / d_model
+        let scores: Vec<f32> = Vec.filled(n_pos, 0.0)
+        for ti in 0..count {
+            let qt = t0 + ti
+            let q_tok_off = qt * d_model
+            let o_tok_off = ti * d_model
+            for h in 0..n_heads {
+                let q_off = q_tok_off + h * head_dim
+                let o_off = o_tok_off + h * head_dim
+                let max_s = std.f32.NEG_INFINITY
+                for kt in 0..n_pos {
+                    let k_off = kt * d_model + h * head_dim
+                    let s = dot_f32_slices(q, q_off, k, k_off, head_dim) * scale
+                    scores[kt] = s
+                    if s > max_s {
+                        max_s = s
+                    }
+                }
+                let denom: f32 = 0.0
+                for kt in 0..n_pos {
+                    let e = std.f32.exp(scores[kt] - max_s)
+                    scores[kt] = e
+                    denom += e
+                }
+                let inv_denom = 1.0 / denom
+                for d in 0..head_dim {
+                    dst[o_off + d] = 0.0
+                }
+                for kt in 0..n_pos {
+                    let p = scores[kt] * inv_denom
+                    let pv = std.simd.f32x8.splat(p)
+                    let v_off = kt * d_model + h * head_dim
+                    let d: u64 = 0
+                    while d + 8 <= head_dim {
+                        let acc = std.simd.f32x8.load_slice(dst, o_off + d)
+                        let vv = std.simd.f32x8.load_slice(v, v_off + d)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(pv, vv, acc), mut dst, o_off + d)
+                        d += 8
+                    }
+                    while d < head_dim {
+                        dst[o_off + d] += p * v[v_off + d]
+                        d += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn residual_scaled_add(mut x: [f32], delta: [f32], ls_bytes: [u8], n_pos: u64, d_vit: u64) {
+    let ls: Vec<f32> = Vec.filled(d_vit, 0.0)
+    for d in 0..d_vit {
+        ls[d] = redquill_core.dequant.read_f32(ls_bytes, d)
+    }
+    for t in 0..n_pos {
+        let off = t * d_vit
+        let d: u64 = 0
+        while d + 8 <= d_vit {
+            let xv = std.simd.f32x8.load_slice(x, off + d)
+            let dv = std.simd.f32x8.load_slice(delta, off + d)
+            let sv = std.simd.f32x8.load_slice(ls.view_of(), d)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(dv, sv, xv), mut x, off + d)
+            d += 8
+        }
+        while d < d_vit {
+            x[off + d] += delta[off + d] * ls[d]
+            d += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn conv2d_patch_embed(
+    pixels_chw: [f32],
+    width: u64,
+    height: u64,
+    patch_size: u64,
+    d_vit: u64,
+    w_bytes: [u8],
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let patch_w = width / patch_size
+    let patch_h = height / patch_size
+    let n_patches = patch_w * patch_h
+    let kernel_len = 3 * patch_size * patch_size
+    let plane = width * height
+
+    let patches_flat: Vec<f32> = Vec.filled(n_patches * kernel_len, 0.0)
+    for py in 0..patch_h {
+        for px in 0..patch_w {
+            let p_idx = py * patch_w + px
+            let dst_base = p_idx * kernel_len
+            let y0 = py * patch_size
+            let x0 = px * patch_size
+            for c in 0..3 {
+                let c_plane = c * plane
+                let c_dst = dst_base + c * patch_size * patch_size
+                for ky in 0..patch_size {
+                    let src_row = c_plane + (y0 + ky) * width + x0
+                    let dst_row = c_dst + ky * patch_size
+                    for kx in 0..patch_size {
+                        patches_flat[dst_row + kx] = pixels_chw[src_row + kx]
+                    }
+                }
+            }
+        }
+    }
+
+    let w_f32: Vec<f32> = Vec.filled(d_vit * kernel_len, 0.0)
+    unpack_weights_to_f32(.F32, w_bytes, d_vit * kernel_len, mut w_f32.slice_mut(0, d_vit * kernel_len))
+
+    let out: Vec<f32> = Vec.filled(n_patches * d_vit, 0.0)
+    linear_f32_batch(
+        patches_flat.view_of(),
+        w_f32.view_of(),
+        .None,
+        n_patches,
+        kernel_len,
+        d_vit,
+        false,
+        mut out.slice_mut(0, n_patches * d_vit),
+    )
+    out
+}
+
+@overflow(wrap)
+pub fn encode_vision_cpu(
+    mmproj: MmprojModel,
+    inp: VisionInput,
+) -> VisionEmbeddings needs { std.tasks.Tasks } fails { VisionError } {
+    let cfg = mmproj.parsed.config
+    let weights = mmproj.parsed.weights
+    let p_u32 = cfg.patch_size
+    let m_u32 = cfg.spatial_merge_size
+    let align_u32 = p_u32 * m_u32
+    if inp.width == 0 || inp.height == 0 || inp.width % align_u32 != 0 || inp.height % align_u32 != 0 {
+        fail VisionError.InvalidInput { reason: "VisionInput dimensions ${inp.width}x${inp.height} must be positive multiples of $align_u32" }
+    }
+    let expected_chw = 3 * inp.width.to_u64() * inp.height.to_u64()
+    if inp.pixels_chw.len() != expected_chw {
+        fail VisionError.InvalidInput { reason: "VisionInput pixels_chw length ${inp.pixels_chw.len()} != $expected_chw" }
+    }
+
+    let d_vit = cfg.embedding_length.to_u64()
+    let d_ff = cfg.feed_forward_length.to_u64()
+    let n_heads = cfg.head_count.to_u64()
+    let head_dim = cfg.head_dim.to_u64()
+    let proj_dim = cfg.projection_dim.to_u64()
+    let merge = cfg.spatial_merge_size.to_u64()
+    let merged_dim = d_vit * merge * merge
+    let eps = cfg.layer_norm_eps
+    let patch_size = cfg.patch_size.to_u64()
+    let patch_w = inp.width.to_u64() / patch_size
+    let patch_h = inp.height.to_u64() / patch_size
+    let n_patches = patch_w * patch_h
+    let n_pos = n_patches + 1
+    let base_side = (cfg.image_size / cfg.patch_size).to_u64()
+
+    let patch_embd = conv2d_patch_embed(
+        inp.pixels_chw.view_of(),
+        inp.width.to_u64(),
+        inp.height.to_u64(),
+        patch_size,
+        d_vit,
+        mmproj.tensor_slice(weights.patch_embd_weight),
+    )
+
+    let pos_embd = interpolate_pos_embd_bilinear(
+        mmproj.tensor_slice(weights.position_embd_weight),
+        base_side,
+        d_vit,
+        patch_w,
+        patch_h,
+    )
+
+    let x_raw: Vec<f32> = Vec.filled(n_pos * d_vit, 0.0)
+    let cls_bytes = mmproj.tensor_slice(weights.class_embd)
+    let cls_pos_bytes = mmproj.tensor_slice(weights.class_position_embd_weight)
+    for d in 0..d_vit {
+        x_raw[d] = redquill_core.dequant.read_f32(cls_bytes, d) + redquill_core.dequant.read_f32(cls_pos_bytes, d)
+    }
+    for i in 0..(n_patches * d_vit) {
+        x_raw[d_vit + i] = patch_embd[i] + pos_embd[i]
+    }
+
+    let x: Vec<f32> = Vec.filled(n_pos * d_vit, 0.0)
+    layer_norm_rows(
+        x_raw.view_of(),
+        n_pos,
+        d_vit,
+        mmproj.tensor_slice(weights.pre_ln_weight),
+        mmproj.tensor_slice(weights.pre_ln_bias),
+        eps,
+        mut x.slice_mut(0, n_pos * d_vit),
+    )
+
+    let rope = build_rope_2d_table(patch_w, patch_h, head_dim, cfg.rope_theta)
+
+    let max_w_elems = d_ff * d_vit
+    let mm1_elems = merged_dim * merged_dim
+    let mm2_elems = merged_dim * proj_dim
+    let scratch_w_len = if mm1_elems > max_w_elems { mm1_elems } else { max_w_elems }
+    let scratch_w_len2 = if mm2_elems > scratch_w_len { mm2_elems } else { scratch_w_len }
+    let w_scratch: Vec<f32> = Vec.filled(scratch_w_len2, 0.0)
+
+    let h_buf: Vec<f32> = Vec.filled(n_pos * d_vit, 0.0)
+    let q_buf: Vec<f32> = Vec.filled(n_pos * d_vit, 0.0)
+    let k_buf: Vec<f32> = Vec.filled(n_pos * d_vit, 0.0)
+    let v_buf: Vec<f32> = Vec.filled(n_pos * d_vit, 0.0)
+    let attn_buf: Vec<f32> = Vec.filled(n_pos * d_vit, 0.0)
+    let out_buf: Vec<f32> = Vec.filled(n_pos * d_vit, 0.0)
+    let ffn_buf: Vec<f32> = Vec.filled(n_pos * d_ff, 0.0)
+
+    let vv_elems = d_vit * d_vit
+    let ff_elems = d_vit * d_ff
+
+    for il in 0..cfg.block_count.to_u64() {
+        let layer = weights.layers[il]
+
+        layer_norm_rows(
+            x.view_of(),
+            n_pos,
+            d_vit,
+            mmproj.tensor_slice(layer.ln1_weight),
+            mmproj.tensor_slice(layer.ln1_bias),
+            eps,
+            mut h_buf.slice_mut(0, n_pos * d_vit),
+        )
+
+        unpack_weights_to_f32(layer.attn_q_weight.dtype, mmproj.tensor_slice(layer.attn_q_weight), vv_elems, mut w_scratch.slice_mut(0, vv_elems))
+        linear_f32_batch(h_buf.view_of(), w_scratch.view_of()[0..vv_elems], .Some(mmproj.tensor_slice(layer.attn_q_bias)), n_pos, d_vit, d_vit, false, mut q_buf.slice_mut(0, n_pos * d_vit))
+
+        unpack_weights_to_f32(layer.attn_k_weight.dtype, mmproj.tensor_slice(layer.attn_k_weight), vv_elems, mut w_scratch.slice_mut(0, vv_elems))
+        linear_f32_batch(h_buf.view_of(), w_scratch.view_of()[0..vv_elems], .Some(mmproj.tensor_slice(layer.attn_k_bias)), n_pos, d_vit, d_vit, false, mut k_buf.slice_mut(0, n_pos * d_vit))
+
+        unpack_weights_to_f32(layer.attn_v_weight.dtype, mmproj.tensor_slice(layer.attn_v_weight), vv_elems, mut w_scratch.slice_mut(0, vv_elems))
+        linear_f32_batch(h_buf.view_of(), w_scratch.view_of()[0..vv_elems], .Some(mmproj.tensor_slice(layer.attn_v_bias)), n_pos, d_vit, d_vit, false, mut v_buf.slice_mut(0, n_pos * d_vit))
+
+        apply_rope_2d_in_place(mut q_buf.slice_mut(0, n_pos * d_vit), n_heads, head_dim, rope)
+        apply_rope_2d_in_place(mut k_buf.slice_mut(0, n_pos * d_vit), n_heads, head_dim, rope)
+
+        bidirectional_mha(
+            q_buf.view_of(),
+            k_buf.view_of(),
+            v_buf.view_of(),
+            n_pos,
+            n_heads,
+            head_dim,
+            mut attn_buf.slice_mut(0, n_pos * d_vit),
+        )
+
+        unpack_weights_to_f32(layer.attn_out_weight.dtype, mmproj.tensor_slice(layer.attn_out_weight), vv_elems, mut w_scratch.slice_mut(0, vv_elems))
+        linear_f32_batch(attn_buf.view_of(), w_scratch.view_of()[0..vv_elems], .Some(mmproj.tensor_slice(layer.attn_out_bias)), n_pos, d_vit, d_vit, false, mut out_buf.slice_mut(0, n_pos * d_vit))
+
+        residual_scaled_add(mut x.slice_mut(0, n_pos * d_vit), out_buf.view_of(), mmproj.tensor_slice(layer.ls1_weight), n_pos, d_vit)
+
+        layer_norm_rows(
+            x.view_of(),
+            n_pos,
+            d_vit,
+            mmproj.tensor_slice(layer.ln2_weight),
+            mmproj.tensor_slice(layer.ln2_bias),
+            eps,
+            mut h_buf.slice_mut(0, n_pos * d_vit),
+        )
+
+        unpack_weights_to_f32(layer.ffn_up_weight.dtype, mmproj.tensor_slice(layer.ffn_up_weight), ff_elems, mut w_scratch.slice_mut(0, ff_elems))
+        linear_f32_batch(h_buf.view_of(), w_scratch.view_of()[0..ff_elems], .Some(mmproj.tensor_slice(layer.ffn_up_bias)), n_pos, d_vit, d_ff, true, mut ffn_buf.slice_mut(0, n_pos * d_ff))
+
+        unpack_weights_to_f32(layer.ffn_down_weight.dtype, mmproj.tensor_slice(layer.ffn_down_weight), ff_elems, mut w_scratch.slice_mut(0, ff_elems))
+        linear_f32_batch(ffn_buf.view_of(), w_scratch.view_of()[0..ff_elems], .Some(mmproj.tensor_slice(layer.ffn_down_bias)), n_pos, d_ff, d_vit, false, mut out_buf.slice_mut(0, n_pos * d_vit))
+
+        residual_scaled_add(mut x.slice_mut(0, n_pos * d_vit), out_buf.view_of(), mmproj.tensor_slice(layer.ls2_weight), n_pos, d_vit)
+    }
+
+    let patches_only = x.view_of()[d_vit..n_pos * d_vit]
+    let merged = spatial_merge_2x2(patches_only, patch_w, patch_h, d_vit)
+    let merged_w = patch_w / merge
+    let merged_h = patch_h / merge
+    let n_img_tokens = merged_w * merged_h
+
+    let proj_hidden: Vec<f32> = Vec.filled(n_img_tokens * merged_dim, 0.0)
+    unpack_weights_to_f32(weights.mm_1_weight.dtype, mmproj.tensor_slice(weights.mm_1_weight), mm1_elems, mut w_scratch.slice_mut(0, mm1_elems))
+    linear_f32_batch(
+        merged.view_of(),
+        w_scratch.view_of()[0..mm1_elems],
+        .None,
+        n_img_tokens,
+        merged_dim,
+        merged_dim,
+        true,
+        mut proj_hidden.slice_mut(0, n_img_tokens * merged_dim),
+    )
+
+    let projected: Vec<f32> = Vec.filled(n_img_tokens * proj_dim, 0.0)
+    unpack_weights_to_f32(weights.mm_2_weight.dtype, mmproj.tensor_slice(weights.mm_2_weight), mm2_elems, mut w_scratch.slice_mut(0, mm2_elems))
+    linear_f32_batch(
+        proj_hidden.view_of(),
+        w_scratch.view_of()[0..mm2_elems],
+        .None,
+        n_img_tokens,
+        merged_dim,
+        proj_dim,
+        false,
+        mut projected.slice_mut(0, n_img_tokens * proj_dim),
+    )
+
+    VisionEmbeddings {
+        n_tokens: n_img_tokens.to_u32()
+        proj_dim: cfg.projection_dim
+        merged_w: merged_w.to_u32()
+        merged_h: merged_h.to_u32()
+        data: projected
+    }
+}
