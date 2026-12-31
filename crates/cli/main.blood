@@ -124,6 +124,62 @@ priv fn close_gguf(move gguf: redquill_core.gguf.MappedGguf, path: str) -> bool 
     true
 }
 
+priv fn load_draft_gguf(
+    path: str,
+    target_cfg: redquill_core.gguf.Inkling2Config,
+) -> Option<redquill_core.dspark.MappedDsparkGguf> needs { std.os.Libc, std.sys.Stdio } {
+    let map = std.os.mmap_ro(path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap draft '$path' failed (${err.name()}: ${err.message()})")
+            return .None
+        }
+    }
+    let dgguf = redquill_core.dspark.MappedDsparkGguf.from_map(move map) catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code }
+            std.sys.Stdio.eprintln("error: munmap draft '$path' failed (${e.name()}: ${e.message()})")
+            return .None
+        }
+        err => {
+            std.sys.Stdio.eprintln("error: parse draft '$path' failed: ${err.describe()}")
+            return .None
+        }
+    }
+    redquill_core.dspark.validate_target_compatibility(dgguf.parsed.config, target_cfg) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: incompatible draft '$path': ${err.describe()}")
+            dgguf.close() catch {
+                e => std.sys.Stdio.eprintln("error: munmap draft '$path' failed (${e.name()}: ${e.message()})")
+            }
+            return .None
+        }
+    }
+    .Some(dgguf)
+}
+
+priv fn close_draft_gguf(
+    move dgguf: Option<redquill_core.dspark.MappedDsparkGguf>,
+    path: Option<str>,
+) -> bool needs { std.sys.Stdio } {
+    match move dgguf {
+        .None => true
+        .Some(d) => {
+            let p = path ?? "<draft>"
+            d.close() catch {
+                err => {
+                    std.sys.Stdio.eprintln("error: munmap draft '$p' failed (${err.name()}: ${err.message()})")
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn format_spec_stats(mode: redquill_core.dspark.DraftMode, s: redquill_core.dspark.SpecStats) -> str {
+    "draft_k=${mode.describe()} | draft_accepted=${s.draft_accepted} | draft_total=${s.draft_total} | accept_rate=${format_f64_2(s.accept_rate_pct())}% | avg_tok_per_step=${format_f64_2(s.avg_tokens_per_step())} | draft_ms=${format_f64_2(s.draft_ms_per_step())} | verify_ms=${format_f64_2(s.verify_ms_per_step())} | inject_ms=${format_f64_2(s.inject_ms_per_step())} | direct_ms=${format_f64_2(s.direct_ms_per_step())} | draft_steps=${s.draft_steps} | direct_steps=${s.direct_steps}"
+}
+
 priv fn load_hsaco_image(hsaco_path: Option<str>) -> Option<redquill_hip_ffi.runtime.HsacoImage> needs { std.sys.Fs, std.sys.Stdio } {
     match hsaco_path {
         .None => .Some(.Embedded)
@@ -358,6 +414,8 @@ priv enum EvalBackend {
         weight_mode: redquill_hip_ffi.runtime.WeightMode
         hsaco_path: Option<str>
         seq_prefill: bool
+        draft_path: Option<str>
+        draft_mode: redquill_core.dspark.DraftMode
     }
     Cpu {
         show_checkpoints: bool
@@ -390,6 +448,8 @@ priv fn parse_eval_args(args: [str]) -> EvalArgs fails { CliArgError } {
     let dump_logits_path: Option<str> = .None
     let show_checkpoints = false
     let seq_prefill = false
+    let draft_path: Option<str> = .None
+    let draft_mode_opt: Option<redquill_core.dspark.DraftMode> = .None
 
     let i: u64 = 3
     while i < args.len() {
@@ -417,6 +477,17 @@ priv fn parse_eval_args(args: [str]) -> EvalArgs fails { CliArgError } {
             if i + 1 >= args.len() { fail CliArgError.Usage }
             hsaco_path = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--draft" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            draft_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--draft-k" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let dm = redquill_core.dspark.DraftMode.parse(args[i + 1]) catch {
+                err => fail CliArgError.Message { text: err.describe() }
+            }
+            draft_mode_opt = .Some(dm)
+            i += 2
         } else if flag == "--steps" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
             let .Some(v) = parse_u32_arg(args[i + 1], true) else {
@@ -441,8 +512,29 @@ priv fn parse_eval_args(args: [str]) -> EvalArgs fails { CliArgError } {
         } else if flag == "--seq-prefill" {
             seq_prefill = true
             i += 1
+        } else if flag == "--draft" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            draft_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--draft-k" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let dm = redquill_core.dspark.DraftMode.parse(args[i + 1]) catch {
+                err => fail CliArgError.Message { text: err.describe() }
+            }
+            draft_mode_opt = .Some(dm)
+            i += 2
         } else {
             fail CliArgError.Usage
+        }
+    }
+
+    let draft_mode: redquill_core.dspark.DraftMode = match draft_path {
+        .Some(_) => draft_mode_opt ?? .Auto { max_k: 3 }
+        .None => {
+            if draft_mode_opt is .Some(_) {
+                fail CliArgError.Message { text: "--draft-k requires --draft" }
+            }
+            .Off
         }
     }
 
@@ -450,7 +542,7 @@ priv fn parse_eval_args(args: [str]) -> EvalArgs fails { CliArgError } {
         if show_checkpoints {
             fail CliArgError.Message { text: "--checkpoints requires --backend cpu" }
         }
-        .Hip { weight_mode, hsaco_path, seq_prefill }
+        .Hip { weight_mode, hsaco_path, seq_prefill, draft_path, draft_mode }
     } else {
         if has_weight_mode {
             fail CliArgError.Message { text: "--weight-mode requires --backend hip" }
@@ -460,6 +552,9 @@ priv fn parse_eval_args(args: [str]) -> EvalArgs fails { CliArgError } {
         }
         if seq_prefill {
             fail CliArgError.Message { text: "--seq-prefill requires --backend hip" }
+        }
+        if draft_path is .Some(_) {
+            fail CliArgError.Message { text: "--draft requires --backend hip" }
         }
         .Cpu { show_checkpoints }
     }
@@ -618,6 +713,8 @@ priv fn run_eval_ids_hip(
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
     hsaco_path: Option<str>,
     seq_prefill: bool,
+    draft_path: Option<str>,
+    draft_mode: redquill_core.dspark.DraftMode,
 ) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
     let .Some(hsaco) = load_hsaco_image(hsaco_path) else { return 1 }
 
@@ -665,6 +762,27 @@ priv fn run_eval_ids_hip(
             return 1
         }
     }
+    let draft_gguf: Option<redquill_core.dspark.MappedDsparkGguf> = match draft_path {
+        .None => .None
+        .Some(dp) => {
+            let .Some(dg) = load_draft_gguf(dp, gguf.parsed.config) else {
+                engine.close()
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+            let att_res = try engine.attach_drafter(dg, weight_mode)
+            match move att_res {
+                .Ok(_) => .Some(dg)
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: attach drafter '$dp' failed: ${err.describe()}")
+                    engine.close()
+                    let _ = close_draft_gguf(.Some(dg), .Some(dp.clone()))
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+        }
+    }
     let load_ms = load_timer.elapsed_ms()
 
     let n_vocab = gguf.parsed.config.vocab_size_unpadded.to_u64()
@@ -682,6 +800,7 @@ priv fn run_eval_ids_hip(
                     .Err(err) => {
                         std.sys.Stdio.eprintln("error: HIP prefill failed at token $i: ${err.describe()}")
                         engine.close()
+                        let _ = close_draft_gguf(move draft_gguf, draft_path)
                         let _ = close_gguf(move gguf, cfg_args.model_path)
                         return 1
                     }
@@ -694,6 +813,7 @@ priv fn run_eval_ids_hip(
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP forward failed at last prompt token: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
@@ -705,6 +825,7 @@ priv fn run_eval_ids_hip(
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP batched prefill failed: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
@@ -715,6 +836,7 @@ priv fn run_eval_ids_hip(
     if cfg_args.dump_logits_path is .Some(dump_path) {
         if !write_logits_f32(dump_path, last_logits.view_of()) {
             engine.close()
+            let _ = close_draft_gguf(move draft_gguf, draft_path)
             let _ = close_gguf(move gguf, cfg_args.model_path)
             return 1
         }
@@ -724,22 +846,62 @@ priv fn run_eval_ids_hip(
     let cpu_argmax = redquill_core.sampler.greedy_argmax(last_logits.view_of())
 
     let generated: Vec<u32> = []
+    let spec_stats = redquill_core.dspark.SpecStats.zero()
+    let use_spec = engine.has_drafter() && !(draft_mode is .Off)
     let decode_timer = std.time.Timer.start()
     if cfg_args.steps > 0 {
         let cur_tok = next_id
         generated.push(cur_tok)
-        for s in 1..cfg_args.steps {
-            let step_res = try engine.step_argmax(cur_tok)
-            match move step_res {
-                .Ok(id) => {
-                    cur_tok = id
-                    generated.push(cur_tok)
+        if use_spec {
+            let greedy_cfg = redquill_core.sampler.SamplerConfig.greedy()
+            let rng = redquill_core.sampler.SamplerRng.from_seed(DEFAULT_SEED)
+            let draft_rng = redquill_core.sampler.SamplerRng.from_seed(DEFAULT_SEED ^ 0x9E3779B97F4A7C15)
+            let ctrl = redquill_core.dspark.AdaptiveKController.new(draft_mode)
+            let spec_logits: Vec<f32> = []
+            while generated.len() < cfg_args.steps.to_u64() {
+                let step_res = try engine.step_speculative(
+                    cur_tok,
+                    greedy_cfg,
+                    mut rng,
+                    mut draft_rng,
+                    mut ctrl,
+                    mut spec_stats,
+                    mut spec_logits,
+                )
+                match move step_res {
+                    .Ok(emitted) => {
+                        for ei in 0..emitted.len() {
+                            if generated.len() >= cfg_args.steps.to_u64() {
+                                break
+                            }
+                            generated.push(emitted[ei])
+                        }
+                        cur_tok = emitted[emitted.len() - 1]
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: HIP speculative decode failed: ${err.describe()}")
+                        engine.close()
+                        let _ = close_draft_gguf(move draft_gguf, draft_path)
+                        let _ = close_gguf(move gguf, cfg_args.model_path)
+                        return 1
+                    }
                 }
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("error: HIP decode failed at step $s: ${err.describe()}")
-                    engine.close()
-                    let _ = close_gguf(move gguf, cfg_args.model_path)
-                    return 1
+            }
+        } else {
+            for s in 1..cfg_args.steps {
+                let step_res = try engine.step_argmax(cur_tok)
+                match move step_res {
+                    .Ok(id) => {
+                        cur_tok = id
+                        generated.push(cur_tok)
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: HIP decode failed at step $s: ${err.describe()}")
+                        engine.close()
+                        let _ = close_draft_gguf(move draft_gguf, draft_path)
+                        let _ = close_gguf(move gguf, cfg_args.model_path)
+                        return 1
+                    }
                 }
             }
         }
@@ -748,13 +910,17 @@ priv fn run_eval_ids_hip(
 
     let stats = engine.stats
     engine.close()
-    if !close_gguf(move gguf, cfg_args.model_path) {
+    let d_ok = close_draft_gguf(move draft_gguf, draft_path)
+    if !close_gguf(move gguf, cfg_args.model_path) || !d_ok {
         return 1
     }
 
     let out = std.bytes.Bytes.new()
     out.push_str("backend: hip | storage=${stats.storage_kind.name()} | load_ms=$load_ms | kv_mib=${mib_u64(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | prefill_mib=${mib_u64(stats.prefill_bytes)} | gpu_free_mib=${mib_u64(stats.gpu_free_bytes)} | gpu_total_mib=${mib_u64(stats.gpu_total_bytes)}\n")
     out.push_str("prompt_tokens: $n_prompt | prefill_ms=$prefill_ms | decode_steps=${cfg_args.steps} | decode_ms=$decode_ms\n")
+    if use_spec {
+        out.push_str("spec: ${format_spec_stats(draft_mode, spec_stats)}\n")
+    }
     out.push_str("top10:\n")
     for i in 0..top10.len() {
         let rank = i + 1
@@ -791,7 +957,7 @@ priv fn run_eval_ids(cfg_args: EvalArgs) -> u8 needs {
     redquill_hip_ffi.runtime.HipRtRaw,
 } {
     match cfg_args.backend {
-        .Hip { weight_mode, hsaco_path, seq_prefill } => run_eval_ids_hip(cfg_args, weight_mode, hsaco_path, seq_prefill)
+        .Hip { weight_mode, hsaco_path, seq_prefill, draft_path, draft_mode } => run_eval_ids_hip(cfg_args, weight_mode, hsaco_path, seq_prefill, draft_path, draft_mode)
         .Cpu { show_checkpoints } => run_eval_ids_cpu(cfg_args, show_checkpoints)
     }
 }
@@ -805,6 +971,8 @@ priv enum RunBackend {
     Hip {
         weight_mode: redquill_hip_ffi.runtime.WeightMode
         hsaco_path: Option<str>
+        draft_path: Option<str>
+        draft_mode: redquill_core.dspark.DraftMode
     }
     Cpu
 }
@@ -829,6 +997,8 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let has_weight_mode = false
     let hsaco_path: Option<str> = .None
+    let draft_path: Option<str> = .None
+    let draft_mode_opt: Option<redquill_core.dspark.DraftMode> = .None
     let steps: u32 = DEFAULT_RUN_STEPS
     let max_ctx: u32 = DEFAULT_MAX_CTX
     let chat = false
@@ -864,6 +1034,17 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
         } else if flag == "--hsaco" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
             hsaco_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--draft" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            draft_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--draft-k" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let dm = redquill_core.dspark.DraftMode.parse(args[i + 1]) catch {
+                err => fail CliArgError.Message { text: err.describe() }
+            }
+            draft_mode_opt = .Some(dm)
             i += 2
         } else if flag == "--steps" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
@@ -946,14 +1127,27 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
         .Raw
     }
 
+    let draft_mode: redquill_core.dspark.DraftMode = match draft_path {
+        .Some(_) => draft_mode_opt ?? .Auto { max_k: 3 }
+        .None => {
+            if draft_mode_opt is .Some(_) {
+                fail CliArgError.Message { text: "--draft-k requires --draft" }
+            }
+            .Off
+        }
+    }
+
     let backend: RunBackend = if use_hip {
-        .Hip { weight_mode, hsaco_path }
+        .Hip { weight_mode, hsaco_path, draft_path, draft_mode }
     } else {
         if has_weight_mode {
             fail CliArgError.Message { text: "--weight-mode requires --backend hip" }
         }
         if hsaco_path is .Some(_) {
             fail CliArgError.Message { text: "--hsaco requires --backend hip" }
+        }
+        if draft_path is .Some(_) {
+            fail CliArgError.Message { text: "--draft requires --backend hip" }
         }
         .Cpu
     }
@@ -1007,6 +1201,8 @@ priv fn run_generate_hip(
     cfg_args: RunArgs,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
     hsaco_path: Option<str>,
+    draft_path: Option<str>,
+    draft_mode: redquill_core.dspark.DraftMode,
 ) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
     let .Some(hsaco) = load_hsaco_image(hsaco_path) else { return 1 }
 
@@ -1078,6 +1274,27 @@ priv fn run_generate_hip(
             return 1
         }
     }
+    let draft_gguf: Option<redquill_core.dspark.MappedDsparkGguf> = match draft_path {
+        .None => .None
+        .Some(dp) => {
+            let .Some(dg) = load_draft_gguf(dp, gguf.parsed.config) else {
+                engine.close()
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+            let att_res = try engine.attach_drafter(dg, weight_mode)
+            match move att_res {
+                .Ok(_) => .Some(dg)
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: attach drafter '$dp' failed: ${err.describe()}")
+                    engine.close()
+                    let _ = close_draft_gguf(.Some(dg), .Some(dp.clone()))
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+        }
+    }
     let load_ms = load_timer.elapsed_ms()
 
     let eos_id: u32 = match tok.eos_token_id {
@@ -1090,8 +1307,103 @@ priv fn run_generate_hip(
     let stopped_eos = false
     let prefill_ns: u64 = 0
     let decode_ns: u64 = 0
+    let spec_stats = redquill_core.dspark.SpecStats.zero()
+    let use_spec = engine.has_drafter() && !(draft_mode is .Off)
 
-    if cfg_args.sampler.is_greedy() {
+    if use_spec {
+        let n_vocab = gguf.parsed.config.vocab_size_unpadded.to_u64()
+        let logits: Vec<f32> = if cfg_args.sampler.is_greedy() { [] } else { Vec.filled(n_vocab, 0.0) }
+        let rng = redquill_core.sampler.SamplerRng.from_seed(cfg_args.sampler.seed)
+        let draft_rng = redquill_core.sampler.SamplerRng.from_seed(cfg_args.sampler.seed ^ 0x9E3779B97F4A7C15)
+        let ctrl = redquill_core.dspark.AdaptiveKController.new(draft_mode)
+
+        let prefill_timer = std.time.Timer.start()
+        let first_tok: u32 = if cfg_args.sampler.is_greedy() {
+            let first_res = try engine.prefill_batch_argmax(prompt_ids.view_of())
+            match move first_res {
+                .Ok(id) => id
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                    engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+        } else {
+            let first_res = try engine.prefill_batch_logits(prompt_ids.view_of(), mut logits.slice_mut(0, n_vocab))
+            match move first_res {
+                .Ok(_) => redquill_core.sampler.sample_next_token(logits.view_of(), cfg_args.sampler, mut rng)
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                    engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+        }
+        prefill_ns = prefill_timer.elapsed_ns()
+
+        let decode_timer = std.time.Timer.start()
+        if cfg_args.steps > 0 {
+            let cur_tok = first_tok
+            if cur_tok == eos_id {
+                stopped_eos = true
+            } else {
+                if !stream_token(tok, cur_tok) {
+                    engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+                generated += 1
+                let max_gen = cfg_args.steps.to_u64()
+                while generated < max_gen && !stopped_eos {
+                    let step_res = try engine.step_speculative(
+                        cur_tok,
+                        cfg_args.sampler,
+                        mut rng,
+                        mut draft_rng,
+                        mut ctrl,
+                        mut spec_stats,
+                        mut logits,
+                    )
+                    match move step_res {
+                        .Ok(emitted) => {
+                            for ei in 0..emitted.len() {
+                                let tid = emitted[ei]
+                                decode_forwards += 1
+                                if tid == eos_id {
+                                    stopped_eos = true
+                                    break
+                                }
+                                if !stream_token(tok, tid) {
+                                    engine.close()
+                                    let _ = close_draft_gguf(move draft_gguf, draft_path)
+                                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                                    return 1
+                                }
+                                generated += 1
+                                if generated >= max_gen {
+                                    break
+                                }
+                            }
+                            cur_tok = emitted[emitted.len() - 1]
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("error: HIP speculative decode failed: ${err.describe()}")
+                            engine.close()
+                            let _ = close_draft_gguf(move draft_gguf, draft_path)
+                            let _ = close_gguf(move gguf, cfg_args.model_path)
+                            return 1
+                        }
+                    }
+                }
+            }
+        }
+        decode_ns = decode_timer.elapsed_ns()
+    } else if cfg_args.sampler.is_greedy() {
         let prefill_timer = std.time.Timer.start()
         let first_res = try engine.prefill_batch_argmax(prompt_ids.view_of())
         let first_tok = match move first_res {
@@ -1099,6 +1411,7 @@ priv fn run_generate_hip(
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
@@ -1113,6 +1426,7 @@ priv fn run_generate_hip(
             } else {
                 if !stream_token(tok, cur_tok) {
                     engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
                     return 1
                 }
@@ -1130,6 +1444,7 @@ priv fn run_generate_hip(
                             }
                             if !stream_token(tok, cur_tok) {
                                 engine.close()
+                                let _ = close_draft_gguf(move draft_gguf, draft_path)
                                 let _ = close_gguf(move gguf, cfg_args.model_path)
                                 return 1
                             }
@@ -1138,6 +1453,7 @@ priv fn run_generate_hip(
                         .Err(err) => {
                             std.sys.Stdio.eprintln("error: HIP decode failed at step $s: ${err.describe()}")
                             engine.close()
+                            let _ = close_draft_gguf(move draft_gguf, draft_path)
                             let _ = close_gguf(move gguf, cfg_args.model_path)
                             return 1
                         }
@@ -1159,6 +1475,7 @@ priv fn run_generate_hip(
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
@@ -1173,6 +1490,7 @@ priv fn run_generate_hip(
             } else {
                 if !stream_token(tok, cur_tok) {
                     engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
                     return 1
                 }
@@ -1190,6 +1508,7 @@ priv fn run_generate_hip(
                             }
                             if !stream_token(tok, cur_tok) {
                                 engine.close()
+                                let _ = close_draft_gguf(move draft_gguf, draft_path)
                                 let _ = close_gguf(move gguf, cfg_args.model_path)
                                 return 1
                             }
@@ -1198,6 +1517,7 @@ priv fn run_generate_hip(
                         .Err(err) => {
                             std.sys.Stdio.eprintln("error: HIP decode failed at step $s: ${err.describe()}")
                             engine.close()
+                            let _ = close_draft_gguf(move draft_gguf, draft_path)
                             let _ = close_gguf(move gguf, cfg_args.model_path)
                             return 1
                         }
@@ -1210,7 +1530,8 @@ priv fn run_generate_hip(
     }
 
     engine.close()
-    if !close_gguf(move gguf, cfg_args.model_path) {
+    let d_ok = close_draft_gguf(move draft_gguf, draft_path)
+    if !close_gguf(move gguf, cfg_args.model_path) || !d_ok {
         return 1
     }
 
@@ -1218,6 +1539,9 @@ priv fn run_generate_hip(
     let decode_ms = decode_ns / 1_000_000
     let stop_reason = if stopped_eos { "eos" } else { "steps" }
     std.sys.Stdio.eprintln("stats: backend=hip | prompt_tokens=$n_prompt | generated_tokens=$generated | load_ms=$load_ms | prefill_ms=$prefill_ms (${format_tok_per_s(n_prompt, prefill_ns)} tok/s) | decode_ms=$decode_ms (${format_tok_per_s(decode_forwards, decode_ns)} tok/s) | stop=$stop_reason")
+    if use_spec {
+        std.sys.Stdio.eprintln("spec: ${format_spec_stats(draft_mode, spec_stats)}")
+    }
     0
 }
 
@@ -1368,7 +1692,7 @@ priv fn run_generate(cfg_args: RunArgs) -> u8 needs {
     redquill_hip_ffi.runtime.HipRtRaw,
 } {
     match cfg_args.backend {
-        .Hip { weight_mode, hsaco_path } => run_generate_hip(cfg_args, weight_mode, hsaco_path)
+        .Hip { weight_mode, hsaco_path, draft_path, draft_mode } => run_generate_hip(cfg_args, weight_mode, hsaco_path, draft_path, draft_mode)
         .Cpu => run_generate_cpu(cfg_args)
     }
 }
@@ -1381,6 +1705,8 @@ priv struct BenchArgs {
     weight_mode: redquill_hip_ffi.runtime.WeightMode
     max_ctx: u32
     hsaco_path: Option<str>
+    draft_path: Option<str>
+    draft_mode: redquill_core.dspark.DraftMode
 }
 
 priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
@@ -1394,6 +1720,8 @@ priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let max_ctx: u32 = DEFAULT_MAX_CTX
     let hsaco_path: Option<str> = .None
+    let draft_path: Option<str> = .None
+    let draft_mode_opt: Option<redquill_core.dspark.DraftMode> = .None
 
     let i: u64 = 2
     while i < args.len() {
@@ -1437,8 +1765,29 @@ priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
             if i + 1 >= args.len() { fail CliArgError.Usage }
             hsaco_path = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--draft" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            draft_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--draft-k" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let dm = redquill_core.dspark.DraftMode.parse(args[i + 1]) catch {
+                err => fail CliArgError.Message { text: err.describe() }
+            }
+            draft_mode_opt = .Some(dm)
+            i += 2
         } else {
             fail CliArgError.Usage
+        }
+    }
+
+    let draft_mode: redquill_core.dspark.DraftMode = match draft_path {
+        .Some(_) => draft_mode_opt ?? .Auto { max_k: 3 }
+        .None => {
+            if draft_mode_opt is .Some(_) {
+                fail CliArgError.Message { text: "--draft-k requires --draft" }
+            }
+            .Off
         }
     }
 
@@ -1460,6 +1809,8 @@ priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
         weight_mode
         max_ctx
         hsaco_path
+        draft_path
+        draft_mode
     }
 }
 
@@ -1543,10 +1894,33 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
             return 1
         }
     }
+    let draft_gguf: Option<redquill_core.dspark.MappedDsparkGguf> = match cfg_args.draft_path {
+        .None => .None
+        .Some(dp) => {
+            let .Some(dg) = load_draft_gguf(dp, gguf.parsed.config) else {
+                engine.close()
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                return 1
+            }
+            let att_res = try engine.attach_drafter(dg, cfg_args.weight_mode)
+            match move att_res {
+                .Ok(_) => .Some(dg)
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: attach drafter '$dp' failed: ${err.describe()}")
+                    engine.close()
+                    let _ = close_draft_gguf(.Some(dg), .Some(dp.clone()))
+                    let _ = close_gguf(move gguf, cfg_args.model_path)
+                    return 1
+                }
+            }
+        }
+    }
     let load_ms = load_timer.elapsed_ms()
 
     let n_vocab = gguf.parsed.config.vocab_size_unpadded.to_u64()
     let runs_u64 = cfg_args.runs.to_u64()
+    let use_spec = engine.has_drafter() && !(cfg_args.draft_mode is .Off)
+    let spec_stats = redquill_core.dspark.SpecStats.zero()
 
     let pp_runs_ms: Vec<u64> = []
     let pp_runs_ms_f: Vec<f64> = []
@@ -1565,6 +1939,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: bench pp warmup reset failed: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
@@ -1575,6 +1950,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: bench pp warmup failed: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
@@ -1586,6 +1962,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: bench pp reset failed at run $r: ${err.describe()}")
                     engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
                     return 1
                 }
@@ -1597,6 +1974,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: bench pp failed at run $r: ${err.describe()}")
                     engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
                     return 1
                 }
@@ -1622,6 +2000,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: bench tg warmup reset failed: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
@@ -1632,6 +2011,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: bench tg warmup failed: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
@@ -1642,12 +2022,15 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: bench tg warmup step failed: ${err.describe()}")
                 engine.close()
+                let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                 let _ = close_gguf(move gguf, cfg_args.model_path)
                 return 1
             }
         }
 
         let tg_n = cfg_args.tg.to_u64()
+        let greedy_cfg = redquill_core.sampler.SamplerConfig.greedy()
+        let spec_logits: Vec<f32> = []
         for r in 0..runs_u64 {
             let r_reset = try engine.reset()
             match move r_reset {
@@ -1655,6 +2038,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: bench tg reset failed at run $r: ${err.describe()}")
                     engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
                     return 1
                 }
@@ -1665,29 +2049,63 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: bench tg seed step failed at run $r: ${err.describe()}")
                     engine.close()
+                    let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
                     let _ = close_gguf(move gguf, cfg_args.model_path)
                     return 1
                 }
             }
             let t_timer = std.time.Timer.start()
-            for s in 0..cfg_args.tg {
-                let step_res = try engine.step_argmax(cur_tok)
-                match move step_res {
-                    .Ok(id) => {
-                        cur_tok = id
+            let produced: u64 = 0
+            if use_spec {
+                let rng = redquill_core.sampler.SamplerRng.from_seed(DEFAULT_SEED)
+                let draft_rng = redquill_core.sampler.SamplerRng.from_seed(DEFAULT_SEED ^ 0x9E3779B97F4A7C15)
+                let ctrl = redquill_core.dspark.AdaptiveKController.new(cfg_args.draft_mode)
+                while produced < tg_n {
+                    let step_res = try engine.step_speculative(
+                        cur_tok,
+                        greedy_cfg,
+                        mut rng,
+                        mut draft_rng,
+                        mut ctrl,
+                        mut spec_stats,
+                        mut spec_logits,
+                    )
+                    match move step_res {
+                        .Ok(emitted) => {
+                            produced += emitted.len()
+                            cur_tok = emitted[emitted.len() - 1]
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("error: bench tg speculative decode failed at run $r: ${err.describe()}")
+                            engine.close()
+                            let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
+                            let _ = close_gguf(move gguf, cfg_args.model_path)
+                            return 1
+                        }
                     }
-                    .Err(err) => {
-                        std.sys.Stdio.eprintln("error: bench tg decode failed at run $r step $s: ${err.describe()}")
-                        engine.close()
-                        let _ = close_gguf(move gguf, cfg_args.model_path)
-                        return 1
+                }
+            } else {
+                for s in 0..cfg_args.tg {
+                    let step_res = try engine.step_argmax(cur_tok)
+                    match move step_res {
+                        .Ok(id) => {
+                            cur_tok = id
+                            produced += 1
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("error: bench tg decode failed at run $r step $s: ${err.describe()}")
+                            engine.close()
+                            let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
+                            let _ = close_gguf(move gguf, cfg_args.model_path)
+                            return 1
+                        }
                     }
                 }
             }
             let dt_ns = t_timer.elapsed_ns()
             let dt_ms_u64 = (dt_ns + 500_000) / 1_000_000
             let dt_ms_f = dt_ns.to_f64() / 1_000_000.0
-            let tps = if dt_ns > 0 { (tg_n.to_f64() * 1_000_000_000.0) / dt_ns.to_f64() } else { 0.0 }
+            let tps = if dt_ns > 0 { (produced.to_f64() * 1_000_000_000.0) / dt_ns.to_f64() } else { 0.0 }
             tg_runs_ms.push(dt_ms_u64)
             tg_runs_ms_f.push(dt_ms_f)
             tg_runs_tps.push(tps)
@@ -1695,13 +2113,19 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
     }
 
     let stats = engine.stats
+    let draft_vram = engine.drafter_vram_bytes()
     engine.close()
-    if !close_gguf(move gguf, cfg_args.model_path) {
+    let d_ok = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
+    if !close_gguf(move gguf, cfg_args.model_path) || !d_ok {
         return 1
     }
 
     let out = std.bytes.Bytes.new()
-    out.push_str("backend: hip | storage=${stats.storage_kind.name()} | load_ms=$load_ms | kv_mib=${mib_u64(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | prefill_mib=${mib_u64(stats.prefill_bytes)} | gpu_free_mib=${mib_u64(stats.gpu_free_bytes)} | gpu_total_mib=${mib_u64(stats.gpu_total_bytes)}\n")
+    out.push_str("backend: hip | storage=${stats.storage_kind.name()} | load_ms=$load_ms | kv_mib=${mib_u64(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | prefill_mib=${mib_u64(stats.prefill_bytes)} | gpu_free_mib=${mib_u64(stats.gpu_free_bytes)} | gpu_total_mib=${mib_u64(stats.gpu_total_bytes)}")
+    if use_spec {
+        out.push_str(" | draft_vram_mib=${mib_u64(draft_vram)}")
+    }
+    out.push_str("\n")
 
     if cfg_args.pp > 0 {
         let (pp_mean_ms, pp_std_ms) = mean_and_std(pp_runs_ms_f.view_of())
@@ -1718,6 +2142,9 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
         out.push_str("bench_tg: tokens=${cfg_args.tg} | runs=${cfg_args.runs} | runs_ms=")
         push_u64_csv(mut out, tg_runs_ms.view_of())
         out.push_str(" | mean_ms=${format_f64_2(tg_mean_ms)} | std_ms=${format_f64_2(tg_std_ms)} | ms_per_tok=${format_f64_2(ms_per_tok)} | mean_tok_per_s=${format_f64_2(tg_mean_tps)} | std_tok_per_s=${format_f64_2(tg_std_tps)}\n")
+        if use_spec {
+            out.push_str("bench_spec: ${format_spec_stats(cfg_args.draft_mode, spec_stats)}\n")
+        }
     }
 
     let text = out.to_str() catch {
@@ -1734,10 +2161,10 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  inspect  <model.gguf>")
     std.sys.Stdio.eprintln("  probe")
     std.sys.Stdio.eprintln("  tokenize <model.gguf> <text> [--no-parse-special]")
-    std.sys.Stdio.eprintln("  run      <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  eval-ids <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  bench    <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--max-ctx N] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  serve    <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--max-ctx 8192] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  run      <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  eval-ids <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  bench    <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  serve    <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--hsaco PATH]")
     2
 }
 

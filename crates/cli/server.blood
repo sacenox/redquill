@@ -18,6 +18,8 @@ pub enum ServeBackend {
     Hip {
         weight_mode: redquill_hip_ffi.runtime.WeightMode
         hsaco_path: Option<str>
+        draft_path: Option<str>
+        draft_mode: redquill_core.dspark.DraftMode
     }
     Cpu
 }
@@ -68,6 +70,8 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let has_weight_mode = false
     let hsaco_path: Option<str> = .None
+    let draft_path: Option<str> = .None
+    let draft_mode_opt: Option<redquill_core.dspark.DraftMode> = .None
     let max_ctx: u32 = DEFAULT_SERVE_MAX_CTX
 
     let i: u64 = 2
@@ -114,19 +118,43 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
             if i + 1 >= args.len() { fail ServeArgError.Usage }
             hsaco_path = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--draft" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            draft_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--draft-k" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            let dm = redquill_core.dspark.DraftMode.parse(args[i + 1]) catch {
+                err => fail ServeArgError.Message { text: err.describe() }
+            }
+            draft_mode_opt = .Some(dm)
+            i += 2
         } else {
             fail ServeArgError.Usage
         }
     }
 
+    let draft_mode: redquill_core.dspark.DraftMode = match draft_path {
+        .Some(_) => draft_mode_opt ?? .Auto { max_k: 3 }
+        .None => {
+            if draft_mode_opt is .Some(_) {
+                fail ServeArgError.Message { text: "--draft-k requires --draft" }
+            }
+            .Off
+        }
+    }
+
     let backend: ServeBackend = if use_hip {
-        .Hip { weight_mode, hsaco_path }
+        .Hip { weight_mode, hsaco_path, draft_path, draft_mode }
     } else {
         if has_weight_mode {
             fail ServeArgError.Message { text: "--weight-mode requires --backend hip" }
         }
         if hsaco_path is .Some(_) {
             fail ServeArgError.Message { text: "--hsaco requires --backend hip" }
+        }
+        if draft_path is .Some(_) {
+            fail ServeArgError.Message { text: "--draft requires --backend hip" }
         }
         .Cpu
     }
@@ -144,6 +172,7 @@ priv linear enum BackendState {
     Hip {
         engine: redquill_hip_ffi.engine.HipEngine
         logits: Vec<f32>
+        draft_mode: redquill_core.dspark.DraftMode
     }
     Cpu {
         weights: redquill_core.model.Inkling2Weights
@@ -154,8 +183,23 @@ priv linear enum BackendState {
 
 priv linear struct ServeRuntime {
     gguf: redquill_core.gguf.MappedGguf
+    draft_gguf: Option<redquill_core.dspark.MappedDsparkGguf>
     tok: redquill_core.tokenizer.Tokenizer
     backend: BackendState
+}
+
+priv fn ServeRuntime.has_speculative(rt: ServeRuntime) -> bool {
+    match rt.backend {
+        .Hip { engine, draft_mode, .. } => engine.has_drafter() && !(draft_mode is .Off)
+        _ => false
+    }
+}
+
+priv fn ServeRuntime.draft_mode(rt: ServeRuntime) -> redquill_core.dspark.DraftMode {
+    match rt.backend {
+        .Hip { draft_mode, .. } => draft_mode
+        _ => .Off
+    }
 }
 
 priv fn ServeRuntime.model_name(rt: ServeRuntime) -> str {
@@ -204,11 +248,17 @@ priv fn ServeRuntime.append_token_bytes(
 }
 
 priv fn ServeRuntime.close(move rt: ServeRuntime, model_path: str) needs { std.sys.Stdio, redquill_hip_ffi.runtime.HipRtRaw } {
-    let ServeRuntime { gguf, backend, .. } = rt
+    let ServeRuntime { gguf, draft_gguf, backend, .. } = rt
     match move backend {
         .Hip { engine, .. } => engine.close()
         .Cpu { .. } => {}
         .Closed => {}
+    }
+    match move draft_gguf {
+        .Some(dg) => dg.close() catch {
+            err => std.sys.Stdio.eprintln("error: munmap draft failed (${err.name()}: ${err.message()})")
+        }
+        .None => {}
     }
     gguf.close() catch {
         err => std.sys.Stdio.eprintln("error: munmap '$model_path' failed (${err.name()}: ${err.message()})")
@@ -234,7 +284,7 @@ priv fn ServeRuntime.prefill_with_cache(
 ) -> PrefillOutcome needs { std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
     let b = std.mem.replace(mut rt.backend, .Closed)
     match move b {
-        .Hip { engine, logits } => {
+        .Hip { engine, logits, draft_mode } => {
             let res: Result<PrefillOutcome, InferError> = try {
                 let cached = engine.restore_longest_prefix(prompt_ids) catch {
                     err => fail InferError.Engine { detail: err.describe() }
@@ -245,18 +295,18 @@ priv fn ServeRuntime.prefill_with_cache(
                         err => fail InferError.Engine { detail: err.describe() }
                     }
                 } else {
-                    let n_vocab = logits.len()
+                    let n_vocab = rt.gguf.parsed.config.vocab_size_unpadded.to_u64()
                     let _ = engine.prefill_batch_logits(suffix, mut logits.slice_mut(0, n_vocab)) catch {
                         err => fail InferError.Engine { detail: err.describe() }
                     }
-                    redquill_core.sampler.sample_next_token(logits.view_of(), sampler, mut rng)
+                    redquill_core.sampler.sample_next_token(logits.view_of()[0..n_vocab], sampler, mut rng)
                 }
                 engine.save_prefix_checkpoint(prompt_ids) catch {
                     err => fail InferError.Engine { detail: err.describe() }
                 }
                 PrefillOutcome { first_tok, cached_tokens: cached }
             }
-            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits })
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
             match move prev {
                 .Closed => {}
                 .Hip { engine: e2, .. } => e2.close()
@@ -300,11 +350,11 @@ priv fn ServeRuntime.save_turn_checkpoint(
 ) needs { std.sys.Stdio, redquill_hip_ffi.runtime.HipRtRaw } {
     let b = std.mem.replace(mut rt.backend, .Closed)
     match move b {
-        .Hip { engine, logits } => {
+        .Hip { engine, logits, draft_mode } => {
             engine.save_prefix_checkpoint(fed_tokens) catch {
                 err => std.sys.Stdio.eprintln("warning: prefix checkpoint save failed: ${err.describe()}")
             }
-            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits })
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
             match move prev {
                 .Closed => {}
                 .Hip { engine: e2, .. } => e2.close()
@@ -331,21 +381,21 @@ priv fn ServeRuntime.decode_next(
 ) -> u32 needs { std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
     let b = std.mem.replace(mut rt.backend, .Closed)
     match move b {
-        .Hip { engine, logits } => {
+        .Hip { engine, logits, draft_mode } => {
             let res: Result<u32, InferError> = try {
                 if sampler.is_greedy() {
                     engine.step_argmax(prev_tok) catch {
                         err => fail InferError.Engine { detail: err.describe() }
                     }
                 } else {
-                    let n_vocab = logits.len()
+                    let n_vocab = rt.gguf.parsed.config.vocab_size_unpadded.to_u64()
                     let _ = engine.step_logits(prev_tok, mut logits.slice_mut(0, n_vocab)) catch {
                         err => fail InferError.Engine { detail: err.describe() }
                     }
-                    redquill_core.sampler.sample_next_token(logits.view_of(), sampler, mut rng)
+                    redquill_core.sampler.sample_next_token(logits.view_of()[0..n_vocab], sampler, mut rng)
                 }
             }
-            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits })
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
             match move prev {
                 .Closed => {}
                 .Hip { engine: e2, .. } => e2.close()
@@ -367,6 +417,52 @@ priv fn ServeRuntime.decode_next(
                 .Cpu { .. } => {}
             }
             res?
+        }
+        .Closed => fail InferError.Engine { detail: "server runtime is closed" }
+    }
+}
+
+priv fn ServeRuntime.decode_speculative(
+    mut rt: ServeRuntime,
+    anchor_id: u32,
+    sampler: redquill_core.sampler.SamplerConfig,
+    mut rng: redquill_core.sampler.SamplerRng,
+    mut draft_rng: redquill_core.sampler.SamplerRng,
+    mut ctrl: redquill_core.dspark.AdaptiveKController,
+    mut spec_stats: redquill_core.dspark.SpecStats,
+) -> Vec<u32> needs { std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
+    let b = std.mem.replace(mut rt.backend, .Closed)
+    match move b {
+        .Hip { engine, logits, draft_mode } => {
+            let res: Result<Vec<u32>, InferError> = try {
+                engine.step_speculative(
+                    anchor_id,
+                    sampler,
+                    mut rng,
+                    mut draft_rng,
+                    mut ctrl,
+                    mut spec_stats,
+                    mut logits,
+                ) catch {
+                    err => fail InferError.Engine { detail: err.describe() }
+                }
+            }
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            res?
+        }
+        .Cpu { weights, state } => {
+            let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+            fail InferError.Engine { detail: "speculative decoding is only supported on HIP backend" }
         }
         .Closed => fail InferError.Engine { detail: "server runtime is closed" }
     }
@@ -738,6 +834,8 @@ priv fn push_usage_and_timings(
     decode_forwards: u64,
     prefill_ns: u64,
     decode_ns: u64,
+    has_spec: bool,
+    spec_stats: redquill_core.dspark.SpecStats,
 ) {
     let total = prompt_tokens + completion_tokens
     let evaluated = if cached_tokens <= prompt_tokens { prompt_tokens - cached_tokens } else { 0 }
@@ -774,6 +872,16 @@ priv fn push_usage_and_timings(
     push_f64_2(mut out, pps)
     out.push_str(",\"predicted_per_second\":")
     push_f64_2(mut out, tps)
+    if has_spec {
+        out.push_str(",\"draft_accepted\":")
+        out.push_u64(spec_stats.draft_accepted)
+        out.push_str(",\"draft_total\":")
+        out.push_u64(spec_stats.draft_total)
+        out.push_str(",\"accept_rate\":")
+        push_f64_2(mut out, spec_stats.accept_rate_pct())
+        out.push_str(",\"avg_tok_per_step\":")
+        push_f64_2(mut out, spec_stats.avg_tokens_per_step())
+    }
     out.push_byte('}')
 }
 
@@ -1460,6 +1568,8 @@ priv fn send_chat_final_chunk(
     decode_forwards: u64,
     prefill_ns: u64,
     decode_ns: u64,
+    has_spec: bool,
+    spec_stats: redquill_core.dspark.SpecStats,
 ) -> bool needs { std.sys.Net } {
     let chunk = std.bytes.Bytes.with_capacity(256)
     chunk.push_str("{\"id\":")
@@ -1472,7 +1582,10 @@ priv fn send_chat_final_chunk(
     std.json.push_str(mut chunk, finish_reason)
     chunk.push_str("}]")
     if include_usage {
-        push_usage_and_timings(mut chunk, prompt_tokens, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+        push_usage_and_timings(
+            mut chunk, prompt_tokens, cached_tokens, completion_tokens,
+            decode_forwards, prefill_ns, decode_ns, has_spec, spec_stats,
+        )
     }
     chunk.push_byte('}')
     send_sse_data(fd, chunk.view_of())
@@ -1558,21 +1671,67 @@ priv fn handle_chat_completions(
     let completion_tokens: u64 = 0
     let decode_forwards: u64 = 0
     let client_alive = true
+    let has_spec = rt.has_speculative()
+    let spec_stats = redquill_core.dspark.SpecStats.zero()
     let decode_timer = std.time.Timer.start()
 
     if max_steps > 0 {
         let cur_tok = first_tok
         let step: u32 = 0
-        while step < max_steps {
-            if step > 0 {
-                let fed_id = cur_tok
-                let next_res = try rt.decode_next(fed_id, req.sampler, mut rng)
-                match move next_res {
-                    .Ok(id) => {
-                        fed_tokens.push(fed_id)
-                        decode_forwards += 1
-                        cur_tok = id
+        if has_spec {
+            let draft_rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed ^ 0x9E3779B97F4A7C15)
+            let spec_ctrl = redquill_core.dspark.AdaptiveKController.new(rt.draft_mode())
+            let stopped = false
+
+            tok_buf.clear()
+            let is_special0 = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
+                err => {
+                    if !req.stream {
+                        send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                        return
                     }
+                    stopped = true
+                    false
+                }
+            }
+            if !stopped {
+                completion_tokens += 1
+                step_deltas.clear()
+                let stop0 = parser.push_token(cur_tok, tok_buf.view_of(), is_special0, mut step_deltas)
+                if req.stream {
+                    for di in 0..step_deltas.len() {
+                        if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
+                            client_alive = false
+                            break
+                        }
+                    }
+                } else {
+                    for di in 0..step_deltas.len() {
+                        match step_deltas[di] {
+                            .Reasoning { text } => acc_reasoning.push_str(text)
+                            .Content { text } => acc_content.push_str(text)
+                            .ToolCall { call, .. } => acc_tools.push(call.clone())
+                        }
+                    }
+                }
+                step += 1
+                if stop0 || !client_alive {
+                    stopped = true
+                }
+            }
+
+            while step < max_steps && !stopped {
+                let fed_id = cur_tok
+                let batch_res = try rt.decode_speculative(
+                    fed_id,
+                    req.sampler,
+                    mut rng,
+                    mut draft_rng,
+                    mut spec_ctrl,
+                    mut spec_stats,
+                )
+                let emitted = match move batch_res {
+                    .Ok(v) => v
                     .Err(err) => {
                         if !req.stream {
                             let msg = match err {
@@ -1585,46 +1744,123 @@ priv fn handle_chat_completions(
                         break
                     }
                 }
-            }
-
-            tok_buf.clear()
-            let is_special = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
-                err => {
-                    if !req.stream {
-                        send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
-                        return
-                    }
-                    break
+                fed_tokens.push(fed_id)
+                for ei in 0..(emitted.len() - 1) {
+                    fed_tokens.push(emitted[ei])
                 }
-            }
-            completion_tokens += 1
-            step_deltas.clear()
-            let should_stop = parser.push_token(cur_tok, tok_buf.view_of(), is_special, mut step_deltas)
-
-            if req.stream {
-                for di in 0..step_deltas.len() {
-                    if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
-                        client_alive = false
+                for ei in 0..emitted.len() {
+                    if step >= max_steps {
+                        stopped = true
+                        break
+                    }
+                    let tid = emitted[ei]
+                    decode_forwards += 1
+                    tok_buf.clear()
+                    let is_special = rt.append_token_bytes(tid, mut tok_buf) catch {
+                        err => {
+                            if !req.stream {
+                                send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                                return
+                            }
+                            stopped = true
+                            break
+                        }
+                    }
+                    completion_tokens += 1
+                    step_deltas.clear()
+                    let should_stop = parser.push_token(tid, tok_buf.view_of(), is_special, mut step_deltas)
+                    if req.stream {
+                        for di in 0..step_deltas.len() {
+                            if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
+                                client_alive = false
+                                break
+                            }
+                        }
+                        if !client_alive {
+                            stopped = true
+                            break
+                        }
+                    } else {
+                        for di in 0..step_deltas.len() {
+                            match step_deltas[di] {
+                                .Reasoning { text } => acc_reasoning.push_str(text)
+                                .Content { text } => acc_content.push_str(text)
+                                .ToolCall { call, .. } => acc_tools.push(call.clone())
+                            }
+                        }
+                    }
+                    step += 1
+                    if should_stop {
+                        stopped = true
                         break
                     }
                 }
-                if !client_alive {
-                    break
-                }
-            } else {
-                for di in 0..step_deltas.len() {
-                    match step_deltas[di] {
-                        .Reasoning { text } => acc_reasoning.push_str(text)
-                        .Content { text } => acc_content.push_str(text)
-                        .ToolCall { call, .. } => acc_tools.push(call.clone())
+                cur_tok = emitted[emitted.len() - 1]
+            }
+        } else {
+            while step < max_steps {
+                if step > 0 {
+                    let fed_id = cur_tok
+                    let next_res = try rt.decode_next(fed_id, req.sampler, mut rng)
+                    match move next_res {
+                        .Ok(id) => {
+                            fed_tokens.push(fed_id)
+                            decode_forwards += 1
+                            cur_tok = id
+                        }
+                        .Err(err) => {
+                            if !req.stream {
+                                let msg = match err {
+                                    .Engine { detail } => detail
+                                    .Tokenizer { detail } => detail
+                                }
+                                send_error(fd, 500, "server_error", "decode failed: $msg")
+                                return
+                            }
+                            break
+                        }
                     }
                 }
-            }
 
-            if should_stop {
-                break
+                tok_buf.clear()
+                let is_special = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
+                    err => {
+                        if !req.stream {
+                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                            return
+                        }
+                        break
+                    }
+                }
+                completion_tokens += 1
+                step_deltas.clear()
+                let should_stop = parser.push_token(cur_tok, tok_buf.view_of(), is_special, mut step_deltas)
+
+                if req.stream {
+                    for di in 0..step_deltas.len() {
+                        if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
+                            client_alive = false
+                            break
+                        }
+                    }
+                    if !client_alive {
+                        break
+                    }
+                } else {
+                    for di in 0..step_deltas.len() {
+                        match step_deltas[di] {
+                            .Reasoning { text } => acc_reasoning.push_str(text)
+                            .Content { text } => acc_content.push_str(text)
+                            .ToolCall { call, .. } => acc_tools.push(call.clone())
+                        }
+                    }
+                }
+
+                if should_stop {
+                    break
+                }
+                step += 1
             }
-            step += 1
         }
     }
 
@@ -1649,6 +1885,7 @@ priv fn handle_chat_completions(
         if !send_chat_final_chunk(
             fd, req_id, created, req.model, finish_reason, req.include_usage,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+            has_spec, spec_stats,
         ) {
             return
         }
@@ -1701,7 +1938,10 @@ priv fn handle_chat_completions(
     out.push_str("},\"finish_reason\":")
     std.json.push_str(mut out, finish_reason)
     out.push_str("}]")
-    push_usage_and_timings(mut out, n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+    push_usage_and_timings(
+        mut out, n_prompt, cached_tokens, completion_tokens, decode_forwards,
+        prefill_ns, decode_ns, has_spec, spec_stats,
+    )
     out.push_byte('}')
     send_json(fd, 200, out.view_of())
 }
@@ -1720,6 +1960,8 @@ priv fn send_completion_chunk(
     decode_forwards: u64,
     prefill_ns: u64,
     decode_ns: u64,
+    has_spec: bool,
+    spec_stats: redquill_core.dspark.SpecStats,
 ) -> bool needs { std.sys.Net } {
     let chunk = std.bytes.Bytes.with_capacity(text.len() + 256)
     chunk.push_str("{\"id\":")
@@ -1737,7 +1979,10 @@ priv fn send_completion_chunk(
     }
     chunk.push_str("}]")
     if include_usage && finish_reason is .Some(_) {
-        push_usage_and_timings(mut chunk, prompt_tokens, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+        push_usage_and_timings(
+            mut chunk, prompt_tokens, cached_tokens, completion_tokens,
+            decode_forwards, prefill_ns, decode_ns, has_spec, spec_stats,
+        )
     }
     chunk.push_byte('}')
     send_sse_data(fd, chunk.view_of())
@@ -1809,21 +2054,69 @@ priv fn handle_completions(
     let decode_forwards: u64 = 0
     let stopped_eos = false
     let client_alive = true
+    let has_spec = rt.has_speculative()
+    let spec_stats = redquill_core.dspark.SpecStats.zero()
     let decode_timer = std.time.Timer.start()
 
     if max_steps > 0 {
         let cur_tok = first_tok
         let step: u32 = 0
-        while step < max_steps {
-            if step > 0 {
-                let fed_id = cur_tok
-                let next_res = try rt.decode_next(fed_id, req.sampler, mut rng)
-                match move next_res {
-                    .Ok(id) => {
-                        fed_tokens.push(fed_id)
-                        decode_forwards += 1
-                        cur_tok = id
+        if has_spec {
+            let draft_rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed ^ 0x9E3779B97F4A7C15)
+            let spec_ctrl = redquill_core.dspark.AdaptiveKController.new(rt.draft_mode())
+            let stopped = false
+
+            if cur_tok == eos_id {
+                stopped_eos = true
+                stopped = true
+            } else {
+                tok_buf.clear()
+                let _ = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
+                    err => {
+                        if !req.stream {
+                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                            return
+                        }
+                        stopped = true
+                        false
                     }
+                }
+                if !stopped {
+                    completion_tokens += 1
+                    let piece0 = filter.push_bytes(tok_buf.view_of())
+                    if !piece0.is_empty() {
+                        if req.stream {
+                            if !send_completion_chunk(
+                                fd, req_id, created, req.model, piece0, .None, false,
+                                n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, 0,
+                                has_spec, spec_stats,
+                            ) {
+                                client_alive = false
+                                stopped = true
+                            }
+                        } else {
+                            acc_text.push_str(piece0)
+                        }
+                    }
+                    step += 1
+                    if filter.stopped {
+                        stopped = true
+                    }
+                }
+            }
+
+            while step < max_steps && !stopped {
+                let fed_id = cur_tok
+                let batch_res = try rt.decode_speculative(
+                    fed_id,
+                    req.sampler,
+                    mut rng,
+                    mut draft_rng,
+                    mut spec_ctrl,
+                    mut spec_stats,
+                )
+                let emitted = match move batch_res {
+                    .Ok(v) => v
                     .Err(err) => {
                         if !req.stream {
                             let msg = match err {
@@ -1836,42 +2129,119 @@ priv fn handle_completions(
                         break
                     }
                 }
-            }
-
-            if cur_tok == eos_id {
-                stopped_eos = true
-                break
-            }
-
-            tok_buf.clear()
-            let _ = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
-                err => {
-                    if !req.stream {
-                        send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
-                        return
-                    }
-                    break
+                fed_tokens.push(fed_id)
+                for ei in 0..(emitted.len() - 1) {
+                    fed_tokens.push(emitted[ei])
                 }
-            }
-            completion_tokens += 1
-            let piece = filter.push_bytes(tok_buf.view_of())
-            if !piece.is_empty() {
-                if req.stream {
-                    if !send_completion_chunk(
-                        fd, req_id, created, req.model, piece, .None, false,
-                        n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, 0,
-                    ) {
-                        client_alive = false
+                for ei in 0..emitted.len() {
+                    if step >= max_steps {
+                        stopped = true
                         break
                     }
-                } else {
-                    acc_text.push_str(piece)
+                    let tid = emitted[ei]
+                    decode_forwards += 1
+                    if tid == eos_id {
+                        stopped_eos = true
+                        stopped = true
+                        break
+                    }
+                    tok_buf.clear()
+                    let _ = rt.append_token_bytes(tid, mut tok_buf) catch {
+                        err => {
+                            if !req.stream {
+                                send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                                return
+                            }
+                            stopped = true
+                            break
+                        }
+                    }
+                    completion_tokens += 1
+                    let piece = filter.push_bytes(tok_buf.view_of())
+                    if !piece.is_empty() {
+                        if req.stream {
+                            if !send_completion_chunk(
+                                fd, req_id, created, req.model, piece, .None, false,
+                                n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, 0,
+                                has_spec, spec_stats,
+                            ) {
+                                client_alive = false
+                                stopped = true
+                                break
+                            }
+                        } else {
+                            acc_text.push_str(piece)
+                        }
+                    }
+                    step += 1
+                    if filter.stopped {
+                        stopped = true
+                        break
+                    }
                 }
+                cur_tok = emitted[emitted.len() - 1]
             }
-            if filter.stopped {
-                break
+        } else {
+            while step < max_steps {
+                if step > 0 {
+                    let fed_id = cur_tok
+                    let next_res = try rt.decode_next(fed_id, req.sampler, mut rng)
+                    match move next_res {
+                        .Ok(id) => {
+                            fed_tokens.push(fed_id)
+                            decode_forwards += 1
+                            cur_tok = id
+                        }
+                        .Err(err) => {
+                            if !req.stream {
+                                let msg = match err {
+                                    .Engine { detail } => detail
+                                    .Tokenizer { detail } => detail
+                                }
+                                send_error(fd, 500, "server_error", "decode failed: $msg")
+                                return
+                            }
+                            break
+                        }
+                    }
+                }
+
+                if cur_tok == eos_id {
+                    stopped_eos = true
+                    break
+                }
+
+                tok_buf.clear()
+                let _ = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
+                    err => {
+                        if !req.stream {
+                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                            return
+                        }
+                        break
+                    }
+                }
+                completion_tokens += 1
+                let piece = filter.push_bytes(tok_buf.view_of())
+                if !piece.is_empty() {
+                    if req.stream {
+                        if !send_completion_chunk(
+                            fd, req_id, created, req.model, piece, .None, false,
+                            n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, 0,
+                            has_spec, spec_stats,
+                        ) {
+                            client_alive = false
+                            break
+                        }
+                    } else {
+                        acc_text.push_str(piece)
+                    }
+                }
+                if filter.stopped {
+                    break
+                }
+                step += 1
             }
-            step += 1
         }
     }
 
@@ -1890,6 +2260,7 @@ priv fn handle_completions(
             if !send_completion_chunk(
                 fd, req_id, created, req.model, tail, .None, false,
                 n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+                has_spec, spec_stats,
             ) {
                 return
             }
@@ -1898,6 +2269,7 @@ priv fn handle_completions(
         if !send_completion_chunk(
             fd, req_id, created, req.model, "", .Some(finish_reason), req.include_usage,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+            has_spec, spec_stats,
         ) {
             return
         }
@@ -1923,7 +2295,10 @@ priv fn handle_completions(
     out.push_str(",\"index\":0,\"finish_reason\":")
     std.json.push_str(mut out, finish_reason)
     out.push_str("}]")
-    push_usage_and_timings(mut out, n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns)
+    push_usage_and_timings(
+        mut out, n_prompt, cached_tokens, completion_tokens, decode_forwards,
+        prefill_ns, decode_ns, has_spec, spec_stats,
+    )
     out.push_byte('}')
     send_json(fd, 200, out.view_of())
 }
@@ -2097,8 +2472,8 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
     }
 
     let n_vocab = gguf.parsed.config.vocab_size_unpadded.to_u64()
-    let backend_state: BackendState = match cfg_args.backend {
-        .Hip { weight_mode, hsaco_path } => {
+    let (backend_state, draft_gguf): (BackendState, Option<redquill_core.dspark.MappedDsparkGguf>) = match cfg_args.backend {
+        .Hip { weight_mode, hsaco_path, draft_path, draft_mode } => {
             let .Some(hsaco) = load_hsaco(hsaco_path) else {
                 gguf.close() catch {
                     e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
@@ -2122,15 +2497,79 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                     return 1
                 }
             }
+            let dg_opt: Option<redquill_core.dspark.MappedDsparkGguf> = match draft_path {
+                .None => .None
+                .Some(dp) => {
+                    let dmap = std.os.mmap_ro(dp) catch {
+                        err => {
+                            std.sys.Stdio.eprintln("error: mmap draft '$dp' failed (${err.name()}: ${err.message()})")
+                            engine.close()
+                            gguf.close() catch {
+                                e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
+                            }
+                            return 1
+                        }
+                    }
+                    let dg = redquill_core.dspark.MappedDsparkGguf.from_map(move dmap) catch {
+                        std.os.Errno { code } => {
+                            let e = std.os.Errno { code }
+                            std.sys.Stdio.eprintln("error: munmap draft '$dp' failed (${e.name()}: ${e.message()})")
+                            engine.close()
+                            gguf.close() catch {
+                                e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
+                            }
+                            return 1
+                        }
+                        err => {
+                            std.sys.Stdio.eprintln("error: parse draft '$dp' failed: ${err.describe()}")
+                            engine.close()
+                            gguf.close() catch {
+                                e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
+                            }
+                            return 1
+                        }
+                    }
+                    let compat_res = try redquill_core.dspark.validate_target_compatibility(dg.parsed.config, gguf.parsed.config)
+                    match move compat_res {
+                        .Ok(_) => {}
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("error: incompatible draft '$dp': ${err.describe()}")
+                            engine.close()
+                            dg.close() catch {
+                                e2 => std.sys.Stdio.eprintln("error: munmap draft failed (${e2.name()}: ${e2.message()})")
+                            }
+                            gguf.close() catch {
+                                e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
+                            }
+                            return 1
+                        }
+                    }
+                    let att_res = try engine.attach_drafter(dg, weight_mode)
+                    match move att_res {
+                        .Ok(_) => .Some(dg)
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("error: attach drafter '$dp' failed: ${err.describe()}")
+                            engine.close()
+                            dg.close() catch {
+                                e2 => std.sys.Stdio.eprintln("error: munmap draft failed (${e2.name()}: ${e2.message()})")
+                            }
+                            gguf.close() catch {
+                                e2 => std.sys.Stdio.eprintln("error: munmap failed (${e2.name()}: ${e2.message()})")
+                            }
+                            return 1
+                        }
+                    }
+                }
+            }
             let logits: Vec<f32> = Vec.filled(n_vocab, 0.0)
-            .Hip { engine, logits }
+            (.Hip { engine, logits, draft_mode }, dg_opt)
         }
         .Cpu => {
             let state = redquill_core.state.InferenceState.new(gguf.parsed.config, cfg_args.max_ctx)
-            .Cpu { weights, state }
+            (.Cpu { weights, state }, .None)
         }
     }
-    let runtime = ServeRuntime { gguf, tok, backend: backend_state }
+    let runtime = ServeRuntime { gguf, draft_gguf, tok, backend: backend_state }
     let load_ms = load_timer.elapsed_ms()
 
     let listen_opts = std.sys.ListenOptions {
@@ -2152,9 +2591,13 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
     let started_at = unix_timestamp_s()
 
     match runtime.backend {
-        .Hip { engine, .. } => {
+        .Hip { engine, draft_mode, .. } => {
             let s = engine.stats
-            std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
+            if engine.has_drafter() {
+                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | draft=${draft_mode.describe()} | draft_vram_mib=${mib_u64(engine.drafter_vram_bytes())} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
+            } else {
+                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
+            }
         }
         .Cpu { .. } => {
             std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=cpu | threads=${std.tasks.Tasks.width()} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx}")
