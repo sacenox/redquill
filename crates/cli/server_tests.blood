@@ -1,0 +1,16 @@
+namespace redquill.server
+
+test "parse_chat_request supports reasoning alias and native tool errors" {
+    let raw = "{\"messages\":[{\"role\":\"user\",\"content\":\"Run cmd\"},{\"role\":\"assistant\",\"reasoning\":\"Check status\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"false\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"is_error\":true,\"content\":\"exit 1\"},{\"role\":\"tool\",\"name\":\"bash\",\"content\":[{\"type\":\"tool_error\",\"text\":\"denied\"}]}]}"
+    let req = parse_chat_request(std.bytes.of_str(raw).view_of(), "inkling2", 42)?
+    assert req.messages.len() == 4
+    assert req.messages[1].reasoning_content == .Some("Check status")
+    assert req.messages[2].is_tool_error
+    assert req.messages[2].content == .Some("exit 1")
+    assert req.messages[3].is_tool_error
+    assert req.messages[3].parts.len() == 1
+    assert req.messages[3].parts[0] == .Text { text: "denied" }
+
+    let bad_part = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_error\",\"text\":\"nope\"}]}]}"
+    assert (try parse_chat_request(std.bytes.of_str(bad_part).view_of(), "inkling2", 42)).is_err()
+}

@@ -186,6 +186,15 @@ priv fn ServeRuntime.encode(rt: ServeRuntime, text: str, parse_special: bool) ->
     rt.tok.encode(text, parse_special)
 }
 
+priv fn ServeRuntime.render_chat_tokens(
+    rt: ServeRuntime,
+    messages: [redquill_core.chat.ChatMessage],
+    tools: [redquill_core.chat.ToolDef],
+    options: redquill_core.chat.RenderOptions,
+) -> Vec<u32> fails { redquill_core.chat.ChatError } {
+    redquill_core.chat.render_prompt_tokens(messages, tools, options, rt.tok)?
+}
+
 priv fn ServeRuntime.append_token_bytes(
     rt: ServeRuntime,
     id: u32,
@@ -1132,9 +1141,25 @@ priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatM
             err => fail ReqParseError.Bad { message: err.describe() }
         }
         let name = cursor_opt_str(item, "name")?
-        let reasoning_content = cursor_opt_str(item, "reasoning_content")?
+        let reasoning_primary = cursor_opt_str(item, "reasoning_content")?
+        let reasoning_content: Option<str> = match reasoning_primary {
+            .Some(r) if !r.is_empty() => .Some(r.clone())
+            _ => if role == .Assistant {
+                match cursor_opt_str(item, "reasoning")? {
+                    .Some(r) => .Some(r)
+                    .None => reasoning_primary.clone()
+                }
+            } else {
+                reasoning_primary.clone()
+            }
+        }
         let tool_call_id = cursor_opt_str(item, "tool_call_id")?
         let tool_calls = parse_message_tool_calls(item)?
+        let is_tool_error = if role == .Tool {
+            cursor_opt_bool(item, "is_error", false)?
+        } else {
+            false
+        }
 
         let content: Option<str> = .None
         let parts: Vec<redquill_core.chat.ContentPart> = []
@@ -1175,6 +1200,13 @@ priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatM
                                 if ptype == "text" || ptype == "input_text" {
                                     let text = cursor_opt_str(pc, "text")? ?? ""
                                     parts.push(.Text { text })
+                                } else if ptype == "tool_error" {
+                                    if role != .Tool {
+                                        fail ReqParseError.Bad { message: "content part type 'tool_error' is only supported for tool messages" }
+                                    }
+                                    let text = cursor_opt_str(pc, "text")? ?? ""
+                                    is_tool_error = true
+                                    parts.push(.Text { text })
                                 } else if ptype == "image" || ptype == "input_image" || ptype == "image_url" {
                                     parts.push(.Image)
                                 } else {
@@ -1197,6 +1229,7 @@ priv fn parse_messages_array(c: std.json.Cursor) -> Vec<redquill_core.chat.ChatM
             reasoning_content
             tool_calls
             tool_call_id
+            is_tool_error
         })
     }
     if out.is_empty() {
@@ -1463,16 +1496,13 @@ priv fn handle_chat_completions(
     let render_opts = redquill_core.chat.RenderOptions {
         reasoning_effort: req.reasoning_effort
         emit_effort: true
-        add_generation_prompt: true
     }
-    let formatted = redquill_core.chat.render_prompt(req.messages.view_of(), req.tools.view_of(), render_opts) catch {
+    let prompt_ids = rt.render_chat_tokens(req.messages.view_of(), req.tools.view_of(), render_opts) catch {
         err => {
             send_error(fd, 400, "invalid_request_error", err.describe())
             return
         }
     }
-
-    let prompt_ids = rt.encode(formatted, true)
     let n_prompt = prompt_ids.len()
     let max_ctx = rt.max_ctx().to_u64()
     if n_prompt == 0 {
@@ -1615,13 +1645,7 @@ priv fn handle_chat_completions(
                 return
             }
         }
-        let finish_reason = if parser.has_tool_calls() && (parser.stopped_eos || parser.stopped_user) {
-            "tool_calls"
-        } else if parser.stopped_eos || parser.stopped_user {
-            "stop"
-        } else {
-            "length"
-        }
+        let finish_reason = parser.finish_reason()
         if !send_chat_final_chunk(
             fd, req_id, created, req.model, finish_reason, req.include_usage,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
@@ -1640,13 +1664,7 @@ priv fn handle_chat_completions(
         }
     }
 
-    let finish_reason = if !acc_tools.is_empty() && (parser.stopped_eos || parser.stopped_user) {
-        "tool_calls"
-    } else if parser.stopped_eos || parser.stopped_user {
-        "stop"
-    } else {
-        "length"
-    }
+    let finish_reason = parser.finish_reason()
 
     let reasoning_str = acc_reasoning.into_str_lossy()
     let content_str = acc_content.into_str_lossy()
