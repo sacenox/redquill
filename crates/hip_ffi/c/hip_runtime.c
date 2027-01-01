@@ -110,6 +110,7 @@ typedef struct {
     rq_hip_function_t fn_set_step_params;
     rq_hip_function_t fn_set_key_pos_batch;
     rq_hip_function_t fn_compact_full_kv_drop;
+    rq_hip_function_t fn_compact_full_kv_drop_q8_0;
     rq_hip_function_t fn_store_tap_single;
     rq_hip_function_t fn_copy_f32;
     rq_hip_function_t fn_embed_norm_q8_0;
@@ -129,6 +130,7 @@ typedef struct {
     rq_hip_function_t fn_gemv_q8_0_qkvgr_bf16;
     rq_hip_function_t fn_qk_conv_clip_vnorm_kv_store;
     rq_hip_function_t fn_relbias_sink_attn_gate;
+    rq_hip_function_t fn_relbias_sink_attn_gate_q8_0;
     rq_hip_function_t fn_moe_router_top8_f32;
     rq_hip_function_t fn_moe_gate_up_situ_nvfp4;
     rq_hip_function_t fn_moe_down_accum_nvfp4;
@@ -149,6 +151,7 @@ typedef struct {
     rq_hip_function_t fn_update_shortconv_state_batch;
     rq_hip_function_t fn_qk_conv_clip_vnorm_kv_store_batch;
     rq_hip_function_t fn_relbias_sink_attn_gate_batch;
+    rq_hip_function_t fn_relbias_sink_attn_gate_batch_q8_0;
     rq_hip_function_t fn_shortconv_post_batch;
     rq_hip_function_t fn_moe_select_top8_batch;
     rq_hip_function_t fn_moe_bucket_sort_tiles;
@@ -167,6 +170,7 @@ typedef struct {
     rq_hip_function_t fn_loop_ctrl_down_mb;
     rq_hip_function_t fn_loop_ctrl_apply_mb;
     rq_hip_function_t fn_relbias_sink_attn_gate_mb;
+    rq_hip_function_t fn_relbias_sink_attn_gate_mb_q8_0;
     rq_hip_function_t fn_moe_gate_up_situ_mb_nvfp4;
     rq_hip_function_t fn_moe_down_mb_nvfp4;
     rq_hip_function_t fn_moe_gate_up_situ_mb_q8_0;
@@ -355,6 +359,7 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "set_step_params", &ctx->fn_set_step_params, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "set_key_pos_batch", &ctx->fn_set_key_pos_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "compact_full_kv_drop", &ctx->fn_compact_full_kv_drop, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "compact_full_kv_drop_q8_0", &ctx->fn_compact_full_kv_drop_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "store_tap_single", &ctx->fn_store_tap_single, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "copy_f32", &ctx->fn_copy_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "embed_norm_q8_0", &ctx->fn_embed_norm_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -374,6 +379,7 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "gemv_q8_0_qkvgr_bf16", &ctx->fn_gemv_q8_0_qkvgr_bf16, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "qk_conv_clip_vnorm_kv_store", &ctx->fn_qk_conv_clip_vnorm_kv_store, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "relbias_sink_attn_gate", &ctx->fn_relbias_sink_attn_gate, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "relbias_sink_attn_gate_q8_0", &ctx->fn_relbias_sink_attn_gate_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_router_top8_f32", &ctx->fn_moe_router_top8_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_gate_up_situ_nvfp4", &ctx->fn_moe_gate_up_situ_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_down_accum_nvfp4", &ctx->fn_moe_down_accum_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -394,6 +400,7 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "update_shortconv_state_batch", &ctx->fn_update_shortconv_state_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "qk_conv_clip_vnorm_kv_store_batch", &ctx->fn_qk_conv_clip_vnorm_kv_store_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "relbias_sink_attn_gate_batch", &ctx->fn_relbias_sink_attn_gate_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "relbias_sink_attn_gate_batch_q8_0", &ctx->fn_relbias_sink_attn_gate_batch_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "shortconv_post_batch", &ctx->fn_shortconv_post_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_select_top8_batch", &ctx->fn_moe_select_top8_batch, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_bucket_sort_tiles", &ctx->fn_moe_bucket_sort_tiles, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -412,6 +419,7 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "loop_ctrl_down_mb", &ctx->fn_loop_ctrl_down_mb, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "loop_ctrl_apply_mb", &ctx->fn_loop_ctrl_apply_mb, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "relbias_sink_attn_gate_mb", &ctx->fn_relbias_sink_attn_gate_mb, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "relbias_sink_attn_gate_mb_q8_0", &ctx->fn_relbias_sink_attn_gate_mb_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_gate_up_situ_mb_nvfp4", &ctx->fn_moe_gate_up_situ_mb_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_down_mb_nvfp4", &ctx->fn_moe_down_mb_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_gate_up_situ_mb_q8_0", &ctx->fn_moe_gate_up_situ_mb_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -795,16 +803,36 @@ int32_t rq_hip_launch_compact_full_kv_drop(
     uint32_t start_idx,
     uint32_t end_idx,
     uint32_t tail_len,
-    uint32_t kv_dim
+    uint32_t row_u4
 ) {
     rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
     void *p_base = (void *)(uintptr_t)full_kv_base;
     void *p_kp = (void *)(uintptr_t)key_pos_ptr;
-    void *args[] = { &p_base, &one_full_cache_bytes, &n_full_bufs, &p_kp, &start_idx, &end_idx, &tail_len, &kv_dim };
-    uint32_t row_u4 = kv_dim >> 3;
+    void *args[] = { &p_base, &one_full_cache_bytes, &n_full_bufs, &p_kp, &start_idx, &end_idx, &tail_len, &row_u4 };
     uint32_t gx = (row_u4 + 63u) / 64u;
     uint32_t gy = n_full_bufs + 1u;
     return g_api.module_launch(ctx->fn_compact_full_kv_drop, gx, gy, 1u, 64u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_compact_full_kv_drop_q8_0(
+    uint64_t ctx_handle,
+    uint64_t full_kv_base,
+    uint64_t one_full_cache_bytes,
+    uint32_t n_full_bufs,
+    uint64_t key_pos_ptr,
+    uint32_t start_idx,
+    uint32_t end_idx,
+    uint32_t tail_len,
+    uint32_t cap,
+    uint32_t n_head_kv,
+    uint32_t head_dim
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_base = (void *)(uintptr_t)full_kv_base;
+    void *p_kp = (void *)(uintptr_t)key_pos_ptr;
+    void *args[] = { &p_base, &one_full_cache_bytes, &n_full_bufs, &p_kp, &start_idx, &end_idx, &tail_len, &cap, &n_head_kv, &head_dim };
+    uint32_t gy = n_full_bufs * n_head_kv + 1u;
+    return g_api.module_launch(ctx->fn_compact_full_kv_drop_q8_0, 1u, gy, 1u, 64u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_store_tap_single(
@@ -1208,6 +1236,7 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store(
     uint64_t step_params,
     uint32_t is_swa,
     uint32_t swa_cap,
+    uint32_t kv_is_q8,
     uint32_t n_head,
     uint32_t n_head_kv,
     uint32_t head_dim,
@@ -1236,7 +1265,7 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store(
         &p_q, &p_kr, &p_vr, &p_r,
         &p_kcw, &p_vcw, &p_kcs, &p_vcs, &p_kd, &p_vd,
         &p_qc, &p_rc, &p_kc, &p_vc,
-        &p_sp, &is_swa, &swa_cap,
+        &p_sp, &is_swa, &swa_cap, &kv_is_q8,
         &n_head, &n_head_kv, &head_dim, &d_rel,
         &qk_clip_thr, &rel_clip_thr, &eps
     };
@@ -1258,6 +1287,7 @@ int32_t rq_hip_launch_relbias_sink_attn_gate(
     uint32_t is_swa,
     uint32_t sliding_window,
     uint32_t swa_cap,
+    uint32_t kv_is_q8,
     uint32_t rel_extent,
     uint32_t n_head,
     uint32_t n_head_kv,
@@ -1282,7 +1312,8 @@ int32_t rq_hip_launch_relbias_sink_attn_gate(
         &n_head, &n_head_kv, &head_dim, &d_rel, &p_o
     };
     uint32_t gx = (n_head == 3u * n_head_kv) ? n_head_kv : n_head;
-    return g_api.module_launch(ctx->fn_relbias_sink_attn_gate, gx, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    rq_hip_function_t fn = (kv_is_q8 != 0u) ? ctx->fn_relbias_sink_attn_gate_q8_0 : ctx->fn_relbias_sink_attn_gate;
+    return g_api.module_launch(fn, gx, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_moe_router_top8(
@@ -1676,6 +1707,7 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store_batch(
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t swa_cap,
+    uint32_t kv_is_q8,
     uint32_t n_head,
     uint32_t n_head_kv,
     uint32_t head_dim,
@@ -1705,7 +1737,7 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store_batch(
         &p_q, &p_kr, &p_vr, &p_r,
         &p_kcw, &p_vcw, &p_kcs, &p_vcs, &p_kd, &p_vd,
         &p_qc, &p_rc, &p_kc, &p_vc,
-        &pos0, &full_pos0, &m_tokens, &is_swa, &swa_cap,
+        &pos0, &full_pos0, &m_tokens, &is_swa, &swa_cap, &kv_is_q8,
         &n_head, &n_head_kv, &head_dim, &d_rel,
         &qk_clip_thr, &rel_clip_thr, &eps, &log_scale_floor, &log_scale_alpha
     };
@@ -1742,6 +1774,7 @@ int32_t rq_hip_launch_relbias_sink_attn_gate_batch(
     uint32_t is_swa,
     uint32_t sliding_window,
     uint32_t swa_cap,
+    uint32_t kv_is_q8,
     uint32_t rel_extent,
     uint32_t n_head,
     uint32_t n_head_kv,
@@ -1766,10 +1799,12 @@ int32_t rq_hip_launch_relbias_sink_attn_gate_batch(
     };
     if (m_tokens <= 8u) {
         uint32_t gx = (n_head == 3u * n_head_kv) ? n_head_kv : n_head;
-        return g_api.module_launch(ctx->fn_relbias_sink_attn_gate_mb, gx, m_tokens, 1u, 512u, 1u, 1u, 0u, ctx->stream, args, NULL);
+        rq_hip_function_t fn = (kv_is_q8 != 0u) ? ctx->fn_relbias_sink_attn_gate_mb_q8_0 : ctx->fn_relbias_sink_attn_gate_mb;
+        return g_api.module_launch(fn, gx, m_tokens, 1u, 512u, 1u, 1u, 0u, ctx->stream, args, NULL);
     }
     uint32_t gy = (m_tokens + 63u) / 64u;
-    return g_api.module_launch(ctx->fn_relbias_sink_attn_gate_batch, n_head, gy, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    rq_hip_function_t fn = (kv_is_q8 != 0u) ? ctx->fn_relbias_sink_attn_gate_batch_q8_0 : ctx->fn_relbias_sink_attn_gate_batch;
+    return g_api.module_launch(fn, n_head, gy, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_shortconv_post_batch(

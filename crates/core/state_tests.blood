@@ -191,3 +191,67 @@ test "classifies prefix checkpoints across Full-KV drop" {
     assert classify_checkpoint_on_drop(1324, 1324, range, 299, 1025) == .Compact
     assert classify_checkpoint_on_drop(1400, 1400, range, 299, 1024) == .Compact
 }
+
+test "KvCacheType parse, row sizing, and Q8_0 row quant/dequant/compaction" {
+    assert KvCacheType.parse("q8_0") == .Some(.Q8_0)
+    assert KvCacheType.parse("f16") == .Some(.F16)
+    assert KvCacheType.parse("q4_0") is .None
+    assert KvCacheType.Q8_0.name() == "q8_0"
+    assert KvCacheType.F16.name() == "f16"
+    assert KvCacheType.Q8_0.is_q8_0()
+    assert !KvCacheType.F16.is_q8_0()
+
+    assert KvCacheType.F16.row_bytes(1024) == 2048
+    assert KvCacheType.F16.row_u4(1024) == 128
+    assert KvCacheType.Q8_0.row_bytes(1024) == 1088
+    assert KvCacheType.Q8_0.row_u4(1024) == 68
+    assert KvCacheType.Q8_0.row_bytes(128) == 144
+    assert KvCacheType.Q8_0.row_u4(128) == 9
+    assert KvCacheType.F16.buffer_bytes(65536, 1024) == 134_217_728
+    assert KvCacheType.Q8_0.buffer_bytes(65536, 1024) == 71_303_168
+
+    let kv_dim: u64 = 128
+    let row_bytes = KvCacheType.Q8_0.row_bytes(kv_dim)
+    let n_rows: u64 = 6
+    let buf: Vec<u8> = Vec.filled(n_rows * row_bytes, 0)
+    for r in 0..n_rows {
+        let src: Vec<f32> = Vec.with_capacity(kv_dim)
+        for i in 0..kv_dim {
+            let sign: f32 = if (i + r) % 2 == 0 { 1.0 } else { -1.0 }
+            let v = sign * ((r + 1).to_f32() * 0.5 + (i % 32).to_f32() * 0.125)
+            src.push(v)
+        }
+        quantize_q8_0_kv_row(src.view_of(), mut buf.slice_mut(r * row_bytes, (r + 1) * row_bytes))
+    }
+
+    let rec: Vec<f32> = Vec.filled(kv_dim, 0.0)
+    dequantize_q8_0_kv_row(buf.view_of()[3 * row_bytes..4 * row_bytes], kv_dim, mut rec.slice_mut(0, kv_dim))
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0..kv_dim {
+        let sign: f32 = if (i + 3) % 2 == 0 { 1.0 } else { -1.0 }
+        let ref_v = (sign * (4.0 * 0.5 + (i % 32).to_f32() * 0.125)).to_f64()
+        let got_v = rec[i].to_f64()
+        dot += ref_v * got_v
+        na += ref_v * ref_v
+        nb += got_v * got_v
+    }
+    let cos = dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+    assert cos > 0.9999
+
+    let range = KvDropRange { start_idx: 1, end_idx: 3 }
+    let before_row3: Vec<u8> = Vec.with_capacity(row_bytes)
+    for j in 0..row_bytes {
+        before_row3.push(buf[3 * row_bytes + j])
+    }
+    let before_row5: Vec<u8> = Vec.with_capacity(row_bytes)
+    for j in 0..row_bytes {
+        before_row5.push(buf[5 * row_bytes + j])
+    }
+    compact_kv_rows_bytes(mut buf.slice_mut(0, n_rows * row_bytes), row_bytes, range, n_rows.to_u32())
+    for j in 0..row_bytes {
+        assert buf[1 * row_bytes + j] == before_row3[j]
+        assert buf[3 * row_bytes + j] == before_row5[j]
+    }
+}

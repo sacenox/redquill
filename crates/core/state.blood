@@ -427,3 +427,114 @@ pub fn prefix_tokens_match(prefix: [u32], full: [u32]) -> bool {
     }
     true
 }
+
+@derive(Copy, Eq, Show)
+pub enum KvCacheType {
+    F16
+    Q8_0
+}
+
+pub fn KvCacheType.name(t: KvCacheType) -> str {
+    match t {
+        .F16 => "f16"
+        .Q8_0 => "q8_0"
+    }
+}
+
+pub fn KvCacheType.parse(s: str) -> Option<KvCacheType> {
+    match s {
+        "f16" => .Some(.F16)
+        "q8_0" => .Some(.Q8_0)
+        _ => .None
+    }
+}
+
+pub fn KvCacheType.is_q8_0(t: KvCacheType) -> bool {
+    t is .Q8_0
+}
+
+pub fn KvCacheType.row_bytes(t: KvCacheType, kv_dim: u64) -> u64 {
+    match t {
+        .F16 => kv_dim * 2
+        .Q8_0 => ((kv_dim + (kv_dim / 32) * 2 + 15) / 16) * 16
+    }
+}
+
+pub fn KvCacheType.row_u4(t: KvCacheType, kv_dim: u64) -> u32 {
+    (t.row_bytes(kv_dim) / 16).to_u32()
+}
+
+pub fn KvCacheType.buffer_bytes(t: KvCacheType, cap: u64, kv_dim: u64) -> u64 {
+    match t {
+        .F16 => ((cap * kv_dim * 2 + 255) / 256) * 256
+        .Q8_0 => {
+            let q_plane = ((cap * kv_dim + 255) / 256) * 256
+            let d_plane = ((cap * (kv_dim / 16) + 255) / 256) * 256
+            q_plane + d_plane
+        }
+    }
+}
+
+pub fn quantize_q8_0_kv_row(src: [f32], mut dst: [u8]) {
+    let kv_dim = src.len()
+    let nb = kv_dim / 32
+    for b in 0..nb {
+        let base = b * 32
+        let amax: f32 = 0.0
+        for j in 0..32 {
+            let a = std.f32.abs(src[base + j])
+            if a > amax {
+                amax = a
+            }
+        }
+        let dh = std.f32.to_f16(amax / 127.0)
+        let bits = std.f16.to_bits(dh)
+        let scale_off = kv_dim + b * 2
+        dst[scale_off] = (bits & 0xFF).to_u8()
+        dst[scale_off + 1] = ((bits >> 8) & 0xFF).to_u8()
+        let df = std.f16.to_f32(dh)
+        let inv = if df > 0.0 { 1.0 / df } else { 0.0 }
+        for j in 0..32 {
+            let scaled = src[base + j] * inv
+            let rounded = std.f32.round(scaled).to_i32()
+            let clamped = if rounded < -127 {
+                -127
+            } else if rounded > 127 {
+                127
+            } else {
+                rounded
+            }
+            dst[base + j] = (clamped & 0xFF).to_u8()
+        }
+    }
+}
+
+pub fn dequantize_q8_0_kv_row(src: [u8], kv_dim: u64, mut dst: [f32]) {
+    let nb = kv_dim / 32
+    for b in 0..nb {
+        let base = b * 32
+        let scale_off = kv_dim + b * 2
+        let bits = std.bytes.load_u16_le(src, scale_off)
+        let d = std.f16.from_bits(bits).to_f32()
+        for j in 0..32 {
+            dst[base + j] = src[base + j].to_i8().to_f32() * d
+        }
+    }
+}
+
+pub fn compact_kv_rows_bytes(mut buf: [u8], row_bytes: u64, range: KvDropRange, full_len: u32) {
+    let start = range.start_idx.to_u64()
+    let end = range.end_idx.to_u64()
+    let total = full_len.to_u64()
+    if end > total || start >= end {
+        return
+    }
+    let tail = total - end
+    for i in 0..tail {
+        let src_off = (end + i) * row_bytes
+        let dst_off = (start + i) * row_bytes
+        for j in 0..row_bytes {
+            buf[dst_off + j] = buf[src_off + j]
+        }
+    }
+}

@@ -44,6 +44,102 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ float sub8_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ uint64_t q8_0_q_plane_bytes(uint32_t cap, uint32_t kv_dim) {
+    uint64_t raw = (uint64_t)cap * (uint64_t)kv_dim;
+    return (raw + 255ull) & ~255ull;
+}
+
+__device__ __forceinline__ int8_t quant_q8_elem(float x, float inv_d) {
+    int32_t q = (int32_t)rintf(x * inv_d);
+    if (q < -127) {
+        q = -127;
+    } else if (q > 127) {
+        q = 127;
+    }
+    return (int8_t)q;
+}
+
+__device__ __forceinline__ void q8_0_store_head_128(
+    uint8_t *cache,
+    uint32_t cap,
+    uint32_t slot,
+    uint32_t bid,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t tid,
+    float x
+) {
+    uint32_t kv_dim = n_head_kv * head_dim;
+    uint64_t q_plane = q8_0_q_plane_bytes(cap, kv_dim);
+    uint64_t hs_idx = (uint64_t)bid * cap + (uint64_t)slot;
+    uint32_t wid = tid >> 5;
+    uint32_t lane = tid & 31u;
+    float amax = warp_reduce_max(fabsf(x));
+    __half dh = __float2half(amax * (1.0f / 127.0f));
+    float df = __half2float(dh);
+    float inv_d = (df > 0.0f) ? (1.0f / df) : 0.0f;
+    if (tid < head_dim) {
+        ((int8_t *)(cache + hs_idx * head_dim))[tid] = quant_q8_elem(x, inv_d);
+        if (lane == 0u) {
+            ((__half *)(cache + q_plane + hs_idx * (head_dim >> 4)))[wid] = dh;
+        }
+    }
+}
+
+__device__ __forceinline__ void q8_0_store_head4_lane(
+    uint8_t *cache,
+    uint32_t cap,
+    uint32_t slot,
+    uint32_t bid,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t lane,
+    float4 v
+) {
+    uint32_t kv_dim = n_head_kv * head_dim;
+    uint64_t q_plane = q8_0_q_plane_bytes(cap, kv_dim);
+    uint64_t hs_idx = (uint64_t)bid * cap + (uint64_t)slot;
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = sub8_reduce_max(amax);
+    __half dh = __float2half(amax * (1.0f / 127.0f));
+    float df = __half2float(dh);
+    float inv_d = (df > 0.0f) ? (1.0f / df) : 0.0f;
+    uint8_t q0 = (uint8_t)quant_q8_elem(v.x, inv_d);
+    uint8_t q1 = (uint8_t)quant_q8_elem(v.y, inv_d);
+    uint8_t q2 = (uint8_t)quant_q8_elem(v.z, inv_d);
+    uint8_t q3 = (uint8_t)quant_q8_elem(v.w, inv_d);
+    uint32_t packed = (uint32_t)q0 | ((uint32_t)q1 << 8) | ((uint32_t)q2 << 16) | ((uint32_t)q3 << 24);
+    ((uint32_t *)(cache + hs_idx * head_dim))[lane] = packed;
+    if ((lane & 7u) == 0u) {
+        ((__half *)(cache + q_plane + hs_idx * (head_dim >> 4)))[lane >> 3] = dh;
+    }
+}
+
+__device__ __forceinline__ float load_q8_scale(const uint8_t *d_ptr, uint32_t blk) {
+    uint2 pack = *(const uint2 *)d_ptr;
+    uint32_t w = (blk >= 2u) ? pack.y : pack.x;
+    uint16_t bits = (uint16_t)((blk & 1u) ? (w >> 16) : (w & 0xFFFFu));
+    __half h;
+    memcpy(&h, &bits, 2);
+    return __half2float(h);
+}
+
 __device__ __forceinline__ float block_reduce_sum_256(float v, float *smem) {
     uint32_t tid = threadIdx.x;
     uint32_t lane = tid & 31u;
@@ -137,7 +233,7 @@ extern "C" __global__ void compact_full_kv_drop(
     uint32_t start_idx,
     uint32_t end_idx,
     uint32_t tail_len,
-    uint32_t kv_dim
+    uint32_t row_u4
 ) {
     uint32_t b = blockIdx.y;
     if (b == n_full_bufs) {
@@ -149,7 +245,6 @@ extern "C" __global__ void compact_full_kv_drop(
         return;
     }
     uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t row_u4 = kv_dim >> 3;
     if (col >= row_u4) {
         return;
     }
@@ -170,6 +265,86 @@ extern "C" __global__ void compact_full_kv_drop(
     }
     for (; i < tail_len; i++) {
         buf[(uint64_t)(start_idx + i) * row_u4 + col] = buf[(uint64_t)(end_idx + i) * row_u4 + col];
+    }
+}
+
+extern "C" __global__ void compact_full_kv_drop_q8_0(
+    uint8_t *full_kv_base,
+    uint64_t one_full_cache_bytes,
+    uint32_t n_full_bufs,
+    uint32_t *key_pos,
+    uint32_t start_idx,
+    uint32_t end_idx,
+    uint32_t tail_len,
+    uint32_t cap,
+    uint32_t n_head_kv,
+    uint32_t head_dim
+) {
+    uint32_t total_heads = n_full_bufs * n_head_kv;
+    uint32_t bh = blockIdx.y;
+    if (bh == total_heads) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u && key_pos != nullptr) {
+            for (uint32_t i = 0u; i < tail_len; i++) {
+                key_pos[start_idx + i] = key_pos[end_idx + i];
+            }
+        }
+        return;
+    }
+    uint32_t b = bh / n_head_kv;
+    uint32_t kv_h = bh - b * n_head_kv;
+    uint8_t *cache = full_kv_base + (uint64_t)b * one_full_cache_bytes;
+    uint32_t kv_dim = n_head_kv * head_dim;
+    uint64_t q_plane = q8_0_q_plane_bytes(cap, kv_dim);
+    uint32_t head_u4 = head_dim >> 4;
+    uint32_t drop_len = end_idx - start_idx;
+    uint32_t tid = threadIdx.x;
+
+    if (tid < head_u4) {
+        uint4 *qbuf = (uint4 *)(cache + (uint64_t)kv_h * cap * head_dim);
+        uint32_t i = 0u;
+        if (drop_len >= 4u) {
+            for (; i + 4u <= tail_len; i += 4u) {
+                uint4 r0 = qbuf[(uint64_t)(end_idx + i) * head_u4 + tid];
+                uint4 r1 = qbuf[(uint64_t)(end_idx + i + 1u) * head_u4 + tid];
+                uint4 r2 = qbuf[(uint64_t)(end_idx + i + 2u) * head_u4 + tid];
+                uint4 r3 = qbuf[(uint64_t)(end_idx + i + 3u) * head_u4 + tid];
+                qbuf[(uint64_t)(start_idx + i) * head_u4 + tid] = r0;
+                qbuf[(uint64_t)(start_idx + i + 1u) * head_u4 + tid] = r1;
+                qbuf[(uint64_t)(start_idx + i + 2u) * head_u4 + tid] = r2;
+                qbuf[(uint64_t)(start_idx + i + 3u) * head_u4 + tid] = r3;
+            }
+        }
+        for (; i < tail_len; i++) {
+            qbuf[(uint64_t)(start_idx + i) * head_u4 + tid] = qbuf[(uint64_t)(end_idx + i) * head_u4 + tid];
+        }
+    } else if (tid == head_u4) {
+        uint32_t d_stride = head_dim >> 4;
+        uint8_t *dbuf = cache + q_plane + (uint64_t)kv_h * cap * d_stride;
+        if (d_stride == 8u) {
+            uint2 *d2 = (uint2 *)dbuf;
+            uint32_t i = 0u;
+            if (drop_len >= 4u) {
+                for (; i + 4u <= tail_len; i += 4u) {
+                    uint2 s0 = d2[end_idx + i];
+                    uint2 s1 = d2[end_idx + i + 1u];
+                    uint2 s2 = d2[end_idx + i + 2u];
+                    uint2 s3 = d2[end_idx + i + 3u];
+                    d2[start_idx + i] = s0;
+                    d2[start_idx + i + 1u] = s1;
+                    d2[start_idx + i + 2u] = s2;
+                    d2[start_idx + i + 3u] = s3;
+                }
+            }
+            for (; i < tail_len; i++) {
+                d2[start_idx + i] = d2[end_idx + i];
+            }
+        } else {
+            for (uint32_t i = 0u; i < tail_len; i++) {
+                for (uint32_t j = 0u; j < d_stride; j++) {
+                    dbuf[(uint64_t)(start_idx + i) * d_stride + j] = dbuf[(uint64_t)(end_idx + i) * d_stride + j];
+                }
+            }
+        }
     }
 }
 
@@ -1305,11 +1480,12 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store(
     const float *v_dyn,
     const float *q_clip,
     const float *rel_clip,
-    __half *k_cache,
-    __half *v_cache,
+    uint8_t *k_cache,
+    uint8_t *v_cache,
     const uint32_t *step_params,
     uint32_t is_swa,
     uint32_t swa_cap,
+    uint32_t kv_is_q8,
     uint32_t n_head,
     uint32_t n_head_kv,
     uint32_t head_dim,
@@ -1374,9 +1550,12 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store(
         float total_sq = block_reduce_sum_128(val * val, smem);
         float norm = sqrtf(total_sq);
         float factor = (norm > qk_clip_thr) ? (qk_clip_thr / norm) : 1.0f;
-        if (tid < head_dim) {
+        float out_v = val * factor;
+        if (kv_is_q8 != 0u) {
+            q8_0_store_head_128(k_cache, swa_cap, kv_slot_idx, bid, n_head_kv, head_dim, tid, out_v);
+        } else if (tid < head_dim) {
             uint64_t dst = ((uint64_t)kv_slot_idx * n_head_kv + bid) * head_dim + tid;
-            k_cache[dst] = __float2half(val * factor);
+            ((__half *)k_cache)[dst] = __float2half(out_v);
         }
         return;
     }
@@ -1406,21 +1585,25 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store(
         }
         float total_sq = block_reduce_sum_128(val * val, smem);
         float inv = rsqrtf(total_sq / (float)head_dim + eps);
-        if (tid < head_dim) {
+        float out_v = val * inv;
+        if (kv_is_q8 != 0u) {
+            q8_0_store_head_128(v_cache, swa_cap, kv_slot_idx, bid, n_head_kv, head_dim, tid, out_v);
+        } else if (tid < head_dim) {
             uint64_t dst = ((uint64_t)kv_slot_idx * n_head_kv + bid) * head_dim + tid;
-            v_cache[dst] = __float2half(val * inv);
+            ((__half *)v_cache)[dst] = __float2half(out_v);
         }
         return;
     }
 }
 
-extern "C" __global__ void relbias_sink_attn_gate(
+template<bool Q8_KV>
+__device__ __forceinline__ void relbias_sink_attn_gate_impl(
     const float *q_cur,
     const float *r_cur,
     const float *sinks,
     const float *rel_bias,
-    const __half *k_cache,
-    const __half *v_cache,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
     const float *gate_vec,
     const uint32_t *step_params,
     const uint32_t *key_pos,
@@ -1479,68 +1662,99 @@ extern "C" __global__ void relbias_sink_attn_gate(
     float m1 = -INFINITY, l1 = 0.0f, o10 = 0.0f, o11 = 0.0f, o12 = 0.0f, o13 = 0.0f;
     float m2 = -INFINITY, l2 = 0.0f, o20 = 0.0f, o21 = 0.0f, o22 = 0.0f, o23 = 0.0f;
 
-    uint64_t kv_stride = (uint64_t)n_head_kv * head_dim;
+    uint32_t kv_dim = n_head_kv * head_dim;
+    uint64_t kv_stride = (uint64_t)kv_dim;
+    uint64_t q_plane = q8_0_q_plane_bytes(swa_cap, kv_dim);
+    uint32_t blk = lane >> 3;
+    uint64_t q_head_base = (uint64_t)kv_h * swa_cap * head_dim + (uint64_t)lane * 4u;
+    uint64_t d_head_base = q_plane + (uint64_t)kv_h * swa_cap * (head_dim >> 4);
+    uint64_t head_q_off = (uint64_t)kv_h * head_dim + (uint64_t)lane * 4u;
 
     for (uint32_t idx = wid; idx < n_attend; idx += 16u) {
         uint32_t p = (is_swa != 0u) ? (start_pos + idx) : key_pos[idx];
         uint32_t slot = (is_swa != 0u) ? (p % swa_cap) : idx;
         uint32_t dist = pos - p;
 
-        uint64_t kv_base = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim + (uint64_t)lane * 4u;
-        uint2 kpack = *(const uint2 *)(k_cache + kv_base);
-        __half2 kh0, kh1;
-        memcpy(&kh0, &kpack.x, 4);
-        memcpy(&kh1, &kpack.y, 4);
-        float2 kf0 = __half22float2(kh0);
-        float2 kf1 = __half22float2(kh1);
+        float k0, k1, k2, k3, kd;
+        float v0, v1, v2, v3, vd;
+        if (Q8_KV) {
+            uint64_t qoff = q_head_base + (uint64_t)slot * head_dim;
+            uint64_t doff = d_head_base + (uint64_t)slot * (head_dim >> 4);
+            uint32_t kpack = *(const uint32_t *)(k_cache + qoff);
+            kd = load_q8_scale(k_cache + doff, blk);
+            k0 = (float)(int8_t)(kpack & 0xFFu);
+            k1 = (float)(int8_t)((kpack >> 8) & 0xFFu);
+            k2 = (float)(int8_t)((kpack >> 16) & 0xFFu);
+            k3 = (float)(int8_t)((kpack >> 24) & 0xFFu);
 
-        uint2 vpack = *(const uint2 *)(v_cache + kv_base);
-        __half2 vh0, vh1;
-        memcpy(&vh0, &vpack.x, 4);
-        memcpy(&vh1, &vpack.y, 4);
-        float2 vf0 = __half22float2(vh0);
-        float2 vf1 = __half22float2(vh1);
+            uint32_t vpack = *(const uint32_t *)(v_cache + qoff);
+            vd = load_q8_scale(v_cache + doff, blk);
+            v0 = (float)(int8_t)(vpack & 0xFFu);
+            v1 = (float)(int8_t)((vpack >> 8) & 0xFFu);
+            v2 = (float)(int8_t)((vpack >> 16) & 0xFFu);
+            v3 = (float)(int8_t)((vpack >> 24) & 0xFFu);
+        } else {
+            uint64_t kv_base = (uint64_t)slot * kv_stride + head_q_off;
+            uint2 kpack = *(const uint2 *)(((const __half *)k_cache) + kv_base);
+            __half2 kh0, kh1;
+            memcpy(&kh0, &kpack.x, 4);
+            memcpy(&kh1, &kpack.y, 4);
+            float2 kf0 = __half22float2(kh0);
+            float2 kf1 = __half22float2(kh1);
+            k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y; kd = 1.0f;
+
+            uint2 vpack = *(const uint2 *)(((const __half *)v_cache) + kv_base);
+            __half2 vh0, vh1;
+            memcpy(&vh0, &vpack.x, 4);
+            memcpy(&vh1, &vpack.y, 4);
+            float2 vf0 = __half22float2(vh0);
+            float2 vf1 = __half22float2(vh1);
+            v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y; vd = 1.0f;
+        }
 
         float rb_val = (dist < rel_extent && lane < d_rel) ? rel_bias[(uint64_t)dist * d_rel + lane] : 0.0f;
 
-        float qk0 = warp_reduce_sum(fmaf(q00, kf0.x, fmaf(q01, kf0.y, fmaf(q02, kf1.x, q03 * kf1.y))));
+        float qk0 = warp_reduce_sum(fmaf(q00, k0, fmaf(q01, k1, fmaf(q02, k2, q03 * k3))) * kd);
         float b0 = (dist < rel_extent) ? warp_reduce_sum((lane < d_rel) ? (smem_r[0][lane] * rb_val) : 0.0f) : 0.0f;
         float s0 = qk0 + b0;
         float mn0 = (s0 > m0) ? s0 : m0;
         float al0 = (l0 > 0.0f) ? exp2f((m0 - mn0) * log2e) : 0.0f;
         float bt0 = exp2f((s0 - mn0) * log2e);
+        float bt0_v = bt0 * vd;
         l0 = l0 * al0 + bt0;
-        o00 = fmaf(o00, al0, bt0 * vf0.x);
-        o01 = fmaf(o01, al0, bt0 * vf0.y);
-        o02 = fmaf(o02, al0, bt0 * vf1.x);
-        o03 = fmaf(o03, al0, bt0 * vf1.y);
+        o00 = fmaf(o00, al0, bt0_v * v0);
+        o01 = fmaf(o01, al0, bt0_v * v1);
+        o02 = fmaf(o02, al0, bt0_v * v2);
+        o03 = fmaf(o03, al0, bt0_v * v3);
         m0 = mn0;
 
         if (grouped3) {
-            float qk1 = warp_reduce_sum(fmaf(q10, kf0.x, fmaf(q11, kf0.y, fmaf(q12, kf1.x, q13 * kf1.y))));
+            float qk1 = warp_reduce_sum(fmaf(q10, k0, fmaf(q11, k1, fmaf(q12, k2, q13 * k3))) * kd);
             float b1 = (dist < rel_extent) ? warp_reduce_sum((lane < d_rel) ? (smem_r[1][lane] * rb_val) : 0.0f) : 0.0f;
             float s1 = qk1 + b1;
             float mn1 = (s1 > m1) ? s1 : m1;
             float al1 = (l1 > 0.0f) ? exp2f((m1 - mn1) * log2e) : 0.0f;
             float bt1 = exp2f((s1 - mn1) * log2e);
+            float bt1_v = bt1 * vd;
             l1 = l1 * al1 + bt1;
-            o10 = fmaf(o10, al1, bt1 * vf0.x);
-            o11 = fmaf(o11, al1, bt1 * vf0.y);
-            o12 = fmaf(o12, al1, bt1 * vf1.x);
-            o13 = fmaf(o13, al1, bt1 * vf1.y);
+            o10 = fmaf(o10, al1, bt1_v * v0);
+            o11 = fmaf(o11, al1, bt1_v * v1);
+            o12 = fmaf(o12, al1, bt1_v * v2);
+            o13 = fmaf(o13, al1, bt1_v * v3);
             m1 = mn1;
 
-            float qk2 = warp_reduce_sum(fmaf(q20, kf0.x, fmaf(q21, kf0.y, fmaf(q22, kf1.x, q23 * kf1.y))));
+            float qk2 = warp_reduce_sum(fmaf(q20, k0, fmaf(q21, k1, fmaf(q22, k2, q23 * k3))) * kd);
             float b2 = (dist < rel_extent) ? warp_reduce_sum((lane < d_rel) ? (smem_r[2][lane] * rb_val) : 0.0f) : 0.0f;
             float s2 = qk2 + b2;
             float mn2 = (s2 > m2) ? s2 : m2;
             float al2 = (l2 > 0.0f) ? exp2f((m2 - mn2) * log2e) : 0.0f;
             float bt2 = exp2f((s2 - mn2) * log2e);
+            float bt2_v = bt2 * vd;
             l2 = l2 * al2 + bt2;
-            o20 = fmaf(o20, al2, bt2 * vf0.x);
-            o21 = fmaf(o21, al2, bt2 * vf0.y);
-            o22 = fmaf(o22, al2, bt2 * vf1.x);
-            o23 = fmaf(o23, al2, bt2 * vf1.y);
+            o20 = fmaf(o20, al2, bt2_v * v0);
+            o21 = fmaf(o21, al2, bt2_v * v1);
+            o22 = fmaf(o22, al2, bt2_v * v2);
+            o23 = fmaf(o23, al2, bt2_v * v3);
             m2 = mn2;
         }
     }
@@ -1594,6 +1808,60 @@ extern "C" __global__ void relbias_sink_attn_gate(
         uint32_t out_idx = h * head_dim + d;
         attn_o[out_idx] = (acc / denom) * sigmoid_f32(gate_vec[out_idx]);
     }
+}
+
+extern "C" __global__ void relbias_sink_attn_gate(
+    const float *q_cur,
+    const float *r_cur,
+    const float *sinks,
+    const float *rel_bias,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
+    const float *gate_vec,
+    const uint32_t *step_params,
+    const uint32_t *key_pos,
+    uint32_t is_swa,
+    uint32_t sliding_window,
+    uint32_t swa_cap,
+    uint32_t rel_extent,
+    uint32_t n_head,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t d_rel,
+    float *attn_o
+) {
+    relbias_sink_attn_gate_impl<false>(
+        q_cur, r_cur, sinks, rel_bias, k_cache, v_cache, gate_vec,
+        step_params, key_pos, is_swa, sliding_window, swa_cap, rel_extent,
+        n_head, n_head_kv, head_dim, d_rel, attn_o
+    );
+}
+
+extern "C" __global__ void relbias_sink_attn_gate_q8_0(
+    const float *q_cur,
+    const float *r_cur,
+    const float *sinks,
+    const float *rel_bias,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
+    const float *gate_vec,
+    const uint32_t *step_params,
+    const uint32_t *key_pos,
+    uint32_t is_swa,
+    uint32_t sliding_window,
+    uint32_t swa_cap,
+    uint32_t rel_extent,
+    uint32_t n_head,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t d_rel,
+    float *attn_o
+) {
+    relbias_sink_attn_gate_impl<true>(
+        q_cur, r_cur, sinks, rel_bias, k_cache, v_cache, gate_vec,
+        step_params, key_pos, is_swa, sliding_window, swa_cap, rel_extent,
+        n_head, n_head_kv, head_dim, d_rel, attn_o
+    );
 }
 
 extern "C" __global__ void moe_router_top8_f32(
@@ -3513,13 +3781,14 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store_batch(
     const float *v_dyn,
     const float *q_clip,
     const float *rel_clip,
-    __half *k_cache,
-    __half *v_cache,
+    uint8_t *k_cache,
+    uint8_t *v_cache,
     uint32_t pos0,
     uint32_t full_pos0,
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t swa_cap,
+    uint32_t kv_is_q8,
     uint32_t n_head,
     uint32_t n_head_kv,
     uint32_t head_dim,
@@ -3576,8 +3845,13 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store_batch(
         float norm = sqrtf(warp_reduce_sum(sq));
         float factor = (norm > qk_clip_thr) ? (qk_clip_thr / norm) : 1.0f;
         uint32_t slot = (is_swa != 0u) ? (pos % swa_cap) : full_slot;
-        uint64_t dst = ((uint64_t)slot * n_head_kv + bid) * head_dim + lane * 4u;
-        store_f4_as_h4_base((__fp16 *)(k_cache + dst), make_float4(val.x * factor, val.y * factor, val.z * factor, val.w * factor));
+        float4 out_k = make_float4(val.x * factor, val.y * factor, val.z * factor, val.w * factor);
+        if (kv_is_q8 != 0u) {
+            q8_0_store_head4_lane(k_cache, swa_cap, slot, bid, n_head_kv, head_dim, lane, out_k);
+        } else {
+            uint64_t dst = ((uint64_t)slot * n_head_kv + bid) * head_dim + lane * 4u;
+            store_f4_as_h4_base((__fp16 *)(((__half *)k_cache) + dst), out_k);
+        }
         return;
     }
     bid -= n_head_kv;
@@ -3615,8 +3889,13 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store_batch(
         float sq = fmaf(val.x, val.x, fmaf(val.y, val.y, fmaf(val.z, val.z, val.w * val.w)));
         float inv = rsqrtf(warp_reduce_sum(sq) / (float)head_dim + eps);
         uint32_t slot = (is_swa != 0u) ? (pos % swa_cap) : full_slot;
-        uint64_t dst = ((uint64_t)slot * n_head_kv + bid) * head_dim + lane * 4u;
-        store_f4_as_h4_base((__fp16 *)(v_cache + dst), make_float4(val.x * inv, val.y * inv, val.z * inv, val.w * inv));
+        float4 out_v = make_float4(val.x * inv, val.y * inv, val.z * inv, val.w * inv);
+        if (kv_is_q8 != 0u) {
+            q8_0_store_head4_lane(v_cache, swa_cap, slot, bid, n_head_kv, head_dim, lane, out_v);
+        } else {
+            uint64_t dst = ((uint64_t)slot * n_head_kv + bid) * head_dim + lane * 4u;
+            store_f4_as_h4_base((__fp16 *)(((__half *)v_cache) + dst), out_v);
+        }
         return;
     }
     bid -= n_head_kv;
@@ -3647,13 +3926,14 @@ extern "C" __global__ void qk_conv_clip_vnorm_kv_store_batch(
     }
 }
 
-extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batch(
+template<bool Q8_KV>
+__device__ __forceinline__ void relbias_sink_attn_gate_batch_impl(
     const float *q_cur,
     const float *r_cur,
     const float *sinks,
     const float *rel_bias,
-    const __half *k_cache,
-    const __half *v_cache,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
     const float *gate_vec,
     const uint32_t *key_pos,
     uint32_t pos0,
@@ -3746,7 +4026,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
     uint32_t p_first = pos0 + t_base;
     uint32_t blk_start = (is_swa != 0u && p_first >= sliding_window) ? ((p_first + 1u - sliding_window) & ~15u) : 0u;
     uint32_t blk_end = ((is_swa != 0u) ? pos0 : full_pos0) + t_last;
-    uint64_t kv_stride = (uint64_t)n_head_kv * head_dim;
+    uint32_t kv_dim = n_head_kv * head_dim;
+    uint64_t kv_stride = (uint64_t)kv_dim;
+    uint64_t q_plane = q8_0_q_plane_bytes(swa_cap, kv_dim);
+    uint64_t q_head_base = (uint64_t)kv_h * swa_cap * head_dim;
+    uint64_t d_head_base = q_plane + (uint64_t)kv_h * swa_cap * (head_dim >> 4);
 
     for (uint32_t p0 = blk_start; p0 <= blk_end; p0 += 16u) {
         if (is_swa == 0u && tid < 16u) {
@@ -3759,13 +4043,33 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
             uint32_t p = p0 + j;
             if (p <= blk_end) {
                 uint32_t slot = (is_swa != 0u) ? (p % swa_cap) : p;
-                uint64_t kv_base = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim + (uint64_t)l * 4u;
-                *(uint2 *)&sK[j][l * 4u] = *(const uint2 *)(k_cache + kv_base);
-                const __fp16 *vp = (const __fp16 *)(v_cache + kv_base);
-                sVt[l * 4u + 0u][j] = vp[0];
-                sVt[l * 4u + 1u][j] = vp[1];
-                sVt[l * 4u + 2u][j] = vp[2];
-                sVt[l * 4u + 3u][j] = vp[3];
+                if (Q8_KV) {
+                    uint64_t qoff = q_head_base + (uint64_t)slot * head_dim + (uint64_t)l * 4u;
+                    uint64_t doff = d_head_base + (uint64_t)slot * (head_dim >> 4);
+                    uint32_t kpack = *(const uint32_t *)(k_cache + qoff);
+                    float kd = load_q8_scale(k_cache + doff, l >> 3);
+                    half2_v kh0 = {(__fp16)((float)(int8_t)(kpack & 0xFFu) * kd), (__fp16)((float)(int8_t)((kpack >> 8) & 0xFFu) * kd)};
+                    half2_v kh1 = {(__fp16)((float)(int8_t)((kpack >> 16) & 0xFFu) * kd), (__fp16)((float)(int8_t)((kpack >> 24) & 0xFFu) * kd)};
+                    uint2 kp;
+                    memcpy(&kp.x, &kh0, 4);
+                    memcpy(&kp.y, &kh1, 4);
+                    *(uint2 *)&sK[j][l * 4u] = kp;
+
+                    uint32_t vpack = *(const uint32_t *)(v_cache + qoff);
+                    float vd = load_q8_scale(v_cache + doff, l >> 3);
+                    sVt[l * 4u + 0u][j] = (__fp16)((float)(int8_t)(vpack & 0xFFu) * vd);
+                    sVt[l * 4u + 1u][j] = (__fp16)((float)(int8_t)((vpack >> 8) & 0xFFu) * vd);
+                    sVt[l * 4u + 2u][j] = (__fp16)((float)(int8_t)((vpack >> 16) & 0xFFu) * vd);
+                    sVt[l * 4u + 3u][j] = (__fp16)((float)(int8_t)((vpack >> 24) & 0xFFu) * vd);
+                } else {
+                    uint64_t kv_base = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim + (uint64_t)l * 4u;
+                    *(uint2 *)&sK[j][l * 4u] = *(const uint2 *)(((const __half *)k_cache) + kv_base);
+                    const __fp16 *vp = (const __fp16 *)(((const __half *)v_cache) + kv_base);
+                    sVt[l * 4u + 0u][j] = vp[0];
+                    sVt[l * 4u + 1u][j] = vp[1];
+                    sVt[l * 4u + 2u][j] = vp[2];
+                    sVt[l * 4u + 3u][j] = vp[3];
+                }
             } else {
                 *(uint2 *)&sK[j][l * 4u] = make_uint2(0u, 0u);
                 sVt[l * 4u + 0u][j] = (__fp16)0.0f;
@@ -3891,6 +4195,64 @@ extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batc
             }
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batch(
+    const float *q_cur,
+    const float *r_cur,
+    const float *sinks,
+    const float *rel_bias,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
+    const float *gate_vec,
+    const uint32_t *key_pos,
+    uint32_t pos0,
+    uint32_t full_pos0,
+    uint32_t m_tokens,
+    uint32_t is_swa,
+    uint32_t sliding_window,
+    uint32_t swa_cap,
+    uint32_t rel_extent,
+    uint32_t n_head,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t d_rel,
+    __fp16 *attn_o
+) {
+    relbias_sink_attn_gate_batch_impl<false>(
+        q_cur, r_cur, sinks, rel_bias, k_cache, v_cache, gate_vec, key_pos,
+        pos0, full_pos0, m_tokens, is_swa, sliding_window, swa_cap, rel_extent,
+        n_head, n_head_kv, head_dim, d_rel, attn_o
+    );
+}
+
+extern "C" __global__ __launch_bounds__(128, 2) void relbias_sink_attn_gate_batch_q8_0(
+    const float *q_cur,
+    const float *r_cur,
+    const float *sinks,
+    const float *rel_bias,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
+    const float *gate_vec,
+    const uint32_t *key_pos,
+    uint32_t pos0,
+    uint32_t full_pos0,
+    uint32_t m_tokens,
+    uint32_t is_swa,
+    uint32_t sliding_window,
+    uint32_t swa_cap,
+    uint32_t rel_extent,
+    uint32_t n_head,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t d_rel,
+    __fp16 *attn_o
+) {
+    relbias_sink_attn_gate_batch_impl<true>(
+        q_cur, r_cur, sinks, rel_bias, k_cache, v_cache, gate_vec, key_pos,
+        pos0, full_pos0, m_tokens, is_swa, sliding_window, swa_cap, rel_extent,
+        n_head, n_head_kv, head_dim, d_rel, attn_o
+    );
 }
 
 extern "C" __global__ void shortconv_post_batch(
@@ -5739,13 +6101,14 @@ extern "C" __global__ void loop_ctrl_apply_mb(
     }
 }
 
-extern "C" __global__ void relbias_sink_attn_gate_mb(
+template<bool Q8_KV>
+__device__ __forceinline__ void relbias_sink_attn_gate_mb_impl(
     const float *q_cur,
     const float *r_cur,
     const float *sinks,
     const float *rel_bias,
-    const __half *k_cache,
-    const __half *v_cache,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
     const float *gate_vec,
     const uint32_t *key_pos,
     uint32_t pos0,
@@ -5818,68 +6181,99 @@ extern "C" __global__ void relbias_sink_attn_gate_mb(
     float m1 = -INFINITY, l1 = 0.0f, o10 = 0.0f, o11 = 0.0f, o12 = 0.0f, o13 = 0.0f;
     float m2 = -INFINITY, l2 = 0.0f, o20 = 0.0f, o21 = 0.0f, o22 = 0.0f, o23 = 0.0f;
 
-    uint64_t kv_stride = (uint64_t)n_head_kv * head_dim;
+    uint32_t kv_dim = n_head_kv * head_dim;
+    uint64_t kv_stride = (uint64_t)kv_dim;
+    uint64_t q_plane = q8_0_q_plane_bytes(swa_cap, kv_dim);
+    uint32_t blk = lane >> 3;
+    uint64_t q_head_base = (uint64_t)kv_h * swa_cap * head_dim + (uint64_t)lane * 4u;
+    uint64_t d_head_base = q_plane + (uint64_t)kv_h * swa_cap * (head_dim >> 4);
+    uint64_t head_q_off = (uint64_t)kv_h * head_dim + (uint64_t)lane * 4u;
 
     for (uint32_t idx = wid; idx < n_attend; idx += 16u) {
         uint32_t p = (is_swa != 0u) ? (start_pos + idx) : key_pos[idx];
         uint32_t slot = (is_swa != 0u) ? (p % swa_cap) : idx;
         uint32_t dist = pos - p;
 
-        uint64_t kv_base = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim + (uint64_t)lane * 4u;
-        uint2 kpack = *(const uint2 *)(k_cache + kv_base);
-        __half2 kh0, kh1;
-        memcpy(&kh0, &kpack.x, 4);
-        memcpy(&kh1, &kpack.y, 4);
-        float2 kf0 = __half22float2(kh0);
-        float2 kf1 = __half22float2(kh1);
+        float k0, k1, k2, k3, kd;
+        float v0, v1, v2, v3, vd;
+        if (Q8_KV) {
+            uint64_t qoff = q_head_base + (uint64_t)slot * head_dim;
+            uint64_t doff = d_head_base + (uint64_t)slot * (head_dim >> 4);
+            uint32_t kpack = *(const uint32_t *)(k_cache + qoff);
+            kd = load_q8_scale(k_cache + doff, blk);
+            k0 = (float)(int8_t)(kpack & 0xFFu);
+            k1 = (float)(int8_t)((kpack >> 8) & 0xFFu);
+            k2 = (float)(int8_t)((kpack >> 16) & 0xFFu);
+            k3 = (float)(int8_t)((kpack >> 24) & 0xFFu);
 
-        uint2 vpack = *(const uint2 *)(v_cache + kv_base);
-        __half2 vh0, vh1;
-        memcpy(&vh0, &vpack.x, 4);
-        memcpy(&vh1, &vpack.y, 4);
-        float2 vf0 = __half22float2(vh0);
-        float2 vf1 = __half22float2(vh1);
+            uint32_t vpack = *(const uint32_t *)(v_cache + qoff);
+            vd = load_q8_scale(v_cache + doff, blk);
+            v0 = (float)(int8_t)(vpack & 0xFFu);
+            v1 = (float)(int8_t)((vpack >> 8) & 0xFFu);
+            v2 = (float)(int8_t)((vpack >> 16) & 0xFFu);
+            v3 = (float)(int8_t)((vpack >> 24) & 0xFFu);
+        } else {
+            uint64_t kv_base = (uint64_t)slot * kv_stride + head_q_off;
+            uint2 kpack = *(const uint2 *)(((const __half *)k_cache) + kv_base);
+            __half2 kh0, kh1;
+            memcpy(&kh0, &kpack.x, 4);
+            memcpy(&kh1, &kpack.y, 4);
+            float2 kf0 = __half22float2(kh0);
+            float2 kf1 = __half22float2(kh1);
+            k0 = kf0.x; k1 = kf0.y; k2 = kf1.x; k3 = kf1.y; kd = 1.0f;
+
+            uint2 vpack = *(const uint2 *)(((const __half *)v_cache) + kv_base);
+            __half2 vh0, vh1;
+            memcpy(&vh0, &vpack.x, 4);
+            memcpy(&vh1, &vpack.y, 4);
+            float2 vf0 = __half22float2(vh0);
+            float2 vf1 = __half22float2(vh1);
+            v0 = vf0.x; v1 = vf0.y; v2 = vf1.x; v3 = vf1.y; vd = 1.0f;
+        }
 
         float rb_val = (dist < rel_extent && lane < d_rel) ? rel_bias[(uint64_t)dist * d_rel + lane] : 0.0f;
 
-        float qk0 = warp_reduce_sum(fmaf(q00, kf0.x, fmaf(q01, kf0.y, fmaf(q02, kf1.x, q03 * kf1.y))));
+        float qk0 = warp_reduce_sum(fmaf(q00, k0, fmaf(q01, k1, fmaf(q02, k2, q03 * k3))) * kd);
         float b0 = (dist < rel_extent) ? warp_reduce_sum((lane < d_rel) ? (smem_r[0][lane] * rb_val) : 0.0f) : 0.0f;
         float s0 = qk0 + b0;
         float mn0 = (s0 > m0) ? s0 : m0;
         float al0 = (l0 > 0.0f) ? exp2f((m0 - mn0) * log2e) : 0.0f;
         float bt0 = exp2f((s0 - mn0) * log2e);
+        float bt0_v = bt0 * vd;
         l0 = l0 * al0 + bt0;
-        o00 = fmaf(o00, al0, bt0 * vf0.x);
-        o01 = fmaf(o01, al0, bt0 * vf0.y);
-        o02 = fmaf(o02, al0, bt0 * vf1.x);
-        o03 = fmaf(o03, al0, bt0 * vf1.y);
+        o00 = fmaf(o00, al0, bt0_v * v0);
+        o01 = fmaf(o01, al0, bt0_v * v1);
+        o02 = fmaf(o02, al0, bt0_v * v2);
+        o03 = fmaf(o03, al0, bt0_v * v3);
         m0 = mn0;
 
         if (grouped3) {
-            float qk1 = warp_reduce_sum(fmaf(q10, kf0.x, fmaf(q11, kf0.y, fmaf(q12, kf1.x, q13 * kf1.y))));
+            float qk1 = warp_reduce_sum(fmaf(q10, k0, fmaf(q11, k1, fmaf(q12, k2, q13 * k3))) * kd);
             float b1 = (dist < rel_extent) ? warp_reduce_sum((lane < d_rel) ? (smem_r[1][lane] * rb_val) : 0.0f) : 0.0f;
             float s1 = qk1 + b1;
             float mn1 = (s1 > m1) ? s1 : m1;
             float al1 = (l1 > 0.0f) ? exp2f((m1 - mn1) * log2e) : 0.0f;
             float bt1 = exp2f((s1 - mn1) * log2e);
+            float bt1_v = bt1 * vd;
             l1 = l1 * al1 + bt1;
-            o10 = fmaf(o10, al1, bt1 * vf0.x);
-            o11 = fmaf(o11, al1, bt1 * vf0.y);
-            o12 = fmaf(o12, al1, bt1 * vf1.x);
-            o13 = fmaf(o13, al1, bt1 * vf1.y);
+            o10 = fmaf(o10, al1, bt1_v * v0);
+            o11 = fmaf(o11, al1, bt1_v * v1);
+            o12 = fmaf(o12, al1, bt1_v * v2);
+            o13 = fmaf(o13, al1, bt1_v * v3);
             m1 = mn1;
 
-            float qk2 = warp_reduce_sum(fmaf(q20, kf0.x, fmaf(q21, kf0.y, fmaf(q22, kf1.x, q23 * kf1.y))));
+            float qk2 = warp_reduce_sum(fmaf(q20, k0, fmaf(q21, k1, fmaf(q22, k2, q23 * k3))) * kd);
             float b2 = (dist < rel_extent) ? warp_reduce_sum((lane < d_rel) ? (smem_r[2][lane] * rb_val) : 0.0f) : 0.0f;
             float s2 = qk2 + b2;
             float mn2 = (s2 > m2) ? s2 : m2;
             float al2 = (l2 > 0.0f) ? exp2f((m2 - mn2) * log2e) : 0.0f;
             float bt2 = exp2f((s2 - mn2) * log2e);
+            float bt2_v = bt2 * vd;
             l2 = l2 * al2 + bt2;
-            o20 = fmaf(o20, al2, bt2 * vf0.x);
-            o21 = fmaf(o21, al2, bt2 * vf0.y);
-            o22 = fmaf(o22, al2, bt2 * vf1.x);
-            o23 = fmaf(o23, al2, bt2 * vf1.y);
+            o20 = fmaf(o20, al2, bt2_v * v0);
+            o21 = fmaf(o21, al2, bt2_v * v1);
+            o22 = fmaf(o22, al2, bt2_v * v2);
+            o23 = fmaf(o23, al2, bt2_v * v3);
             m2 = mn2;
         }
     }
@@ -5933,6 +6327,64 @@ extern "C" __global__ void relbias_sink_attn_gate_mb(
         uint32_t out_idx = h * head_dim + d;
         o_t[out_idx] = (acc / denom) * sigmoid_f32(g_t[out_idx]);
     }
+}
+
+extern "C" __global__ void relbias_sink_attn_gate_mb(
+    const float *q_cur,
+    const float *r_cur,
+    const float *sinks,
+    const float *rel_bias,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
+    const float *gate_vec,
+    const uint32_t *key_pos,
+    uint32_t pos0,
+    uint32_t full_pos0,
+    uint32_t m_tokens,
+    uint32_t is_swa,
+    uint32_t sliding_window,
+    uint32_t swa_cap,
+    uint32_t rel_extent,
+    uint32_t n_head,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t d_rel,
+    float *attn_o
+) {
+    relbias_sink_attn_gate_mb_impl<false>(
+        q_cur, r_cur, sinks, rel_bias, k_cache, v_cache, gate_vec, key_pos,
+        pos0, full_pos0, m_tokens, is_swa, sliding_window, swa_cap, rel_extent,
+        n_head, n_head_kv, head_dim, d_rel, attn_o
+    );
+}
+
+extern "C" __global__ void relbias_sink_attn_gate_mb_q8_0(
+    const float *q_cur,
+    const float *r_cur,
+    const float *sinks,
+    const float *rel_bias,
+    const uint8_t *k_cache,
+    const uint8_t *v_cache,
+    const float *gate_vec,
+    const uint32_t *key_pos,
+    uint32_t pos0,
+    uint32_t full_pos0,
+    uint32_t m_tokens,
+    uint32_t is_swa,
+    uint32_t sliding_window,
+    uint32_t swa_cap,
+    uint32_t rel_extent,
+    uint32_t n_head,
+    uint32_t n_head_kv,
+    uint32_t head_dim,
+    uint32_t d_rel,
+    float *attn_o
+) {
+    relbias_sink_attn_gate_mb_impl<true>(
+        q_cur, r_cur, sinks, rel_bias, k_cache, v_cache, gate_vec, key_pos,
+        pos0, full_pos0, m_tokens, is_swa, sliding_window, swa_cap, rel_extent,
+        n_head, n_head_kv, head_dim, d_rel, attn_o
+    );
 }
 
 extern "C" __global__ void moe_router_mb_f32(

@@ -326,6 +326,7 @@ pub fn DsparkDrafter.compact_full_kv_drop(
         return
     }
     let kv_dim = d.config.head_count_kv * d.config.key_length
+    let row_u4 = redquill_core.state.KvCacheType.F16.row_u4(kv_dim.to_u64())
     let st = redquill_hip_ffi.runtime.HipRtRaw.launch_compact_full_kv_drop(
         d.ctx,
         d.kv_base + d.swa_kv_bytes,
@@ -335,7 +336,7 @@ pub fn DsparkDrafter.compact_full_kv_drop(
         start_idx,
         end_idx,
         tail_len,
-        kv_dim,
+        row_u4,
     )
     redquill_hip_ffi.runtime.check_status(st, "dspark_compact_full_kv_drop")?
 }

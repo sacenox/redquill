@@ -412,6 +412,7 @@ priv fn run_tokenize(cfg_args: TokenizeArgs) -> u8 needs { std.os.Libc, std.sys.
 priv enum EvalBackend {
     Hip {
         weight_mode: redquill_hip_ffi.runtime.WeightMode
+        kv_type: redquill_core.state.KvCacheType
         hsaco_path: Option<str>
         seq_prefill: bool
         draft_path: Option<str>
@@ -442,6 +443,8 @@ priv fn parse_eval_args(args: [str]) -> EvalArgs fails { CliArgError } {
     let use_hip = true
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let has_weight_mode = false
+    let kv_type: redquill_core.state.KvCacheType = .Q8_0
+    let has_kv_type = false
     let hsaco_path: Option<str> = .None
     let steps: u32 = 0
     let max_ctx: u32 = DEFAULT_MAX_CTX
@@ -472,6 +475,14 @@ priv fn parse_eval_args(args: [str]) -> EvalArgs fails { CliArgError } {
             }
             weight_mode = wm
             has_weight_mode = true
+            i += 2
+        } else if flag == "--kv-type" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let .Some(kt) = redquill_core.state.KvCacheType.parse(args[i + 1]) else {
+                fail CliArgError.Message { text: "invalid --kv-type '${args[i + 1]}' (expected 'q8_0' or 'f16')" }
+            }
+            kv_type = kt
+            has_kv_type = true
             i += 2
         } else if flag == "--hsaco" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
@@ -542,10 +553,13 @@ priv fn parse_eval_args(args: [str]) -> EvalArgs fails { CliArgError } {
         if show_checkpoints {
             fail CliArgError.Message { text: "--checkpoints requires --backend cpu" }
         }
-        .Hip { weight_mode, hsaco_path, seq_prefill, draft_path, draft_mode }
+        .Hip { weight_mode, kv_type, hsaco_path, seq_prefill, draft_path, draft_mode }
     } else {
         if has_weight_mode {
             fail CliArgError.Message { text: "--weight-mode requires --backend hip" }
+        }
+        if has_kv_type {
+            fail CliArgError.Message { text: "--kv-type requires --backend hip" }
         }
         if hsaco_path is .Some(_) {
             fail CliArgError.Message { text: "--hsaco requires --backend hip" }
@@ -711,6 +725,7 @@ priv fn run_eval_ids_cpu(
 priv fn run_eval_ids_hip(
     cfg_args: EvalArgs,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
+    kv_type: redquill_core.state.KvCacheType,
     hsaco_path: Option<str>,
     seq_prefill: bool,
     draft_path: Option<str>,
@@ -753,6 +768,7 @@ priv fn run_eval_ids_hip(
         hsaco,
         cfg_args.max_ctx,
         weight_mode,
+        kv_type,
     )
     let engine = match move engine_res {
         .Ok(e) => e
@@ -920,7 +936,7 @@ priv fn run_eval_ids_hip(
     }
 
     let out = std.bytes.Bytes.new()
-    out.push_str("backend: hip | storage=${stats.storage_kind.name()} | load_ms=$load_ms | kv_mib=${mib_u64(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | prefill_mib=${mib_u64(stats.prefill_bytes)} | gpu_free_mib=${mib_u64(stats.gpu_free_bytes)} | gpu_total_mib=${mib_u64(stats.gpu_total_bytes)}\n")
+    out.push_str("backend: hip | storage=${stats.storage_kind.name()} | kv_type=${kv_type.name()} | load_ms=$load_ms | kv_mib=${mib_u64(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | prefill_mib=${mib_u64(stats.prefill_bytes)} | gpu_free_mib=${mib_u64(stats.gpu_free_bytes)} | gpu_total_mib=${mib_u64(stats.gpu_total_bytes)}\n")
     out.push_str("prompt_tokens: $n_prompt | prefill_ms=$prefill_ms | decode_steps=${cfg_args.steps} | decode_ms=$decode_ms\n")
     if use_spec {
         out.push_str("spec: ${format_spec_stats(draft_mode, spec_stats)}\n")
@@ -961,7 +977,7 @@ priv fn run_eval_ids(cfg_args: EvalArgs) -> u8 needs {
     redquill_hip_ffi.runtime.HipRtRaw,
 } {
     match cfg_args.backend {
-        .Hip { weight_mode, hsaco_path, seq_prefill, draft_path, draft_mode } => run_eval_ids_hip(cfg_args, weight_mode, hsaco_path, seq_prefill, draft_path, draft_mode)
+        .Hip { weight_mode, kv_type, hsaco_path, seq_prefill, draft_path, draft_mode } => run_eval_ids_hip(cfg_args, weight_mode, kv_type, hsaco_path, seq_prefill, draft_path, draft_mode)
         .Cpu { show_checkpoints } => run_eval_ids_cpu(cfg_args, show_checkpoints)
     }
 }
@@ -974,6 +990,7 @@ priv enum PromptMode {
 priv enum RunBackend {
     Hip {
         weight_mode: redquill_hip_ffi.runtime.WeightMode
+        kv_type: redquill_core.state.KvCacheType
         hsaco_path: Option<str>
         vision_hsaco_path: Option<str>
         draft_path: Option<str>
@@ -1005,6 +1022,8 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
     let use_hip = true
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let has_weight_mode = false
+    let kv_type: redquill_core.state.KvCacheType = .Q8_0
+    let has_kv_type = false
     let hsaco_path: Option<str> = .None
     let vision_hsaco_path: Option<str> = .None
     let draft_path: Option<str> = .None
@@ -1040,6 +1059,14 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
             }
             weight_mode = wm
             has_weight_mode = true
+            i += 2
+        } else if flag == "--kv-type" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let .Some(kt) = redquill_core.state.KvCacheType.parse(args[i + 1]) else {
+                fail CliArgError.Message { text: "invalid --kv-type '${args[i + 1]}' (expected 'q8_0' or 'f16')" }
+            }
+            kv_type = kt
+            has_kv_type = true
             i += 2
         } else if flag == "--hsaco" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
@@ -1160,10 +1187,13 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
     }
 
     let backend: RunBackend = if use_hip {
-        .Hip { weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode }
+        .Hip { weight_mode, kv_type, hsaco_path, vision_hsaco_path, draft_path, draft_mode }
     } else {
         if has_weight_mode {
             fail CliArgError.Message { text: "--weight-mode requires --backend hip" }
+        }
+        if has_kv_type {
+            fail CliArgError.Message { text: "--kv-type requires --backend hip" }
         }
         if hsaco_path is .Some(_) {
             fail CliArgError.Message { text: "--hsaco requires --backend hip" }
@@ -1314,6 +1344,7 @@ priv fn stream_token(tok: redquill_core.tokenizer.Tokenizer, id: u32) -> bool ne
 priv fn run_generate_hip(
     cfg_args: RunArgs,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
+    kv_type: redquill_core.state.KvCacheType,
     hsaco_path: Option<str>,
     vision_hsaco_path: Option<str>,
     draft_path: Option<str>,
@@ -1381,6 +1412,7 @@ priv fn run_generate_hip(
         hsaco,
         cfg_args.max_ctx,
         weight_mode,
+        kv_type,
     )
     let engine = match move engine_res {
         .Ok(e) => e
@@ -2107,7 +2139,7 @@ priv fn run_generate(cfg_args: RunArgs) -> u8 needs {
     redquill_hip_ffi.runtime.HipRtRaw,
 } {
     match cfg_args.backend {
-        .Hip { weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode } => run_generate_hip(cfg_args, weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode)
+        .Hip { weight_mode, kv_type, hsaco_path, vision_hsaco_path, draft_path, draft_mode } => run_generate_hip(cfg_args, weight_mode, kv_type, hsaco_path, vision_hsaco_path, draft_path, draft_mode)
         .Cpu => run_generate_cpu(cfg_args)
     }
 }
@@ -2116,8 +2148,10 @@ priv struct BenchArgs {
     model_path: str
     pp: u32
     tg: u32
+    depth: u32
     runs: u32
     weight_mode: redquill_hip_ffi.runtime.WeightMode
+    kv_type: redquill_core.state.KvCacheType
     max_ctx: u32
     hsaco_path: Option<str>
     draft_path: Option<str>
@@ -2131,8 +2165,10 @@ priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
     let model_path = args[1].clone()
     let pp: u32 = DEFAULT_BENCH_PP
     let tg: u32 = DEFAULT_BENCH_TG
+    let depth: u32 = 0
     let runs: u32 = DEFAULT_BENCH_RUNS
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
+    let kv_type: redquill_core.state.KvCacheType = .Q8_0
     let max_ctx: u32 = DEFAULT_MAX_CTX
     let hsaco_path: Option<str> = .None
     let draft_path: Option<str> = .None
@@ -2155,6 +2191,13 @@ priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
             }
             tg = v
             i += 2
+        } else if flag == "--depth" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let .Some(v) = parse_u32_arg(args[i + 1], true) else {
+                fail CliArgError.Message { text: "invalid --depth '${args[i + 1]}'" }
+            }
+            depth = v
+            i += 2
         } else if flag == "--runs" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
             let .Some(v) = parse_u32_arg(args[i + 1], false) else {
@@ -2168,6 +2211,13 @@ priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
                 fail CliArgError.Message { text: "invalid --weight-mode '${args[i + 1]}' (expected 'auto', 'copy', or 'mapped')" }
             }
             weight_mode = wm
+            i += 2
+        } else if flag == "--kv-type" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let .Some(kt) = redquill_core.state.KvCacheType.parse(args[i + 1]) else {
+                fail CliArgError.Message { text: "invalid --kv-type '${args[i + 1]}' (expected 'q8_0' or 'f16')" }
+            }
+            kv_type = kt
             i += 2
         } else if flag == "--max-ctx" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
@@ -2212,16 +2262,19 @@ priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
     if pp > max_ctx {
         fail CliArgError.Message { text: "--pp ($pp) exceeds --max-ctx ($max_ctx)" }
     }
-    if tg > 0 && tg.to_u64() + 1 > max_ctx.to_u64() {
-        fail CliArgError.Message { text: "--tg ($tg) + 1 exceeds --max-ctx ($max_ctx)" }
+    let need_tg_ctx = if depth > 0 { depth.to_u64() + tg.to_u64() } else { tg.to_u64() + 1 }
+    if tg > 0 && need_tg_ctx > max_ctx.to_u64() {
+        fail CliArgError.Message { text: "--depth ($depth) + --tg ($tg) exceeds --max-ctx ($max_ctx)" }
     }
 
     BenchArgs {
         model_path
         pp
         tg
+        depth
         runs
         weight_mode
+        kv_type
         max_ctx
         hsaco_path
         draft_path
@@ -2300,6 +2353,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
         hsaco,
         cfg_args.max_ctx,
         cfg_args.weight_mode,
+        cfg_args.kv_type,
     )
     let engine = match move engine_res {
         .Ok(e) => e
@@ -2444,6 +2498,18 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
         }
 
         let tg_n = cfg_args.tg.to_u64()
+        let depth_ids: Vec<u32> = if cfg_args.depth > 0 {
+            let dn = cfg_args.depth.to_u64()
+            let ids: Vec<u32> = Vec.with_capacity(dn)
+            let lcg: u64 = 1337
+            for _ in 0..dn {
+                lcg = (lcg * 1103515245 + 12345) % 2147483647
+                ids.push((lcg % n_vocab).to_u32())
+            }
+            ids
+        } else {
+            []
+        }
         let greedy_cfg = redquill_core.sampler.SamplerConfig.greedy()
         let spec_logits: Vec<f32> = []
         for r in 0..runs_u64 {
@@ -2458,15 +2524,29 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
                     return 1
                 }
             }
-            let init_res = try engine.step_argmax(seed_tok)
-            let cur_tok = match move init_res {
-                .Ok(id) => id
-                .Err(err) => {
-                    std.sys.Stdio.eprintln("error: bench tg seed step failed at run $r: ${err.describe()}")
-                    engine.close()
-                    let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
-                    let _ = close_gguf(move gguf, cfg_args.model_path)
-                    return 1
+            let cur_tok = if cfg_args.depth > 0 {
+                let d_res = try engine.prefill_batch_argmax(depth_ids.view_of())
+                match move d_res {
+                    .Ok(id) => id
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: bench tg depth prefill failed at run $r: ${err.describe()}")
+                        engine.close()
+                        let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
+                        let _ = close_gguf(move gguf, cfg_args.model_path)
+                        return 1
+                    }
+                }
+            } else {
+                let init_res = try engine.step_argmax(seed_tok)
+                match move init_res {
+                    .Ok(id) => id
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("error: bench tg seed step failed at run $r: ${err.describe()}")
+                        engine.close()
+                        let _ = close_draft_gguf(move draft_gguf, cfg_args.draft_path)
+                        let _ = close_gguf(move gguf, cfg_args.model_path)
+                        return 1
+                    }
                 }
             }
             let t_timer = std.time.Timer.start()
@@ -2540,7 +2620,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
     }
 
     let out = std.bytes.Bytes.new()
-    out.push_str("backend: hip | storage=${stats.storage_kind.name()} | load_ms=$load_ms | kv_mib=${mib_u64(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | prefill_mib=${mib_u64(stats.prefill_bytes)} | gpu_free_mib=${mib_u64(stats.gpu_free_bytes)} | gpu_total_mib=${mib_u64(stats.gpu_total_bytes)}")
+    out.push_str("backend: hip | storage=${stats.storage_kind.name()} | kv_type=${cfg_args.kv_type.name()} | load_ms=$load_ms | kv_mib=${mib_u64(stats.kv_bytes)} | conv_kib=${stats.conv_bytes / 1024} | scratch_kib=${stats.scratch_bytes / 1024} | prefill_mib=${mib_u64(stats.prefill_bytes)} | gpu_free_mib=${mib_u64(stats.gpu_free_bytes)} | gpu_total_mib=${mib_u64(stats.gpu_total_bytes)}")
     if use_spec {
         out.push_str(" | draft_vram_mib=${mib_u64(draft_vram)}")
     }
@@ -2558,7 +2638,11 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
         let (tg_mean_ms, tg_std_ms) = mean_and_std(tg_runs_ms_f.view_of())
         let (tg_mean_tps, tg_std_tps) = mean_and_std(tg_runs_tps.view_of())
         let ms_per_tok = tg_mean_ms / cfg_args.tg.to_f64()
-        out.push_str("bench_tg: tokens=${cfg_args.tg} | runs=${cfg_args.runs} | runs_ms=")
+        out.push_str("bench_tg: tokens=${cfg_args.tg}")
+        if cfg_args.depth > 0 {
+            out.push_str(" | depth=${cfg_args.depth}")
+        }
+        out.push_str(" | runs=${cfg_args.runs} | runs_ms=")
         push_u64_csv(mut out, tg_runs_ms.view_of())
         out.push_str(" | mean_ms=${format_f64_2(tg_mean_ms)} | std_ms=${format_f64_2(tg_std_ms)} | ms_per_tok=${format_f64_2(ms_per_tok)} | mean_tok_per_s=${format_f64_2(tg_mean_tps)} | std_tok_per_s=${format_f64_2(tg_std_tps)}\n")
         if use_spec {
@@ -2954,10 +3038,10 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  inspect      <model.gguf>")
     std.sys.Stdio.eprintln("  probe")
     std.sys.Stdio.eprintln("  tokenize     <model.gguf> <text> [--no-parse-special]")
-    std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--image PATH]... [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH] [--vision-hsaco PATH]")
-    std.sys.Stdio.eprintln("  eval-ids     <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  bench        <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--cors-origin ORIGIN] [--hsaco PATH] [--vision-hsaco PATH]")
+    std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--mmproj PATH] [--image PATH]... [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH] [--vision-hsaco PATH]")
+    std.sys.Stdio.eprintln("  eval-ids     <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  bench        <model.gguf> [--pp N] [--tg N] [--depth N] [--runs N] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--mmproj PATH] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--cors-origin ORIGIN] [--hsaco PATH] [--vision-hsaco PATH]")
     std.sys.Stdio.eprintln("  vision-check <mmproj.gguf> <image> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--oracle <embd.f32>] [--max-pixels N] [--hsaco PATH]")
     2
 }

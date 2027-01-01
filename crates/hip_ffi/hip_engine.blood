@@ -145,6 +145,7 @@ pub linear struct HipEngine {
     priv full_kv_base: u64
     priv one_full_cache_bytes: u64
     priv full_kv_buf_count: u32
+    priv full_kv_row_u4: u32
     priv conv_base: u64
     priv conv_bytes: u64
     priv scratch: ScratchArena
@@ -173,6 +174,7 @@ pub linear struct HipEngine {
     priv drafter: Option<redquill_hip_ffi.dspark.DsparkDrafter>
     pub config: redquill_core.gguf.Inkling2Config
     pub weights: redquill_core.model.Inkling2Weights
+    pub kv_type: redquill_core.state.KvCacheType
     pub max_ctx: u32
     pub pos: u32
     pub full_kv_len: u32
@@ -230,9 +232,17 @@ pub fn HipEngine.new(
     hsaco: redquill_hip_ffi.runtime.HsacoImage,
     max_ctx: u32,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
+    kv_type: redquill_core.state.KvCacheType,
 ) -> HipEngine needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     validate_gpu_dtypes(weights)?
     let cfg = gguf.parsed.config.clone()
+    if kv_type.is_q8_0() && (cfg.key_length == 0 || cfg.key_length % 32 != 0) {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "kv_cache"
+            message: "Q8_0 Full-KV requires head_dim divisible by 32"
+        }
+    }
     let ctx = redquill_hip_ffi.runtime.create_ctx(0, hsaco)?
 
     let weights_map = redquill_hip_ffi.runtime.map_weights(gguf.bytes(), weight_mode) catch {
@@ -261,7 +271,8 @@ pub fn HipEngine.new(
     let swa_cap = if max_ctx < swa_want { max_ctx } else { swa_want }
 
     let one_swa_cache = align_up_256(swa_cap.to_u64() * kv_dim * 2)
-    let one_full_cache = align_up_256(max_ctx.to_u64() * kv_dim * 2)
+    let full_kv_row_u4 = kv_type.row_u4(kv_dim)
+    let one_full_cache = kv_type.buffer_bytes(max_ctx.to_u64(), kv_dim)
     let swa_slot_count: u64 = 0
     let full_slot_count: u64 = 0
     for s in 0..n_slots {
@@ -485,6 +496,7 @@ pub fn HipEngine.new(
         full_kv_base: kv_base + swa_kv_bytes
         one_full_cache_bytes: one_full_cache
         full_kv_buf_count: (full_slot_count * 2).to_u32()
+        full_kv_row_u4
         conv_base
         conv_bytes: conv_total_bytes
         scratch
@@ -513,6 +525,7 @@ pub fn HipEngine.new(
         drafter: .None
         config: cfg
         weights
+        kv_type
         max_ctx
         pos: 0
         full_kv_len: 0
@@ -761,18 +774,33 @@ pub fn HipEngine.kv_drop(
     }
 
     if tail_len > 0 && e.full_kv_buf_count > 0 {
-        let kv_dim = e.config.head_count_kv * e.config.key_length
-        let st = redquill_hip_ffi.runtime.HipRtRaw.launch_compact_full_kv_drop(
-            e.ctx,
-            e.full_kv_base,
-            e.one_full_cache_bytes,
-            e.full_kv_buf_count,
-            e.scratch.key_pos,
-            start_idx,
-            end_idx,
-            tail_len,
-            kv_dim,
-        )
+        let st = if e.kv_type.is_q8_0() {
+            redquill_hip_ffi.runtime.HipRtRaw.launch_compact_full_kv_drop_q8_0(
+                e.ctx,
+                e.full_kv_base,
+                e.one_full_cache_bytes,
+                e.full_kv_buf_count,
+                e.scratch.key_pos,
+                start_idx,
+                end_idx,
+                tail_len,
+                e.max_ctx,
+                e.config.head_count_kv,
+                e.config.key_length,
+            )
+        } else {
+            redquill_hip_ffi.runtime.HipRtRaw.launch_compact_full_kv_drop(
+                e.ctx,
+                e.full_kv_base,
+                e.one_full_cache_bytes,
+                e.full_kv_buf_count,
+                e.scratch.key_pos,
+                start_idx,
+                end_idx,
+                tail_len,
+                e.full_kv_row_u4,
+            )
+        }
         redquill_hip_ffi.runtime.check_status(st, "compact_full_kv_drop") catch {
             err => fail HipKvDropError.Hip { err }
         }
@@ -1523,6 +1551,7 @@ priv fn run_layer_gpu(
     redquill_hip_ffi.runtime.check_status(st_qkvgr, "gemv_qkvgr_bf16")?
 
     let is_swa_u32: u32 = if is_swa { 1 } else { 0 }
+    let kv_is_q8: u32 = if !is_swa && e.kv_type.is_q8_0() { 1 } else { 0 }
     let st_qk = redquill_hip_ffi.runtime.HipRtRaw.launch_qk_conv_clip_vnorm_kv_store(
         ctx,
         s.q_cur, s.k_raw, s.v_raw, s.r_cur,
@@ -1531,7 +1560,7 @@ priv fn run_layer_gpu(
         k_dyn_ptr, v_dyn_ptr,
         tref_ptr(wbase, layer.q_clip), tref_ptr(wbase, layer.rel_clip),
         kv.k_ptr, kv.v_ptr,
-        s.step_params, is_swa_u32, kv.capacity,
+        s.step_params, is_swa_u32, kv.capacity, kv_is_q8,
         n_head, n_head_kv, d_h, d_rel,
         cfg.qk_clip, cfg.relative_clip, eps,
     )
@@ -1542,7 +1571,7 @@ priv fn run_layer_gpu(
         ctx,
         s.q_cur, s.r_cur, s.sinks, tref_ptr(wbase, layer.rel_bias),
         kv.k_ptr, kv.v_ptr, s.gate_vec,
-        s.step_params, s.key_pos, is_swa_u32, cfg.sliding_window, kv.capacity, rel_extent,
+        s.step_params, s.key_pos, is_swa_u32, cfg.sliding_window, kv.capacity, kv_is_q8, rel_extent,
         n_head, n_head_kv, d_h, d_rel, s.attn_o,
     )
     redquill_hip_ffi.runtime.check_status(st_attn, "relbias_sink_attn_gate")?
@@ -2327,6 +2356,7 @@ priv fn run_layer_batch(
     }
 
     let is_swa_u32: u32 = if is_swa { 1 } else { 0 }
+    let kv_is_q8: u32 = if !is_swa && e.kv_type.is_q8_0() { 1 } else { 0 }
     let st_qk = redquill_hip_ffi.runtime.HipRtRaw.launch_qk_conv_clip_vnorm_kv_store_batch(
         ctx,
         pa.q_cur, pa.k_raw, pa.v_raw, pa.r_cur,
@@ -2336,7 +2366,7 @@ priv fn run_layer_batch(
         k_dyn_ptr, v_dyn_ptr,
         tref_ptr(wbase, layer.q_clip), tref_ptr(wbase, layer.rel_clip),
         kv.k_ptr, kv.v_ptr,
-        pos0, full_pos0, m_tokens, is_swa_u32, kv.capacity,
+        pos0, full_pos0, m_tokens, is_swa_u32, kv.capacity, kv_is_q8,
         n_head, n_head_kv, d_h, d_rel,
         cfg.qk_clip, cfg.relative_clip, eps,
         cfg.log_scale_floor.to_f32(), cfg.log_scale_alpha,
@@ -2348,7 +2378,7 @@ priv fn run_layer_batch(
         ctx,
         pa.q_cur, pa.r_cur, pa.sinks, tref_ptr(wbase, layer.rel_bias),
         kv.k_ptr, kv.v_ptr, pa.gate_vec, e.scratch.key_pos,
-        pos0, full_pos0, m_tokens, is_swa_u32, cfg.sliding_window, kv.capacity, rel_extent,
+        pos0, full_pos0, m_tokens, is_swa_u32, cfg.sliding_window, kv.capacity, kv_is_q8, rel_extent,
         n_head, n_head_kv, d_h, d_rel, pa.attn_o,
     )
     redquill_hip_ffi.runtime.check_status(st_attn, "attn_batch")?

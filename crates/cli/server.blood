@@ -19,6 +19,7 @@ pub enum ServeArgError {
 pub enum ServeBackend {
     Hip {
         weight_mode: redquill_hip_ffi.runtime.WeightMode
+        kv_type: redquill_core.state.KvCacheType
         hsaco_path: Option<str>
         vision_hsaco_path: Option<str>
         draft_path: Option<str>
@@ -75,6 +76,8 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
     let use_hip = true
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let has_weight_mode = false
+    let kv_type: redquill_core.state.KvCacheType = .Q8_0
+    let has_kv_type = false
     let hsaco_path: Option<str> = .None
     let vision_hsaco_path: Option<str> = .None
     let draft_path: Option<str> = .None
@@ -114,6 +117,14 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
             }
             weight_mode = wm
             has_weight_mode = true
+            i += 2
+        } else if flag == "--kv-type" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            let .Some(kt) = redquill_core.state.KvCacheType.parse(args[i + 1]) else {
+                fail ServeArgError.Message { text: "invalid --kv-type '${args[i + 1]}' (expected 'q8_0' or 'f16')" }
+            }
+            kv_type = kt
+            has_kv_type = true
             i += 2
         } else if flag == "--max-ctx" {
             if i + 1 >= args.len() { fail ServeArgError.Usage }
@@ -169,10 +180,13 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
     }
 
     let backend: ServeBackend = if use_hip {
-        .Hip { weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode }
+        .Hip { weight_mode, kv_type, hsaco_path, vision_hsaco_path, draft_path, draft_mode }
     } else {
         if has_weight_mode {
             fail ServeArgError.Message { text: "--weight-mode requires --backend hip" }
+        }
+        if has_kv_type {
+            fail ServeArgError.Message { text: "--kv-type requires --backend hip" }
         }
         if hsaco_path is .Some(_) {
             fail ServeArgError.Message { text: "--hsaco requires --backend hip" }
@@ -263,6 +277,14 @@ priv fn ServeRuntime.backend_name(rt: ServeRuntime) -> str {
         .Hip { .. } => "hip"
         .Cpu { .. } => "cpu"
         .Closed => "closed"
+    }
+}
+
+priv fn ServeRuntime.kv_type_name(rt: ServeRuntime) -> str {
+    match rt.backend {
+        .Hip { engine, .. } => engine.kv_type.name()
+        .Cpu { .. } => "f32"
+        .Closed => "unknown"
     }
 }
 
@@ -2835,6 +2857,7 @@ priv struct LastRequestStats {
 
 priv struct ServeStats {
     started_at: u64
+    kv_type: str
     total_requests: u64
     chat_requests: u64
     completion_requests: u64
@@ -2859,9 +2882,10 @@ priv struct ServeStats {
     last_request: Option<LastRequestStats>
 }
 
-priv fn new_serve_stats(started_at: u64) -> ServeStats {
+priv fn new_serve_stats(started_at: u64, kv_type: str) -> ServeStats {
     ServeStats {
         started_at
+        kv_type: kv_type.clone()
         total_requests: 0
         chat_requests: 0
         completion_requests: 0
@@ -3026,7 +3050,9 @@ priv fn format_stats_json(s: ServeStats, now_s: u64) -> std.bytes.Bytes {
         0.0
     }
     let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"uptime_seconds\":")
+    out.push_str("{\"kv_type\":")
+    std.json.push_str(mut out, s.kv_type)
+    out.push_str(",\"uptime_seconds\":")
     out.push_u64(uptime)
     out.push_str(",\"total_requests\":")
     out.push_u64(s.total_requests)
@@ -4123,11 +4149,13 @@ priv fn handle_tokenize(
 }
 
 priv fn handle_health(fd: std.os.Fd, rt: ServeRuntime, cors: CorsPolicy) needs { std.sys.Net, std.sys.Poll } {
-    let out = std.bytes.Bytes.with_capacity(128)
+    let out = std.bytes.Bytes.with_capacity(160)
     out.push_str("{\"status\":\"ok\",\"model\":")
     std.json.push_str(mut out, rt.model_name())
     out.push_str(",\"backend\":")
     std.json.push_str(mut out, rt.backend_name())
+    out.push_str(",\"kv_type\":")
+    std.json.push_str(mut out, rt.kv_type_name())
     out.push_str(",\"vision\":")
     out.push_str(if rt.has_vision() { "true" } else { "false" })
     out.push_byte('}')
@@ -4386,7 +4414,7 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
 
     let n_vocab = gguf.parsed.config.vocab_size_unpadded.to_u64()
     let (backend_state, draft_gguf, vision_enc): (BackendState, Option<redquill_core.dspark.MappedDsparkGguf>, Option<redquill_hip_ffi.vision.HipVisionEncoder>) = match cfg_args.backend {
-        .Hip { weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode } => {
+        .Hip { weight_mode, kv_type, hsaco_path, vision_hsaco_path, draft_path, draft_mode } => {
             let .Some(hsaco) = load_hsaco(hsaco_path) else {
                 match move mmproj_opt {
                     .Some(m) => m.close() catch { e => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e.name()}: ${e.message()})") }
@@ -4413,6 +4441,7 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                 hsaco,
                 cfg_args.max_ctx,
                 weight_mode,
+                kv_type,
             )
             let engine = match move eng_res {
                 .Ok(e) => e
@@ -4573,9 +4602,9 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
         .Hip { engine, draft_mode, .. } => {
             let s = engine.stats
             if engine.has_drafter() {
-                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | vision=$vision_tag | draft=${draft_mode.describe()} | draft_vram_mib=${mib_u64(engine.drafter_vram_bytes())} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
+                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | kv_type=${engine.kv_type.name()} | vision=$vision_tag | draft=${draft_mode.describe()} | draft_vram_mib=${mib_u64(engine.drafter_vram_bytes())} | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
             } else {
-                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | vision=$vision_tag | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
+                std.sys.Stdio.eprintln("ready: http://${cfg_args.host}:$actual_port | model=${runtime.model_name()} | backend=hip | storage=${s.storage_kind.name()} | kv_type=${engine.kv_type.name()} | vision=$vision_tag | load_ms=$load_ms | max_ctx=${cfg_args.max_ctx} | kv_mib=${mib_u64(s.kv_bytes)} | gpu_free_mib=${mib_u64(s.gpu_free_bytes)}/${mib_u64(s.gpu_total_bytes)}")
             }
         }
         .Cpu { .. } => {
@@ -4585,7 +4614,7 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
     }
 
     let req_seq: u64 = 0
-    let stats = new_serve_stats(started_at)
+    let stats = new_serve_stats(started_at, runtime.kv_type_name())
     while true {
         let conn_res = try std.sys.Net.accept(listener)
         let conn = match move conn_res {
