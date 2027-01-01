@@ -3033,6 +3033,169 @@ priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, s
     if wr != 0 { wr } else { exit_code }
 }
 
+priv struct EvalBpbArgs {
+    model_path: str
+    file_path: str
+    max_tokens: u32
+    max_ctx: u32
+    weight_mode: redquill_hip_ffi.runtime.WeightMode
+    kv_type: redquill_core.state.KvCacheType
+    hsaco_path: Option<str>
+}
+
+priv fn parse_eval_bpb_args(args: [str]) -> EvalBpbArgs fails { CliArgError } {
+    if args.len() < 3 {
+        fail CliArgError.Usage
+    }
+    let model_path = args[1].clone()
+    let file_path = args[2].clone()
+    let max_tokens: u32 = 4096
+    let max_ctx: u32 = 0
+    let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
+    let kv_type: redquill_core.state.KvCacheType = .Q8_0
+    let hsaco_path: Option<str> = .None
+    let i: u64 = 3
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--max-tokens" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let .Some(v) = parse_u32_arg(args[i + 1], false) else {
+                fail CliArgError.Message { text: "invalid --max-tokens '${args[i + 1]}'" }
+            }
+            max_tokens = v
+            i += 2
+        } else if flag == "--max-ctx" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let .Some(v) = parse_u32_arg(args[i + 1], false) else {
+                fail CliArgError.Message { text: "invalid --max-ctx '${args[i + 1]}'" }
+            }
+            max_ctx = v
+            i += 2
+        } else if flag == "--weight-mode" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let .Some(wm) = parse_weight_mode(args[i + 1]) else {
+                fail CliArgError.Message { text: "invalid --weight-mode '${args[i + 1]}'" }
+            }
+            weight_mode = wm
+            i += 2
+        } else if flag == "--kv-type" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            let .Some(kt) = redquill_core.state.KvCacheType.parse(args[i + 1]) else {
+                fail CliArgError.Message { text: "invalid --kv-type '${args[i + 1]}'" }
+            }
+            kv_type = kt
+            i += 2
+        } else if flag == "--hsaco" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            hsaco_path = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail CliArgError.Message { text: "unknown eval-bpb option '$flag'" }
+        }
+    }
+    let eff_ctx = if max_ctx > 0 { max_ctx } else { max_tokens + 64 }
+    EvalBpbArgs { model_path, file_path, max_tokens, max_ctx: eff_ctx, weight_mode, kv_type, hsaco_path }
+}
+
+priv fn run_eval_bpb(
+    cfg_args: EvalBpbArgs,
+) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
+    let raw_bytes = std.sys.Fs.read(cfg_args.file_path) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("error: failed to read '$path'")
+            return 1
+        }
+    }
+    let text = std.text.from_utf8_lossy(raw_bytes.view_of())
+    let map = std.os.mmap_ro(cfg_args.model_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: mmap '${cfg_args.model_path}' failed (${err.name()}: ${err.message()})")
+            return 1
+        }
+    }
+    let tok_res = try redquill_core.tokenizer.Tokenizer.from_gguf_bytes(map.view_of())
+    let tok = match move tok_res {
+        .Ok(t) => t
+        .Err(err) => {
+            map.close() catch {
+                e => std.sys.Stdio.eprintln("error: munmap '${cfg_args.model_path}' failed (${e.name()}: ${e.message()})")
+            }
+            std.sys.Stdio.eprintln("error: load tokenizer failed: ${err.describe()}")
+            return 1
+        }
+    }
+    let gguf = redquill_core.gguf.MappedGguf.from_map(move map) catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code }
+            std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
+            return 1
+        }
+        err => {
+            std.sys.Stdio.eprintln("error: parse GGUF failed: ${err.describe()}")
+            return 1
+        }
+    }
+    let ids = tok.encode(text, false)
+    if ids.len() > cfg_args.max_tokens.to_u64() {
+        ids.truncate(cfg_args.max_tokens.to_u64())
+    }
+    if ids.len() < 2 {
+        let _ = close_gguf(move gguf, cfg_args.model_path)
+        std.sys.Stdio.eprintln("error: input encoded to fewer than 2 tokens")
+        return 1
+    }
+    let dec = std.bytes.Bytes.new()
+    for i in 1..ids.len() {
+        let _ = tok.append_token_bytes(ids[i], mut dec) catch {
+            err => {
+                let _ = close_gguf(move gguf, cfg_args.model_path)
+                std.sys.Stdio.eprintln("error: decode token ${ids[i]} failed: ${err.describe()}")
+                return 1
+            }
+        }
+    }
+    let utf8_bytes = dec.len()
+    let weights = redquill_core.model.Inkling2Weights.from_parsed(gguf.parsed) catch {
+        err => {
+            std.sys.Stdio.eprintln("error: weights load failed: ${err.describe()}")
+            let _ = close_gguf(move gguf, cfg_args.model_path)
+            return 1
+        }
+    }
+    let .Some(hsaco) = load_hsaco_image(cfg_args.hsaco_path) else {
+        let _ = close_gguf(move gguf, cfg_args.model_path)
+        return 1
+    }
+    let eff_ctx = if cfg_args.max_ctx < ids.len().to_u32() { ids.len().to_u32() } else { cfg_args.max_ctx }
+    let eng_res = try redquill_hip_ffi.engine.HipEngine.new(gguf, move weights, hsaco, eff_ctx, cfg_args.weight_mode, cfg_args.kv_type)
+    let engine = match move eng_res {
+        .Ok(e) => e
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: HIP engine init failed: ${err.describe()}")
+            let _ = close_gguf(move gguf, cfg_args.model_path)
+            return 1
+        }
+    }
+    let t0 = std.time.Timer.start()
+    let nll_res = try engine.eval_nll(ids.view_of())
+    let elapsed_ms = t0.elapsed_ns().to_f64() / 1_000_000.0
+    engine.close()
+    let _ = close_gguf(move gguf, cfg_args.model_path)
+    let total_nll = match nll_res {
+        .Ok(v) => v
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: eval_nll failed: ${err.describe()}")
+            return 1
+        }
+    }
+    let n_pred = ids.len() - 1
+    let mean_nll = total_nll / n_pred.to_f64()
+    let ppl = std.f64.exp(mean_nll)
+    let bpb = total_nll / (0.6931471805599453 * utf8_bytes.to_f64())
+    let out = "file: ${cfg_args.file_path} | tokens=${ids.len()} | pred_tokens=$n_pred | utf8_bytes=$utf8_bytes | nll=${format_f64_6(total_nll)} | nll_per_tok=${format_f64_6(mean_nll)} | ppl=${format_f64_6(ppl)} | bpb=${format_f64_6(bpb)} | ms=${format_f64_2(elapsed_ms)}\n"
+    write_stdout(out)
+}
+
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: redquill <command> [args]")
     std.sys.Stdio.eprintln("  inspect      <model.gguf>")
@@ -3040,6 +3203,7 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  tokenize     <model.gguf> <text> [--no-parse-special]")
     std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--mmproj PATH] [--image PATH]... [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH] [--vision-hsaco PATH]")
     std.sys.Stdio.eprintln("  eval-ids     <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  eval-bpb     <model.gguf> <file> [--max-tokens N] [--max-ctx N] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  bench        <model.gguf> [--pp N] [--tg N] [--depth N] [--runs N] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--kv-type q8_0|f16] [--mmproj PATH] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--cors-origin ORIGIN] [--hsaco PATH] [--vision-hsaco PATH]")
     std.sys.Stdio.eprintln("  vision-check <mmproj.gguf> <image> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--oracle <embd.f32>] [--max-pixels N] [--hsaco PATH]")
@@ -3093,6 +3257,12 @@ pub fn main() -> u8 {
                 err => return handle_arg_error(err)
             }
             return run_eval_ids(eval_cfg)
+        }
+        if cmd == "eval-bpb" {
+            let bpb_cfg = parse_eval_bpb_args(args.view_of()) catch {
+                err => return handle_arg_error(err)
+            }
+            return run_eval_bpb(bpb_cfg)
         }
         if cmd == "run" {
             let run_cfg = parse_run_args(args.view_of()) catch {

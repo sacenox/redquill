@@ -127,6 +127,9 @@ test "computes SiTU activation, MoE routing, softcap, and Full-layer tau" {
     assert approx_eq(full_layer_tau(0, 8192, 0.1), 1.0, 1.0e-6)
     assert approx_eq(full_layer_tau(8191, 8192, 0.1), 1.0, 1.0e-6)
     assert approx_eq(full_layer_tau(16383, 8192, 0.1), 1.0 + 0.1 * std.f32.ln(2.0), 1.0e-5)
+    let compacted_full_kv_len: u32 = 6000
+    assert approx_eq(full_layer_tau(compacted_full_kv_len, 8192, 0.1), 1.0, 1.0e-6)
+    assert full_layer_tau(compacted_full_kv_len, 8192, 0.1) < full_layer_tau(12000, 8192, 0.1)
 }
 
 test "gqa_attention applies relative bias and per-query sink softmax" {

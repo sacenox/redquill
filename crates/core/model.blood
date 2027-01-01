@@ -694,7 +694,7 @@ priv fn forward_hidden_cpu(
     let cur = cur_in
     let checkpoints = checkpoints_in
 
-    let tau = redquill_core.ops.full_layer_tau(pos, cfg.log_scale_floor, cfg.log_scale_alpha)
+    let tau = redquill_core.ops.full_layer_tau(state.full_kv_len, cfg.log_scale_floor, cfg.log_scale_alpha)
     let blocks: Vec<Vec<f32>> = []
 
     for ip in 0..cfg.loop_start {

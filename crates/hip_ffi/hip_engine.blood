@@ -31,6 +31,7 @@ priv struct ConvSlotDev {
 priv struct ScratchArena {
     base: u64
     size: u64
+    cur_stride: u64
     cur: u64
     inp_sa: u64
     inp_qkv: u64
@@ -54,12 +55,12 @@ priv struct ScratchArena {
     sel_weights: u64
     moe_hidden: u64
     out_normed: u64
+    blocks_stride: u64
     blocks: u64
     prelude: u64
-    prelude_blocks: u64
-    bank: u64
-    bank_out: u64
     loop_msgs: u64
+    loop_inv_cur: u64
+    loop_inv_msg: u64
     loop_h: u64
     logits: u64
     argmax_vals: u64
@@ -181,6 +182,13 @@ pub linear struct HipEngine {
     priv last_spec_pos0: u32
     priv last_spec_full_pos0: u32
     priv last_spec_committed: u32
+    priv loop_bf16_base: u64
+    priv loop_bf16_down: Vec<u64>
+    priv loop_bf16_gain: Vec<u64>
+    priv loop_bf16_forget: Vec<u64>
+    priv loop_ctrl_bf16: bool
+    priv router_bf16_ptrs: Vec<u64>
+    priv router_bf16: bool
     priv drafter: Option<redquill_hip_ffi.dspark.DsparkDrafter>
     pub config: redquill_core.gguf.Inkling2Config
     pub weights: redquill_core.model.Inkling2Weights
@@ -350,8 +358,11 @@ pub fn HipEngine.new(
         })
     }
 
+    let n_pass_slots: u64 = if cfg.loop_count > 0 { cfg.loop_count.to_u64() } else { 1 }
+    let cur_stride = align_up_256(d_model * 4)
+    let blocks_stride = align_up_256(max_blocks * d_model * 4)
     let off: u64 = 0
-    let o_cur = bump(mut off, d_model * 4)
+    let o_cur = bump(mut off, n_pass_slots * cur_stride)
     let o_inp_sa = bump(mut off, d_model * 4)
     let o_inp_qkv = bump(mut off, 3 * d_model * 4)
     let o_x_q = bump(mut off, d_model * 4)
@@ -374,19 +385,18 @@ pub fn HipEngine.new(
     let o_sel_weights = bump(mut off, top_k * 4)
     let o_moe_hidden = bump(mut off, top_k * d_ff_exp * 4)
     let o_out_normed = bump(mut off, d_model * 4)
-    let o_blocks = bump(mut off, max_blocks * d_model * 4)
+    let o_blocks = bump(mut off, n_pass_slots * blocks_stride)
     let o_prelude = bump(mut off, d_model * 4)
-    let o_prelude_blocks = bump(mut off, max_blocks * d_model * 4)
-    let o_bank = bump(mut off, max_blocks * d_model * 4)
-    let o_bank_out = bump(mut off, d_model * 4)
     let o_loop_msgs = bump(mut off, 4 * d_model * 4)
+    let o_loop_inv_cur = bump(mut off, 16)
+    let o_loop_inv_msg = bump(mut off, 16)
     let o_loop_h = bump(mut off, 3 * gate_rank * 4)
     let o_logits = bump(mut off, n_vocab * 4)
     let o_argmax_vals = bump(mut off, 256 * 4)
     let o_argmax_ids = bump(mut off, 256 * 4)
     let o_argmax_out = bump(mut off, 4)
     let o_step_params = bump(mut off, 32)
-    let o_router_done = bump(mut off, 1024)
+    let o_router_done = bump(mut off, 1280)
     let o_key_pos = bump(mut off, max_ctx.to_u64() * 4)
     let o_attn_split_m = bump(mut off, n_head * 8 * 4)
     let o_attn_split_l = bump(mut off, n_head * 8 * 4)
@@ -413,7 +423,7 @@ pub fn HipEngine.new(
             fail err
         }
     }
-    let zd_st = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(ctx, scratch_base + o_router_done, 1024)
+    let zd_st = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(ctx, scratch_base + o_router_done, 1280)
     redquill_hip_ffi.runtime.check_status(zd_st, "memset_router_done") catch {
         err => {
             let _ = redquill_hip_ffi.runtime.HipRtRaw.free(scratch_base)
@@ -424,9 +434,116 @@ pub fn HipEngine.new(
             fail err
         }
     }
+    let loop_bf16_base: u64 = 0
+    let loop_bf16_down: Vec<u64> = []
+    let loop_bf16_gain: Vec<u64> = []
+    let loop_bf16_forget: Vec<u64> = []
+    let router_bf16_ptrs: Vec<u64> = []
+    let loop_ctrl_bf16 = weights.loop_layers.len() > 0
+    for li in 0..weights.loop_layers.len() {
+        for ci in 0..4 {
+            let c = weights.loop_layers[li].ctrls[ci]
+            if c.down.dtype != .F32 || c.gain.dtype != .F32 || c.forget.dtype != .F32 {
+                loop_ctrl_bf16 = false
+            }
+        }
+    }
+    let router_bf16 = weights.layers.len() > 0
+    for li in 0..weights.layers.len() {
+        if weights.layers[li].ffn_gate_inp.dtype != .F32 {
+            router_bf16 = false
+        }
+    }
+    if loop_ctrl_bf16 || router_bf16 {
+        let l_off: u64 = 0
+        let n_ctrl = weights.loop_layers.len() * 4
+        let d_offs: Vec<u64> = Vec.with_capacity(n_ctrl)
+        let g_offs: Vec<u64> = Vec.with_capacity(n_ctrl)
+        let f_offs: Vec<u64> = Vec.with_capacity(n_ctrl)
+        let r_offs: Vec<u64> = Vec.with_capacity(weights.layers.len())
+        if loop_ctrl_bf16 {
+            for li in 0..weights.loop_layers.len() {
+                for ci in 0..4 {
+                    let c = weights.loop_layers[li].ctrls[ci]
+                    d_offs.push(bump(mut l_off, (c.down.end - c.down.start) / 2))
+                    g_offs.push(bump(mut l_off, (c.gain.end - c.gain.start) / 2))
+                    f_offs.push(bump(mut l_off, (c.forget.end - c.forget.start) / 2))
+                }
+            }
+        }
+        if router_bf16 {
+            for li in 0..weights.layers.len() {
+                let rw = weights.layers[li].ffn_gate_inp
+                r_offs.push(bump(mut l_off, (rw.end - rw.start) / 2))
+            }
+        }
+        loop_bf16_base = redquill_hip_ffi.runtime.alloc_dev(l_off, "bf16_narrow_weights") catch {
+            err => {
+                let _ = redquill_hip_ffi.runtime.HipRtRaw.free(scratch_base)
+                let _ = redquill_hip_ffi.runtime.HipRtRaw.free(conv_base)
+                let _ = redquill_hip_ffi.runtime.HipRtRaw.free(kv_base)
+                redquill_hip_ffi.runtime.release_weights(move weights_map)
+                redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
+                fail err
+            }
+        }
+        let wbase = weights_map.dev_base
+        if loop_ctrl_bf16 {
+            for li in 0..weights.loop_layers.len() {
+                for ci in 0..4 {
+                    let idx = li * 4 + ci
+                    let c = weights.loop_layers[li].ctrls[ci]
+                    let pd = loop_bf16_base + d_offs[idx]
+                    let pg = loop_bf16_base + g_offs[idx]
+                    let pf = loop_bf16_base + f_offs[idx]
+                    loop_bf16_down.push(pd)
+                    loop_bf16_gain.push(pg)
+                    loop_bf16_forget.push(pf)
+                    let st1 = redquill_hip_ffi.runtime.HipRtRaw.launch_f32_to_bf16_vec(ctx, tref_ptr(wbase, c.down), pd, ((c.down.end - c.down.start) / 4).to_u32())
+                    let st2 = redquill_hip_ffi.runtime.HipRtRaw.launch_f32_to_bf16_vec(ctx, tref_ptr(wbase, c.gain), pg, ((c.gain.end - c.gain.start) / 4).to_u32())
+                    let st3 = redquill_hip_ffi.runtime.HipRtRaw.launch_f32_to_bf16_vec(ctx, tref_ptr(wbase, c.forget), pf, ((c.forget.end - c.forget.start) / 4).to_u32())
+                    let bad = if st1 != 0 { st1 } else if st2 != 0 { st2 } else { st3 }
+                    redquill_hip_ffi.runtime.check_status(bad, "loop_ctrl_bf16_convert") catch {
+                        err => {
+                            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(loop_bf16_base)
+                            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(scratch_base)
+                            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(conv_base)
+                            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(kv_base)
+                            redquill_hip_ffi.runtime.release_weights(move weights_map)
+                            redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
+                            fail err
+                        }
+                    }
+                }
+            }
+        }
+        if router_bf16 {
+            for li in 0..weights.layers.len() {
+                let rw = weights.layers[li].ffn_gate_inp
+                let pr = loop_bf16_base + r_offs[li]
+                router_bf16_ptrs.push(pr)
+                let st_r = redquill_hip_ffi.runtime.HipRtRaw.launch_f32_to_bf16_vec(ctx, tref_ptr(wbase, rw), pr, ((rw.end - rw.start) / 4).to_u32())
+                redquill_hip_ffi.runtime.check_status(st_r, "router_bf16_convert") catch {
+                    err => {
+                        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(loop_bf16_base)
+                        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(scratch_base)
+                        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(conv_base)
+                        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(kv_base)
+                        redquill_hip_ffi.runtime.release_weights(move weights_map)
+                        redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
+                        fail err
+                    }
+                }
+            }
+        }
+    }
+
     let sync_st = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(ctx)
     redquill_hip_ffi.runtime.check_status(sync_st, "init_stream_sync") catch {
         err => {
+            if loop_bf16_base != 0 {
+                let _ = redquill_hip_ffi.runtime.HipRtRaw.free(loop_bf16_base)
+            }
             let _ = redquill_hip_ffi.runtime.HipRtRaw.free(scratch_base)
             let _ = redquill_hip_ffi.runtime.HipRtRaw.free(conv_base)
             let _ = redquill_hip_ffi.runtime.HipRtRaw.free(kv_base)
@@ -443,6 +560,7 @@ pub fn HipEngine.new(
     let scratch = ScratchArena {
         base: scratch_base
         size: off
+        cur_stride
         cur: scratch_base + o_cur
         inp_sa: scratch_base + o_inp_sa
         inp_qkv: scratch_base + o_inp_qkv
@@ -466,12 +584,12 @@ pub fn HipEngine.new(
         sel_weights: scratch_base + o_sel_weights
         moe_hidden: scratch_base + o_moe_hidden
         out_normed: scratch_base + o_out_normed
+        blocks_stride
         blocks: scratch_base + o_blocks
         prelude: scratch_base + o_prelude
-        prelude_blocks: scratch_base + o_prelude_blocks
-        bank: scratch_base + o_bank
-        bank_out: scratch_base + o_bank_out
         loop_msgs: scratch_base + o_loop_msgs
+        loop_inv_cur: scratch_base + o_loop_inv_cur
+        loop_inv_msg: scratch_base + o_loop_inv_msg
         loop_h: scratch_base + o_loop_h
         logits: scratch_base + o_logits
         argmax_vals: scratch_base + o_argmax_vals
@@ -540,6 +658,13 @@ pub fn HipEngine.new(
         last_spec_pos0: 0
         last_spec_full_pos0: 0
         last_spec_committed: 0
+        loop_bf16_base
+        loop_bf16_down
+        loop_bf16_gain
+        loop_bf16_forget
+        loop_ctrl_bf16
+        router_bf16_ptrs
+        router_bf16
         drafter: .None
         config: cfg
         weights
@@ -1290,6 +1415,7 @@ pub fn HipEngine.close(move e: HipEngine) needs { redquill_hip_ffi.runtime.HipRt
         decode_graph_taps_nohead,
         verify_graphs_argmax,
         verify_graphs_logits,
+        loop_bf16_base,
         drafter,
         ..
     } = e
@@ -1353,6 +1479,9 @@ pub fn HipEngine.close(move e: HipEngine) needs { redquill_hip_ffi.runtime.HipRt
     if prefill is .Some(pa) {
         let _ = redquill_hip_ffi.runtime.HipRtRaw.free(pa.base)
     }
+    if loop_bf16_base != 0 {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.free(loop_bf16_base)
+    }
     let _ = redquill_hip_ffi.runtime.HipRtRaw.free(scratch.base)
     let _ = redquill_hip_ffi.runtime.HipRtRaw.free(conv_base)
     let _ = redquill_hip_ffi.runtime.HipRtRaw.free(kv_base)
@@ -1360,13 +1489,189 @@ pub fn HipEngine.close(move e: HipEngine) needs { redquill_hip_ffi.runtime.HipRt
     redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
 }
 
+priv struct NextMixPlan {
+    mix_blocks: u64
+    mix_n_blocks: u32
+    mix_cur: u64
+    mix_queries: u64
+    mix_n_queries: u32
+    mix_out0: u64
+    mix_out1: u64
+    mix_out2: u64
+    mix_copy_cur_dst: u64
+    mix_norm_w0: u64
+    mix_norm_w1: u64
+    mix_norm_w2: u64
+    mix_replicate_3: u32
+    mix_inv_rms_out: u64
+    bank_blocks: u64
+    bank_n_blocks: u32
+    bank_cur: u64
+    bank_queries: u64
+    bank_out: u64
+    bank_inv_rms_out: u64
+}
+
+priv fn empty_next_mix() -> NextMixPlan {
+    NextMixPlan {
+        mix_blocks: 0
+        mix_n_blocks: 0
+        mix_cur: 0
+        mix_queries: 0
+        mix_n_queries: 0
+        mix_out0: 0
+        mix_out1: 0
+        mix_out2: 0
+        mix_copy_cur_dst: 0
+        mix_norm_w0: 0
+        mix_norm_w1: 0
+        mix_norm_w2: 0
+        mix_replicate_3: 0
+        mix_inv_rms_out: 0
+        bank_blocks: 0
+        bank_n_blocks: 0
+        bank_cur: 0
+        bank_queries: 0
+        bank_out: 0
+        bank_inv_rms_out: 0
+    }
+}
+
+priv fn plan_next_layer_mix(
+    e: HipEngine,
+    next_ip: u32,
+    mix_blocks: u64,
+    mix_n_blocks: u32,
+    mix_cur: u64,
+    has_loop: bool,
+    loop_idx: u64,
+    bank_blocks: u64,
+    bank_n_blocks: u32,
+    bank_cur: u64,
+) -> NextMixPlan {
+    let cfg = e.config
+    let wbase = e.weights_map.dev_base
+    let s = e.scratch
+    let layer = e.weights.layers[next_ip.to_u64()]
+    let is_swa = cfg.sliding_window_pattern[next_ip.to_u64()]
+    let plan = empty_next_mix()
+    let .Some(qref) = layer.attn_res_query else { return plan }
+    plan.mix_blocks = mix_blocks
+    plan.mix_n_blocks = mix_n_blocks
+    plan.mix_cur = mix_cur
+    plan.mix_queries = tref_ptr(wbase, qref)
+    plan.mix_copy_cur_dst = s.inp_sa
+    if has_loop {
+        let ll = e.weights.loop_layers[loop_idx]
+        plan.bank_blocks = bank_blocks
+        plan.bank_n_blocks = bank_n_blocks
+        plan.bank_cur = bank_cur
+        plan.bank_queries = tref_ptr(wbase, ll.msg_query)
+        plan.bank_out = s.loop_msgs
+        plan.bank_inv_rms_out = s.loop_inv_msg
+        plan.mix_out0 = s.inp_qkv
+        plan.mix_inv_rms_out = s.loop_inv_cur
+        if is_swa {
+            plan.mix_n_queries = 1
+            plan.mix_replicate_3 = 1
+        } else {
+            plan.mix_n_queries = 3
+        }
+        return plan
+    }
+    if is_swa {
+        match layer.kind {
+            .Swa { attn_norm } => {
+                plan.mix_n_queries = 1
+                plan.mix_out0 = s.x_q
+                plan.mix_norm_w0 = tref_ptr(wbase, attn_norm)
+            }
+            .Full { .. } => {}
+        }
+    } else {
+        match layer.kind {
+            .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
+                plan.mix_n_queries = 3
+                plan.mix_out0 = s.x_q
+                plan.mix_out1 = s.x_k
+                plan.mix_out2 = s.x_v
+                plan.mix_norm_w0 = tref_ptr(wbase, attn_q_inp_norm)
+                plan.mix_norm_w1 = tref_ptr(wbase, attn_k_inp_norm)
+                plan.mix_norm_w2 = tref_ptr(wbase, attn_v_inp_norm)
+            }
+            .Swa { .. } => {}
+        }
+    }
+    plan
+}
+
+priv fn plan_output_norm_mix(
+    e: HipEngine,
+    mix_blocks: u64,
+    mix_n_blocks: u32,
+    mix_cur: u64,
+) -> NextMixPlan {
+    let wbase = e.weights_map.dev_base
+    let s = e.scratch
+    let plan = empty_next_mix()
+    plan.mix_blocks = mix_blocks
+    plan.mix_n_blocks = mix_n_blocks
+    plan.mix_cur = mix_cur
+    plan.mix_queries = tref_ptr(wbase, e.weights.output_res_query)
+    plan.mix_n_queries = 1
+    plan.mix_out0 = s.out_normed
+    plan.mix_norm_w0 = tref_ptr(wbase, e.weights.output_norm)
+    plan
+}
+
+priv fn loop_down_ptr(e: HipEngine, loop_idx: u64, c: u64) -> u64 {
+    if e.loop_ctrl_bf16 {
+        e.loop_bf16_down[loop_idx * 4 + c]
+    } else {
+        tref_ptr(e.weights_map.dev_base, e.weights.loop_layers[loop_idx].ctrls[c].down)
+    }
+}
+
+priv fn loop_gain_ptr(e: HipEngine, loop_idx: u64, c: u64) -> u64 {
+    if e.loop_ctrl_bf16 {
+        e.loop_bf16_gain[loop_idx * 4 + c]
+    } else {
+        tref_ptr(e.weights_map.dev_base, e.weights.loop_layers[loop_idx].ctrls[c].gain)
+    }
+}
+
+priv fn loop_forget_ptr(e: HipEngine, loop_idx: u64, c: u64) -> u64 {
+    if e.loop_ctrl_bf16 {
+        e.loop_bf16_forget[loop_idx * 4 + c]
+    } else {
+        tref_ptr(e.weights_map.dev_base, e.weights.loop_layers[loop_idx].ctrls[c].forget)
+    }
+}
+
+priv fn loop_is_bf16_u32(e: HipEngine) -> u32 {
+    if e.loop_ctrl_bf16 { 1 } else { 0 }
+}
+
+priv fn router_w_ptr(e: HipEngine, ip: u32) -> u64 {
+    if e.router_bf16 {
+        e.router_bf16_ptrs[ip.to_u64()]
+    } else {
+        tref_ptr(e.weights_map.dev_base, e.weights.layers[ip.to_u64()].ffn_gate_inp)
+    }
+}
+
+priv fn router_is_bf16_u32(e: HipEngine) -> u32 {
+    if e.router_bf16 { 1 } else { 0 }
+}
+
 priv fn apply_loop_ctrl(
-    ctx: u64,
-    wbase: u64,
-    s: ScratchArena,
+    e: HipEngine,
     cur_ptr: u64,
     msg_ptr: u64,
-    ctrl: redquill_core.model.LoopCtrlWeights,
+    inv_cur_ptr: u64,
+    inv_msg_ptr: u64,
+    loop_idx: u64,
+    ctrl_idx: u64,
     norm_w: u64,
     norm_out: u64,
     d_model: u32,
@@ -1374,19 +1679,22 @@ priv fn apply_loop_ctrl(
     eps: f32,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     let st = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_1(
-        ctx,
+        e.ctx,
         cur_ptr,
         msg_ptr,
-        tref_ptr(wbase, ctrl.down),
-        tref_ptr(wbase, ctrl.gain),
-        tref_ptr(wbase, ctrl.forget),
-        s.loop_h,
+        inv_cur_ptr,
+        inv_msg_ptr,
+        loop_down_ptr(e, loop_idx, ctrl_idx),
+        loop_gain_ptr(e, loop_idx, ctrl_idx),
+        loop_forget_ptr(e, loop_idx, ctrl_idx),
+        e.scratch.loop_h,
         norm_w,
         norm_out,
-        s.router_done + 16,
+        e.scratch.router_done + 16,
         d_model,
         gate_rank,
         eps,
+        loop_is_bf16_u32(e),
     )
     redquill_hip_ffi.runtime.check_status(st, "loop_ctrl_1")?
 }
@@ -1395,10 +1703,14 @@ priv fn run_layer_gpu(
     e: HipEngine,
     slot: u32,
     ip: u32,
+    cur_in: u64,
+    cur_out: u64,
+    blocks_ptr: u64,
+    block_dup_count: u32,
     mut n_blocks: u32,
     has_loop: bool,
     loop_idx: u64,
-    n_bank: u32,
+    next_mix: NextMixPlan,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     let cfg = e.config
     let ctx = e.ctx
@@ -1419,48 +1731,35 @@ priv fn run_layer_gpu(
     let eps = cfg.rms_norm_eps
     let is_swa = cfg.sliding_window_pattern[ip.to_u64()]
 
-    let inp_q = s.inp_qkv
-    let inp_k = s.inp_qkv + d_bytes
-    let inp_v = s.inp_qkv + 2 * d_bytes
-
     let x_q_ptr = s.x_q
     let x_k_ptr = s.x_k
     let x_v_ptr = s.x_v
+    let inp_sa_ptr = s.inp_sa
 
-    if layer.attn_res_query is .Some(qref) {
+    if layer.attn_res_query is .Some(_) {
         if is_swa {
             match layer.kind {
                 .Swa { attn_norm } => {
-                    let nw = tref_ptr(wbase, attn_norm)
                     if !has_loop {
-                        let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
-                            ctx, s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 1, d_model, eps, s.x_q, s.inp_sa, nw, 0,
-                        )
-                        redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_swa_norm")?
                         x_k_ptr = s.x_q
                         x_v_ptr = s.x_q
                     } else {
-                        let ll = e.weights.loop_layers[loop_idx]
-                        let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_pair(
-                            ctx,
-                            s.bank, n_bank, s.bank_out, tref_ptr(wbase, ll.msg_query), 4, s.loop_msgs,
-                            s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 1, inp_q, s.inp_sa, 1,
-                            d_model, eps,
-                        )
-                        redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_pair_swa")?
+                        let nw = tref_ptr(wbase, attn_norm)
                         let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_3(
                             ctx,
                             s.inp_qkv,
                             s.loop_msgs,
-                            tref_ptr(wbase, ll.ctrls[0].down),
-                            tref_ptr(wbase, ll.ctrls[1].down),
-                            tref_ptr(wbase, ll.ctrls[2].down),
-                            tref_ptr(wbase, ll.ctrls[0].gain),
-                            tref_ptr(wbase, ll.ctrls[1].gain),
-                            tref_ptr(wbase, ll.ctrls[2].gain),
-                            tref_ptr(wbase, ll.ctrls[0].forget),
-                            tref_ptr(wbase, ll.ctrls[1].forget),
-                            tref_ptr(wbase, ll.ctrls[2].forget),
+                            s.loop_inv_cur,
+                            s.loop_inv_msg,
+                            loop_down_ptr(e, loop_idx, 0),
+                            loop_down_ptr(e, loop_idx, 1),
+                            loop_down_ptr(e, loop_idx, 2),
+                            loop_gain_ptr(e, loop_idx, 0),
+                            loop_gain_ptr(e, loop_idx, 1),
+                            loop_gain_ptr(e, loop_idx, 2),
+                            loop_forget_ptr(e, loop_idx, 0),
+                            loop_forget_ptr(e, loop_idx, 1),
+                            loop_forget_ptr(e, loop_idx, 2),
                             s.loop_h,
                             nw, nw, nw,
                             s.x_q, s.x_k, s.x_v,
@@ -1468,6 +1767,7 @@ priv fn run_layer_gpu(
                             d_model,
                             cfg.loop_gate_rank,
                             eps,
+                            loop_is_bf16_u32(e),
                         )
                         redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_qkv")?
                     }
@@ -1476,29 +1776,23 @@ priv fn run_layer_gpu(
             }
         } else {
             if has_loop {
-                let ll = e.weights.loop_layers[loop_idx]
-                let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_pair(
-                    ctx,
-                    s.bank, n_bank, s.bank_out, tref_ptr(wbase, ll.msg_query), 4, s.loop_msgs,
-                    s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 3, s.inp_qkv, s.inp_sa, 0,
-                    d_model, eps,
-                )
-                redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_pair_full")?
                 match layer.kind {
                     .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
                         let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_3(
                             ctx,
                             s.inp_qkv,
                             s.loop_msgs,
-                            tref_ptr(wbase, ll.ctrls[0].down),
-                            tref_ptr(wbase, ll.ctrls[1].down),
-                            tref_ptr(wbase, ll.ctrls[2].down),
-                            tref_ptr(wbase, ll.ctrls[0].gain),
-                            tref_ptr(wbase, ll.ctrls[1].gain),
-                            tref_ptr(wbase, ll.ctrls[2].gain),
-                            tref_ptr(wbase, ll.ctrls[0].forget),
-                            tref_ptr(wbase, ll.ctrls[1].forget),
-                            tref_ptr(wbase, ll.ctrls[2].forget),
+                            s.loop_inv_cur,
+                            s.loop_inv_msg,
+                            loop_down_ptr(e, loop_idx, 0),
+                            loop_down_ptr(e, loop_idx, 1),
+                            loop_down_ptr(e, loop_idx, 2),
+                            loop_gain_ptr(e, loop_idx, 0),
+                            loop_gain_ptr(e, loop_idx, 1),
+                            loop_gain_ptr(e, loop_idx, 2),
+                            loop_forget_ptr(e, loop_idx, 0),
+                            loop_forget_ptr(e, loop_idx, 1),
+                            loop_forget_ptr(e, loop_idx, 2),
                             s.loop_h,
                             tref_ptr(wbase, attn_q_inp_norm),
                             tref_ptr(wbase, attn_k_inp_norm),
@@ -1508,39 +1802,19 @@ priv fn run_layer_gpu(
                             d_model,
                             cfg.loop_gate_rank,
                             eps,
+                            loop_is_bf16_u32(e),
                         )
                         redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_qkv")?
-                    }
-                    .Swa { .. } => {}
-                }
-            } else {
-                let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
-                    ctx, s.blocks, n_blocks, s.cur, tref_ptr(wbase, qref), 3, d_model, eps, s.inp_qkv, s.inp_sa, 0, 0,
-                )
-                redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_full")?
-                match layer.kind {
-                    .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
-                        let st_n3 = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_3(
-                            ctx,
-                            inp_q, inp_k, inp_v,
-                            tref_ptr(wbase, attn_q_inp_norm),
-                            tref_ptr(wbase, attn_k_inp_norm),
-                            tref_ptr(wbase, attn_v_inp_norm),
-                            d_model, eps,
-                            s.x_q, s.x_k, s.x_v,
-                        )
-                        redquill_hip_ffi.runtime.check_status(st_n3, "rmsnorm_full_3")?
                     }
                     .Swa { .. } => {}
                 }
             }
         }
     } else {
-        let st_sa = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, s.cur, s.inp_sa, d_model)
-        redquill_hip_ffi.runtime.check_status(st_sa, "copy_inp_sa")?
+        inp_sa_ptr = cur_in
         match layer.kind {
             .Swa { attn_norm } => {
-                let stq = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted(ctx, s.cur, tref_ptr(wbase, attn_norm), d_model, eps, s.x_q)
+                let stq = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted(ctx, cur_in, tref_ptr(wbase, attn_norm), d_model, eps, s.x_q)
                 redquill_hip_ffi.runtime.check_status(stq, "rmsnorm_l0")?
                 x_k_ptr = s.x_q
                 x_v_ptr = s.x_q
@@ -1548,7 +1822,7 @@ priv fn run_layer_gpu(
             .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
                 let st_n3 = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_3(
                     ctx,
-                    s.cur, s.cur, s.cur,
+                    cur_in, cur_in, cur_in,
                     tref_ptr(wbase, attn_q_inp_norm),
                     tref_ptr(wbase, attn_k_inp_norm),
                     tref_ptr(wbase, attn_v_inp_norm),
@@ -1594,37 +1868,33 @@ priv fn run_layer_gpu(
 
     let is_swa_u32: u32 = if is_swa { 1 } else { 0 }
     let kv_is_q8: u32 = if !is_swa && e.kv_type.is_q8_0() { 1 } else { 0 }
-    let st_qk = redquill_hip_ffi.runtime.HipRtRaw.launch_qk_conv_clip_vnorm_kv_store(
+    let rel_extent: u32 = if is_swa { cfg.sliding_window } else { cfg.relative_extent }
+    let st_attn = redquill_hip_ffi.runtime.HipRtRaw.launch_relbias_sink_attn_gate(
         ctx,
         s.q_cur, s.k_raw, s.v_raw, s.r_cur,
         tref_ptr(wbase, layer.k_conv), tref_ptr(wbase, layer.v_conv),
         conv.k_ptr, conv.v_ptr,
         k_dyn_ptr, v_dyn_ptr,
         tref_ptr(wbase, layer.q_clip), tref_ptr(wbase, layer.rel_clip),
-        kv.k_ptr, kv.v_ptr,
-        s.step_params, is_swa_u32, kv.capacity, kv_is_q8,
-        n_head, n_head_kv, d_h, d_rel,
-        cfg.qk_clip, cfg.relative_clip, eps,
-    )
-    redquill_hip_ffi.runtime.check_status(st_qk, "qk_conv_clip_vnorm_kv_store")?
-
-    let rel_extent: u32 = if is_swa { cfg.sliding_window } else { cfg.relative_extent }
-    let st_attn = redquill_hip_ffi.runtime.HipRtRaw.launch_relbias_sink_attn_gate(
-        ctx,
-        s.q_cur, s.r_cur, s.sinks, tref_ptr(wbase, layer.rel_bias),
+        s.sinks, tref_ptr(wbase, layer.rel_bias),
         kv.k_ptr, kv.v_ptr, s.gate_vec,
         s.step_params, s.key_pos, is_swa_u32, cfg.sliding_window, kv.capacity, kv_is_q8, rel_extent,
-        n_head, n_head_kv, d_h, d_rel, s.attn_split_m, s.attn_split_l, s.attn_split_o, s.attn_o,
+        n_head, n_head_kv, d_h, d_rel,
+        cfg.qk_clip, cfg.relative_clip, eps,
+        s.attn_split_m, s.attn_split_l, s.attn_split_o, s.router_done + 864, s.attn_o,
     )
     redquill_hip_ffi.runtime.check_status(st_attn, "relbias_sink_attn_gate")?
 
     let block_dst: u64 = if ip % cfg.attn_res_block_size == 0 {
-        let bd = s.blocks + n_blocks.to_u64() * d_bytes
+        let bd = blocks_ptr + n_blocks.to_u64() * d_bytes
         n_blocks += 1
         bd
     } else {
         0
     }
+    let ffn_mix_out: u64 = if has_loop { s.moe_mix } else { s.moe_in }
+    let ffn_norm_w: u64 = if has_loop { 0 } else { tref_ptr(wbase, layer.ffn_norm) }
+    let ffn_inv_out: u64 = if has_loop { s.loop_inv_cur + 12 } else { 0 }
     let st_wo = redquill_hip_ffi.runtime.HipRtRaw.launch_gemv_q8_0_postconv(
         ctx,
         tref_ptr(wbase, layer.wo),
@@ -1633,32 +1903,32 @@ priv fn run_layer_gpu(
         d_model,
         tref_ptr(wbase, layer.attn_post_conv),
         conv.attn_post_ptr,
-        s.inp_sa,
+        inp_sa_ptr,
         block_dst,
+        s.blocks_stride / 4,
+        block_dup_count,
         s.ffn_inp,
+        blocks_ptr,
+        n_blocks,
+        tref_ptr(wbase, layer.ffn_res_query),
+        ffn_norm_w,
+        ffn_mix_out,
+        ffn_inv_out,
+        s.router_done + 832,
+        eps,
     )
     redquill_hip_ffi.runtime.check_status(st_wo, "gemv_wo_postconv")?
 
     if has_loop {
-        let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
-            ctx, s.blocks, n_blocks, s.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, d_model, eps, s.moe_mix, 0, 0, 0,
-        )
-        redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_ffn")?
-        let ll = e.weights.loop_layers[loop_idx]
         apply_loop_ctrl(
-            ctx, wbase, s, s.moe_mix, s.loop_msgs + 3 * d_bytes, ll.ctrls[3],
+            e, s.moe_mix, s.loop_msgs + 3 * d_bytes, s.loop_inv_cur + 12, s.loop_inv_msg + 12, loop_idx, 3,
             tref_ptr(wbase, layer.ffn_norm), s.moe_in, d_model, cfg.loop_gate_rank, eps,
         )?
-    } else {
-        let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
-            ctx, s.blocks, n_blocks, s.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, d_model, eps, s.moe_in, 0, tref_ptr(wbase, layer.ffn_norm), 0,
-        )
-        redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_ffn_norm")?
     }
 
     let st_rt = redquill_hip_ffi.runtime.HipRtRaw.launch_moe_router_top8(
         ctx,
-        tref_ptr(wbase, layer.ffn_gate_inp),
+        router_w_ptr(e, ip),
         s.moe_in,
         tref_ptr(wbase, layer.exp_probs_b),
         d_model,
@@ -1669,6 +1939,7 @@ priv fn run_layer_gpu(
         s.router_done,
         s.sel_ids,
         s.sel_weights,
+        router_is_bf16_u32(e),
     )
     redquill_hip_ffi.runtime.check_status(st_rt, "moe_router_top8")?
 
@@ -1708,7 +1979,29 @@ priv fn run_layer_gpu(
         tref_ptr(wbase, layer.ffn_post_conv),
         conv.ffn_post_ptr,
         s.ffn_inp,
-        s.cur,
+        cur_out,
+        next_mix.mix_blocks,
+        next_mix.mix_n_blocks,
+        next_mix.mix_cur,
+        next_mix.mix_queries,
+        next_mix.mix_n_queries,
+        next_mix.mix_out0,
+        next_mix.mix_out1,
+        next_mix.mix_out2,
+        next_mix.mix_copy_cur_dst,
+        next_mix.mix_norm_w0,
+        next_mix.mix_norm_w1,
+        next_mix.mix_norm_w2,
+        next_mix.mix_replicate_3,
+        next_mix.mix_inv_rms_out,
+        next_mix.bank_blocks,
+        next_mix.bank_n_blocks,
+        next_mix.bank_cur,
+        next_mix.bank_queries,
+        next_mix.bank_out,
+        next_mix.bank_inv_rms_out,
+        s.router_done + 832,
+        eps,
     )
     redquill_hip_ffi.runtime.check_status(st_dn, "moe_down_accum_postconv")?
 }
@@ -1734,6 +2027,11 @@ priv fn enqueue_forward_body(
     let d_bytes = d_model.to_u64() * 4
     let eps = cfg.rms_norm_eps
     let cap_taps = tap_ring != 0
+    let n_pass_dup: u32 = if cfg.loop_count > 0 { cfg.loop_count } else { 1 }
+    let need_out_norm = !(head_mode is .None) || cap_taps
+
+    let cur_p0 = s.cur
+    let blocks_p0 = s.blocks
 
     let st_emb = redquill_hip_ffi.runtime.HipRtRaw.launch_embed_norm_q8_0(
         ctx,
@@ -1742,61 +2040,56 @@ priv fn enqueue_forward_body(
         s.step_params,
         d_model,
         eps,
-        s.cur,
+        cur_p0,
     )
     redquill_hip_ffi.runtime.check_status(st_emb, "embed_norm_q8_0")?
 
     let n_blocks: u32 = 0
+    let bs = cfg.attn_res_block_size
 
     for ip in 0..cfg.loop_start {
         if cap_taps && ip == 5 {
-            let st_t0 = redquill_hip_ffi.runtime.HipRtRaw.launch_store_tap_single(ctx, s.cur, tap_ring, s.step_params, 0, tap_ring_cap, d_model)
+            let st_t0 = redquill_hip_ffi.runtime.HipRtRaw.launch_store_tap_single(ctx, cur_p0, tap_ring, s.step_params, 0, tap_ring_cap, d_model)
             redquill_hip_ffi.runtime.check_status(st_t0, "store_tap_0")?
         }
-        run_layer_gpu(e, ip, ip, mut n_blocks, false, 0, 0)?
+        let next_n_blocks = if ip % bs == 0 { n_blocks + 1 } else { n_blocks }
+        let is_last_pre = ip + 1 == cfg.loop_start
+        let cur_out = if is_last_pre { s.prelude } else { cur_p0 }
+        let next_mix = plan_next_layer_mix(
+            e, ip + 1, blocks_p0, next_n_blocks, cur_out, false, 0, 0, 0, 0,
+        )
+        run_layer_gpu(e, ip, ip, cur_p0, cur_out, blocks_p0, n_pass_dup, mut n_blocks, false, 0, next_mix)?
     }
 
-    let st_pc = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, s.cur, s.prelude, d_model)
-    redquill_hip_ffi.runtime.check_status(st_pc, "copy_prelude_cur")?
-    if n_blocks > 0 {
-        let st_pb = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, s.blocks, s.prelude_blocks, n_blocks * d_model)
-        redquill_hip_ffi.runtime.check_status(st_pb, "copy_prelude_blocks")?
-    }
     let n_prelude_blocks = n_blocks
     let core_len = cfg.loop_end - cfg.loop_start
+    let last_pass_idx = if cfg.loop_count > 0 { cfg.loop_count - 1 } else { 0 }
 
     for pass in 0..cfg.loop_count {
+        let blocks_p = s.blocks + pass.to_u64() * s.blocks_stride
+        let cur_p = s.cur + pass.to_u64() * s.cur_stride
+        let bank_ptr: u64 = 0
+        let bank_cur_ptr: u64 = 0
         let n_bank: u32 = 0
         if pass > 0 {
+            let prev_blocks = s.blocks + (pass - 1).to_u64() * s.blocks_stride
             let start_idx = n_prelude_blocks + 1
             if n_blocks > start_idx {
                 n_bank = n_blocks - start_idx
-                let st_bk = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(
-                    ctx,
-                    s.blocks + start_idx.to_u64() * d_bytes,
-                    s.bank,
-                    n_bank * d_model,
-                )
-                redquill_hip_ffi.runtime.check_status(st_bk, "copy_bank")?
+                bank_ptr = prev_blocks + start_idx.to_u64() * d_bytes
             }
-            let st_bo = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, s.cur, s.bank_out, d_model)
-            redquill_hip_ffi.runtime.check_status(st_bo, "copy_bank_out")?
-            let st_rc = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, s.prelude, s.cur, d_model)
-            redquill_hip_ffi.runtime.check_status(st_rc, "restore_prelude_cur")?
-            if n_prelude_blocks > 0 {
-                let st_rb = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, s.prelude_blocks, s.blocks, n_prelude_blocks * d_model)
-                redquill_hip_ffi.runtime.check_status(st_rb, "restore_prelude_blocks")?
-            }
+            bank_cur_ptr = s.cur + (pass - 1).to_u64() * s.cur_stride
             n_blocks = n_prelude_blocks
         }
 
         for ip in cfg.loop_start..cfg.loop_end {
+            let cur_in = if ip == cfg.loop_start { s.prelude } else { cur_p }
             if cap_taps && pass == 1 && ip == 11 {
-                let st_t1 = redquill_hip_ffi.runtime.HipRtRaw.launch_store_tap_single(ctx, s.cur, tap_ring, s.step_params, 1, tap_ring_cap, d_model)
+                let st_t1 = redquill_hip_ffi.runtime.HipRtRaw.launch_store_tap_single(ctx, cur_in, tap_ring, s.step_params, 1, tap_ring_cap, d_model)
                 redquill_hip_ffi.runtime.check_status(st_t1, "store_tap_1")?
             }
             if cap_taps && pass == 2 && ip == 17 {
-                let st_t2 = redquill_hip_ffi.runtime.HipRtRaw.launch_store_tap_single(ctx, s.cur, tap_ring, s.step_params, 2, tap_ring_cap, d_model)
+                let st_t2 = redquill_hip_ffi.runtime.HipRtRaw.launch_store_tap_single(ctx, cur_in, tap_ring, s.step_params, 2, tap_ring_cap, d_model)
                 redquill_hip_ffi.runtime.check_status(st_t2, "store_tap_2")?
             }
             let slot = if pass == 0 {
@@ -1804,27 +2097,56 @@ priv fn enqueue_forward_body(
             } else {
                 cfg.block_count + (pass - 1) * core_len + (ip - cfg.loop_start)
             }
+            let next_n_blocks = if ip % bs == 0 { n_blocks + 1 } else { n_blocks }
+            let next_mix = if ip + 1 < cfg.loop_end {
+                let nl_loop = pass > 0
+                let nl_idx = if nl_loop { (ip + 1 - cfg.loop_start).to_u64() } else { 0 }
+                plan_next_layer_mix(
+                    e, ip + 1, blocks_p, next_n_blocks, cur_p, nl_loop, nl_idx, bank_ptr, n_bank, bank_cur_ptr,
+                )
+            } else if pass + 1 < cfg.loop_count {
+                let next_blocks_p = s.blocks + (pass + 1).to_u64() * s.blocks_stride
+                let next_start_idx = n_prelude_blocks + 1
+                let next_n_bank: u32 = if next_n_blocks > next_start_idx { next_n_blocks - next_start_idx } else { 0 }
+                let next_bank_ptr: u64 = if next_n_bank > 0 { blocks_p + next_start_idx.to_u64() * d_bytes } else { 0 }
+                plan_next_layer_mix(
+                    e, cfg.loop_start, next_blocks_p, n_prelude_blocks, s.prelude, true, 0, next_bank_ptr, next_n_bank, cur_p,
+                )
+            } else if cfg.loop_end < cfg.block_count {
+                plan_next_layer_mix(
+                    e, cfg.loop_end, blocks_p, next_n_blocks, cur_p, false, 0, 0, 0, 0,
+                )
+            } else if need_out_norm {
+                plan_output_norm_mix(e, blocks_p, next_n_blocks, cur_p)
+            } else {
+                empty_next_mix()
+            }
             if pass == 0 {
-                run_layer_gpu(e, slot, ip, mut n_blocks, false, 0, 0)?
+                run_layer_gpu(e, slot, ip, cur_in, cur_p, blocks_p, 1, mut n_blocks, false, 0, next_mix)?
             } else {
                 let lidx = (ip - cfg.loop_start).to_u64()
-                run_layer_gpu(e, slot, ip, mut n_blocks, true, lidx, n_bank)?
+                run_layer_gpu(e, slot, ip, cur_in, cur_p, blocks_p, 1, mut n_blocks, true, lidx, next_mix)?
             }
         }
     }
 
+    let coda_blocks = s.blocks + last_pass_idx.to_u64() * s.blocks_stride
+    let coda_cur = s.cur + last_pass_idx.to_u64() * s.cur_stride
     for ip in cfg.loop_end..cfg.block_count {
-        run_layer_gpu(e, ip, ip, mut n_blocks, false, 0, 0)?
+        let next_n_blocks = if ip % bs == 0 { n_blocks + 1 } else { n_blocks }
+        let next_mix = if ip + 1 < cfg.block_count {
+            plan_next_layer_mix(e, ip + 1, coda_blocks, next_n_blocks, coda_cur, false, 0, 0, 0, 0)
+        } else if need_out_norm {
+            plan_output_norm_mix(e, coda_blocks, next_n_blocks, coda_cur)
+        } else {
+            empty_next_mix()
+        }
+        run_layer_gpu(e, ip, ip, coda_cur, coda_cur, coda_blocks, 1, mut n_blocks, false, 0, next_mix)?
     }
 
-    if head_mode is .None && !cap_taps {
+    if !need_out_norm {
         return
     }
-
-    let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix(
-        ctx, s.blocks, n_blocks, s.cur, tref_ptr(wbase, e.weights.output_res_query), 1, d_model, eps, s.out_normed, 0, tref_ptr(wbase, e.weights.output_norm), 0,
-    )
-    redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_output_norm")?
 
     if cap_taps {
         let st_t3 = redquill_hip_ffi.runtime.HipRtRaw.launch_store_tap_single(ctx, s.out_normed, tap_ring, s.step_params, 3, tap_ring_cap, d_model)
@@ -1842,32 +2164,22 @@ priv fn enqueue_forward_body(
                 cfg.vocab_size_unpadded,
                 s.argmax_vals,
                 s.argmax_ids,
+                s.router_done + 896,
                 s.argmax_out,
             )
             redquill_hip_ffi.runtime.check_status(st_out, "gemv_output_argmax")?
         }
         .FullLogits => {
-            let st_out = redquill_hip_ffi.runtime.HipRtRaw.launch_gemv(
+            let st_out = redquill_hip_ffi.runtime.HipRtRaw.launch_gemv_q8_0_softcap_logits(
                 ctx,
-                e.weights.output.dtype.ggml_id(),
                 tref_ptr(wbase, e.weights.output),
                 s.out_normed,
                 d_model,
                 cfg.vocab_size_unpadded,
-                s.logits,
-            )
-            redquill_hip_ffi.runtime.check_status(st_out, "gemv_output")?
-
-            let st_sc = redquill_hip_ffi.runtime.HipRtRaw.launch_softcap_argmax(
-                ctx,
-                s.logits,
-                cfg.vocab_size_unpadded,
                 cfg.final_logit_softcapping,
-                s.argmax_vals,
-                s.argmax_ids,
-                s.argmax_out,
+                s.logits,
             )
-            redquill_hip_ffi.runtime.check_status(st_sc, "softcap_argmax")?
+            redquill_hip_ffi.runtime.check_status(st_out, "gemv_output_softcap")?
         }
     }
 }
@@ -1921,7 +2233,7 @@ priv fn enqueue_forward(
         }
     }
 
-    let full_tau = redquill_core.ops.full_layer_tau(pos, cfg.log_scale_floor, cfg.log_scale_alpha)
+    let full_tau = redquill_core.ops.full_layer_tau(full_idx, cfg.log_scale_floor, cfg.log_scale_alpha)
     let st_sp = redquill_hip_ffi.runtime.HipRtRaw.launch_set_step_params(e.ctx, e.scratch.step_params, e.scratch.key_pos, token_id, pos, full_idx, full_tau, tap_slot)
     redquill_hip_ffi.runtime.check_status(st_sp, "set_step_params")?
 
@@ -2016,10 +2328,7 @@ pub fn HipEngine.step_logits(
     enqueue_forward(mut e, token_id, .FullLogits)?
     let st_l = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_f32(e.ctx, e.scratch.logits, mut logits_out)
     redquill_hip_ffi.runtime.check_status(st_l, "memcpy_d2h_logits")?
-    let out_id: u32 = 0
-    let st_id = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_u32(e.ctx, e.scratch.argmax_out, mut out_id)
-    redquill_hip_ffi.runtime.check_status(st_id, "memcpy_d2h_argmax")?
-    out_id
+    redquill_core.sampler.greedy_argmax(logits_out)
 }
 
 pub fn HipEngine.sync(e: HipEngine) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
@@ -2031,7 +2340,7 @@ pub fn HipEngine.sync_quiet(e: HipEngine) needs { redquill_hip_ffi.runtime.HipRt
     let _ = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(e.ctx)
 }
 
-const PREFILL_MAX_BATCH: u32 = 512
+const PREFILL_MAX_BATCH: u32 = 1024
 
 priv fn ensure_prefill_arena(mut e: HipEngine) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     if e.prefill is .Some(_) {
@@ -2086,7 +2395,7 @@ priv fn ensure_prefill_arena(mut e: HipEngine) needs { redquill_hip_ffi.runtime.
     let o_tile_start = bump(mut off, max_tiles * 4)
     let o_tile_len = bump(mut off, max_tiles * 4)
     let o_n_tiles = bump(mut off, 16 + 16384 + 32768)
-    let o_moe_hidden = bump(mut off, total_assign * d_ff * 4)
+    let o_moe_hidden = bump(mut off, total_assign * d_ff * 2)
     let o_down_slots = bump(mut off, total_assign * d_model * 4)
     let o_blocks = bump(mut off, max_blocks * mb * d_model * 2)
     let o_prelude = bump(mut off, mb * d_model * 4)
@@ -2217,26 +2526,26 @@ priv fn run_layer_batch(
                             ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, qref), 1, m_tokens, d_model, eps, inp_q, pa.inp_sa, 0, 1, 0,
                         )
                         redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_batch_swa_rep3")?
-                        let ll = e.weights.loop_layers[loop_idx]
                         let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_batch(
                             ctx,
                             pa.inp_qkv,
                             pa.loop_msgs,
-                            tref_ptr(wbase, ll.ctrls[0].down),
-                            tref_ptr(wbase, ll.ctrls[1].down),
-                            tref_ptr(wbase, ll.ctrls[2].down),
-                            tref_ptr(wbase, ll.ctrls[0].gain),
-                            tref_ptr(wbase, ll.ctrls[1].gain),
-                            tref_ptr(wbase, ll.ctrls[2].gain),
-                            tref_ptr(wbase, ll.ctrls[0].forget),
-                            tref_ptr(wbase, ll.ctrls[1].forget),
-                            tref_ptr(wbase, ll.ctrls[2].forget),
+                            loop_down_ptr(e, loop_idx, 0),
+                            loop_down_ptr(e, loop_idx, 1),
+                            loop_down_ptr(e, loop_idx, 2),
+                            loop_gain_ptr(e, loop_idx, 0),
+                            loop_gain_ptr(e, loop_idx, 1),
+                            loop_gain_ptr(e, loop_idx, 2),
+                            loop_forget_ptr(e, loop_idx, 0),
+                            loop_forget_ptr(e, loop_idx, 1),
+                            loop_forget_ptr(e, loop_idx, 2),
                             pa.loop_h,
                             3,
                             m_tokens,
                             d_model,
                             cfg.loop_gate_rank,
                             eps,
+                            loop_is_bf16_u32(e),
                         )
                         redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_batch_qkv")?
                         let st_n3 = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_batch(
@@ -2253,26 +2562,26 @@ priv fn run_layer_batch(
             )
             redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_batch_full")?
             if has_loop {
-                let ll = e.weights.loop_layers[loop_idx]
                 let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_batch(
                     ctx,
                     pa.inp_qkv,
                     pa.loop_msgs,
-                    tref_ptr(wbase, ll.ctrls[0].down),
-                    tref_ptr(wbase, ll.ctrls[1].down),
-                    tref_ptr(wbase, ll.ctrls[2].down),
-                    tref_ptr(wbase, ll.ctrls[0].gain),
-                    tref_ptr(wbase, ll.ctrls[1].gain),
-                    tref_ptr(wbase, ll.ctrls[2].gain),
-                    tref_ptr(wbase, ll.ctrls[0].forget),
-                    tref_ptr(wbase, ll.ctrls[1].forget),
-                    tref_ptr(wbase, ll.ctrls[2].forget),
+                    loop_down_ptr(e, loop_idx, 0),
+                    loop_down_ptr(e, loop_idx, 1),
+                    loop_down_ptr(e, loop_idx, 2),
+                    loop_gain_ptr(e, loop_idx, 0),
+                    loop_gain_ptr(e, loop_idx, 1),
+                    loop_gain_ptr(e, loop_idx, 2),
+                    loop_forget_ptr(e, loop_idx, 0),
+                    loop_forget_ptr(e, loop_idx, 1),
+                    loop_forget_ptr(e, loop_idx, 2),
                     pa.loop_h,
                     3,
                     m_tokens,
                     d_model,
                     cfg.loop_gate_rank,
                     eps,
+                    loop_is_bf16_u32(e),
                 )
                 redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_batch_qkv")?
             }
@@ -2487,10 +2796,9 @@ priv fn run_layer_batch(
             ctx, pa.blocks, n_blocks, pa.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, m_tokens, d_model, eps, pa.moe_mix, 0, 0, 0, 0,
         )
         redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_batch_ffn")?
-        let ll = e.weights.loop_layers[loop_idx]
-        let wd3 = tref_ptr(wbase, ll.ctrls[3].down)
-        let wg3 = tref_ptr(wbase, ll.ctrls[3].gain)
-        let wf3 = tref_ptr(wbase, ll.ctrls[3].forget)
+        let wd3 = loop_down_ptr(e, loop_idx, 3)
+        let wg3 = loop_gain_ptr(e, loop_idx, 3)
+        let wf3 = loop_forget_ptr(e, loop_idx, 3)
         let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_batch(
             ctx,
             pa.moe_mix,
@@ -2504,6 +2812,7 @@ priv fn run_layer_batch(
             d_model,
             cfg.loop_gate_rank,
             eps,
+            loop_is_bf16_u32(e),
         )
         redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_batch_ffn")?
         let fnw = tref_ptr(wbase, layer.ffn_norm)
@@ -2526,7 +2835,7 @@ priv fn run_layer_batch(
         ctx,
         layer.ffn_gate_up_exps.dtype.ggml_id(),
         layer.ffn_down_exps.dtype.ggml_id(),
-        tref_ptr(wbase, layer.ffn_gate_inp),
+        router_w_ptr(e, ip),
         tref_ptr(wbase, layer.exp_probs_b),
         tref_ptr(wbase, layer.ffn_gate_up_exps),
         opt_tref_ptr(wbase, layer.ffn_gate_up_scale),
@@ -2562,6 +2871,7 @@ priv fn run_layer_batch(
         cfg.expert_weights_scale,
         cfg.situ_beta,
         cfg.situ_linear_beta,
+        router_is_bf16_u32(e),
     )
     redquill_hip_ffi.runtime.check_status(st_moe, "moe_batch")?
 }
@@ -2573,6 +2883,7 @@ priv enum BatchHeadMode {
     LastLogits
     AllArgmax
     AllLogits
+    AllNormedToWoRaw
 }
 
 pub enum PromptChunk {
@@ -2727,6 +3038,13 @@ priv fn enqueue_cur_batch_body(
     if head_mode is .None && !need_all_out {
         return
     }
+    if head_mode is .AllNormedToWoRaw {
+        let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
+            ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps, pa.wo_raw, 0, tref_ptr(wbase, e.weights.output_norm), 0, 2,
+        )
+        redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_batch_output_norm_woraw")?
+        return
+    }
 
     let tap3_ptr = taps_buf + 3 * tap_plane_bytes
     let last_normed_ptr = if need_all_out {
@@ -2751,6 +3069,7 @@ priv fn enqueue_cur_batch_body(
 
     match head_mode {
         .None => {}
+        .AllNormedToWoRaw => {}
         .LastArgmax => {
             let st_out = redquill_hip_ffi.runtime.HipRtRaw.launch_gemv_q8_0_argmax(
                 ctx,
@@ -2760,32 +3079,22 @@ priv fn enqueue_cur_batch_body(
                 cfg.vocab_size_unpadded,
                 s.argmax_vals,
                 s.argmax_ids,
+                s.router_done + 896,
                 s.argmax_out,
             )
             redquill_hip_ffi.runtime.check_status(st_out, "gemv_output_argmax")?
         }
         .LastLogits => {
-            let st_out = redquill_hip_ffi.runtime.HipRtRaw.launch_gemv(
+            let st_out = redquill_hip_ffi.runtime.HipRtRaw.launch_gemv_q8_0_softcap_logits(
                 ctx,
-                e.weights.output.dtype.ggml_id(),
                 tref_ptr(wbase, e.weights.output),
                 last_normed_ptr,
                 d_model,
                 cfg.vocab_size_unpadded,
-                s.logits,
-            )
-            redquill_hip_ffi.runtime.check_status(st_out, "gemv_output")?
-
-            let st_sc = redquill_hip_ffi.runtime.HipRtRaw.launch_softcap_argmax(
-                ctx,
-                s.logits,
-                cfg.vocab_size_unpadded,
                 cfg.final_logit_softcapping,
-                s.argmax_vals,
-                s.argmax_ids,
-                s.argmax_out,
+                s.logits,
             )
-            redquill_hip_ffi.runtime.check_status(st_sc, "softcap_argmax")?
+            redquill_hip_ffi.runtime.check_status(st_out, "gemv_output_softcap")?
         }
         .AllArgmax => {
             let st_out = redquill_hip_ffi.runtime.HipRtRaw.launch_gemm_q8_0_argmax_mb(
@@ -2986,7 +3295,7 @@ priv fn enqueue_batch_chunk_impl(
     if m_u64 == 0 {
         return
     }
-    if m_u64 == 1 && !(head_mode is .AllArgmax) && !(head_mode is .AllLogits) {
+    if m_u64 == 1 && !(head_mode is .AllArgmax) && !(head_mode is .AllLogits) && !(head_mode is .AllNormedToWoRaw) {
         let hm: HeadMode = match head_mode {
             .None => .None
             .LastArgmax => .ArgmaxOnly
@@ -3181,10 +3490,7 @@ pub fn HipEngine.prefill_chunks_logits(
     prefill_chunks_impl(mut e, chunks, .LastLogits)?
     let st_l = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_f32(e.ctx, e.scratch.logits, mut logits_out)
     redquill_hip_ffi.runtime.check_status(st_l, "memcpy_d2h_logits")?
-    let out_id: u32 = 0
-    let st_id = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_u32(e.ctx, e.scratch.argmax_out, mut out_id)
-    redquill_hip_ffi.runtime.check_status(st_id, "memcpy_d2h_argmax")?
-    out_id
+    redquill_core.sampler.greedy_argmax(logits_out)
 }
 
 pub fn HipEngine.prefill_batch(
@@ -3239,10 +3545,92 @@ pub fn HipEngine.prefill_batch_logits(
     }
     let st_l = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_f32(e.ctx, e.scratch.logits, mut logits_out)
     redquill_hip_ffi.runtime.check_status(st_l, "memcpy_d2h_logits")?
-    let out_id: u32 = 0
-    let st_id = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_u32(e.ctx, e.scratch.argmax_out, mut out_id)
-    redquill_hip_ffi.runtime.check_status(st_id, "memcpy_d2h_argmax")?
-    out_id
+    redquill_core.sampler.greedy_argmax(logits_out)
+}
+
+pub fn HipEngine.eval_nll(
+    mut e: HipEngine,
+    token_ids: [u32],
+) -> f64 needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    if token_ids.len() < 2 {
+        return 0.0
+    }
+    e.reset()?
+    ensure_prefill_arena(mut e)?
+    let .Some(pa) = e.prefill else { return 0.0 }
+    let cfg = e.config
+    let ctx = e.ctx
+    let wbase = e.weights_map.dev_base
+    let d_model = cfg.embedding_length
+    let n_vocab = cfg.vocab_size_unpadded
+    let strip_max: u64 = 6
+    let logits_dev = redquill_hip_ffi.runtime.alloc_dev(strip_max * n_vocab.to_u64() * 4, "nll_logits")?
+    let targets_dev = redquill_hip_ffi.runtime.alloc_dev(strip_max * 4, "nll_targets") catch {
+        err => {
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(logits_dev)
+            fail err
+        }
+    }
+    let out_nll_dev = redquill_hip_ffi.runtime.alloc_dev(strip_max * 4, "nll_out") catch {
+        err => {
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(targets_dev)
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(logits_dev)
+            fail err
+        }
+    }
+
+    let n_eval = token_ids.len() - 1
+    let max_b = PREFILL_MAX_BATCH.to_u64()
+    let nll_host: Vec<f32> = Vec.filled(strip_max, 0.0)
+    let total_nll: f64 = 0.0
+    let run_res: Result<(), redquill_hip_ffi.runtime.HipError> = try {
+        let off: u64 = 0
+        while off < n_eval {
+            let end = if off + max_b < n_eval { off + max_b } else { n_eval }
+            let chunk_m = end - off
+            enqueue_batch_chunk_impl(mut e, token_ids[off..end], .AllNormedToWoRaw, false, false, false)?
+            let i: u64 = 0
+            while i < chunk_m {
+                let sm = if i + strip_max < chunk_m { strip_max } else { chunk_m - i }
+                let sm_u32 = sm.to_u32()
+                let st_t = redquill_hip_ffi.runtime.HipRtRaw.memcpy_h2d_u32(ctx, targets_dev, token_ids[off + i + 1..off + i + 1 + sm])
+                redquill_hip_ffi.runtime.check_status(st_t, "nll_targets_h2d")?
+                let x_ptr = pa.wo_raw + i * d_model.to_u64() * 4
+                let st_lm = redquill_hip_ffi.runtime.HipRtRaw.launch_gemm_q8_0_mb_f32(
+                    ctx,
+                    tref_ptr(wbase, e.weights.output),
+                    x_ptr,
+                    sm_u32,
+                    d_model,
+                    n_vocab,
+                    cfg.final_logit_softcapping,
+                    logits_dev,
+                )
+                redquill_hip_ffi.runtime.check_status(st_lm, "nll_lm_head")?
+                let st_nll = redquill_hip_ffi.runtime.HipRtRaw.launch_nll_from_logits_batch(
+                    ctx,
+                    logits_dev,
+                    targets_dev,
+                    sm_u32,
+                    n_vocab,
+                    out_nll_dev,
+                )
+                redquill_hip_ffi.runtime.check_status(st_nll, "nll_from_logits_batch")?
+                let st_d2h = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_f32(ctx, out_nll_dev, mut nll_host.slice_mut(0, sm))
+                redquill_hip_ffi.runtime.check_status(st_d2h, "nll_d2h")?
+                for k in 0..sm {
+                    total_nll += nll_host[k].to_f64()
+                }
+                i += sm
+            }
+            off = end
+        }
+    }
+    let _ = redquill_hip_ffi.runtime.HipRtRaw.free(out_nll_dev)
+    let _ = redquill_hip_ffi.runtime.HipRtRaw.free(targets_dev)
+    let _ = redquill_hip_ffi.runtime.HipRtRaw.free(logits_dev)
+    run_res?
+    total_nll
 }
 
 pub fn HipEngine.rewind_last_speculative(

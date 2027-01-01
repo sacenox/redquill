@@ -257,10 +257,21 @@ pub extern service HipRtRaw {
         d_model: u32,
         eps: f32,
     ) -> i32 = "rq_hip_launch_attn_res_mix_pair"
+    fn launch_f32_to_bf16_vec(ctx_handle: u64, src: u64, dst: u64, n: u32) -> i32 = "rq_hip_launch_f32_to_bf16_vec"
+    fn launch_nll_from_logits_batch(
+        ctx_handle: u64,
+        logits: u64,
+        targets: u64,
+        m: u32,
+        vocab: u32,
+        out_nll: u64,
+    ) -> i32 = "rq_hip_launch_nll_from_logits_batch"
     fn launch_loop_ctrl_1(
         ctx_handle: u64,
         cur: u64,
         msg: u64,
+        inv_cur: u64,
+        inv_msg: u64,
         wd: u64,
         wg: u64,
         wf: u64,
@@ -271,11 +282,14 @@ pub extern service HipRtRaw {
         d_model: u32,
         gate_rank: u32,
         eps: f32,
+        is_bf16: u32,
     ) -> i32 = "rq_hip_launch_loop_ctrl_1"
     fn launch_loop_ctrl_3(
         ctx_handle: u64,
         cur3: u64,
         msg3: u64,
+        inv_cur: u64,
+        inv_msg: u64,
         wd0: u64,
         wd1: u64,
         wd2: u64,
@@ -296,6 +310,7 @@ pub extern service HipRtRaw {
         d_model: u32,
         gate_rank: u32,
         eps: f32,
+        is_bf16: u32,
     ) -> i32 = "rq_hip_launch_loop_ctrl_3"
     fn launch_gemv(
         ctx_handle: u64,
@@ -314,8 +329,18 @@ pub extern service HipRtRaw {
         n_out: u32,
         block_vals: u64,
         block_ids: u64,
+        done_cnt: u64,
         out_id: u64,
     ) -> i32 = "rq_hip_launch_gemv_q8_0_argmax"
+    fn launch_gemv_q8_0_softcap_logits(
+        ctx_handle: u64,
+        w: u64,
+        x: u64,
+        n_in: u32,
+        n_out: u32,
+        cap: f32,
+        out: u64,
+    ) -> i32 = "rq_hip_launch_gemv_q8_0_softcap_logits"
     fn launch_gemv_q8_0_postconv(
         ctx_handle: u64,
         w: u64,
@@ -326,7 +351,17 @@ pub extern service HipRtRaw {
         conv_state: u64,
         inp_sa: u64,
         block_dst: u64,
+        block_dup_stride_floats: u64,
+        block_dup_count: u32,
         out: u64,
+        mix_blocks: u64,
+        mix_n_blocks: u32,
+        mix_query: u64,
+        mix_post_norm_w: u64,
+        mix_out: u64,
+        mix_inv_rms_out: u64,
+        mix_sync: u64,
+        eps: f32,
     ) -> i32 = "rq_hip_launch_gemv_q8_0_postconv"
     fn launch_gemv_q8_0_qkvgr_bf16(
         ctx_handle: u64,
@@ -387,7 +422,17 @@ pub extern service HipRtRaw {
     fn launch_relbias_sink_attn_gate(
         ctx_handle: u64,
         q_cur: u64,
+        k_raw: u64,
+        v_raw: u64,
         r_cur: u64,
+        k_conv_w: u64,
+        v_conv_w: u64,
+        k_conv_state: u64,
+        v_conv_state: u64,
+        k_dyn: u64,
+        v_dyn: u64,
+        q_clip: u64,
+        rel_clip: u64,
         sinks: u64,
         rel_bias: u64,
         k_cache: u64,
@@ -404,9 +449,13 @@ pub extern service HipRtRaw {
         n_head_kv: u32,
         head_dim: u32,
         d_rel: u32,
+        qk_clip_thr: f32,
+        rel_clip_thr: f32,
+        eps: f32,
         split_m: u64,
         split_l: u64,
         split_o: u64,
+        attn_sync: u64,
         attn_o: u64,
     ) -> i32 = "rq_hip_launch_relbias_sink_attn_gate"
     fn launch_moe_router_top8(
@@ -422,6 +471,7 @@ pub extern service HipRtRaw {
         done_cnt: u64,
         sel_ids: u64,
         sel_weights: u64,
+        router_is_bf16: u32,
     ) -> i32 = "rq_hip_launch_moe_router_top8"
     fn launch_moe_gate_up_situ(
         ctx_handle: u64,
@@ -454,6 +504,28 @@ pub extern service HipRtRaw {
         conv_state: u64,
         residual: u64,
         out: u64,
+        mix_blocks: u64,
+        mix_n_blocks: u32,
+        mix_cur: u64,
+        mix_queries: u64,
+        mix_n_queries: u32,
+        mix_out0: u64,
+        mix_out1: u64,
+        mix_out2: u64,
+        mix_copy_cur_dst: u64,
+        mix_norm_w0: u64,
+        mix_norm_w1: u64,
+        mix_norm_w2: u64,
+        mix_replicate_3: u32,
+        mix_inv_rms_out: u64,
+        bank_blocks: u64,
+        bank_n_blocks: u32,
+        bank_cur: u64,
+        bank_queries: u64,
+        bank_out: u64,
+        bank_inv_rms_out: u64,
+        mix_sync: u64,
+        eps: f32,
     ) -> i32 = "rq_hip_launch_moe_down_accum"
     fn launch_softcap_argmax(
         ctx_handle: u64,
@@ -525,6 +597,7 @@ pub extern service HipRtRaw {
         d_model: u32,
         gate_rank: u32,
         eps: f32,
+        is_bf16: u32,
     ) -> i32 = "rq_hip_launch_loop_ctrl_batch"
     fn launch_gemm_q8_0_qkvgr_batch(
         ctx_handle: u64,
@@ -674,6 +747,7 @@ pub extern service HipRtRaw {
         route_scale: f32,
         beta: f32,
         lb: f32,
+        router_is_bf16: u32,
     ) -> i32 = "rq_hip_launch_moe_batch"
     fn launch_gemm_q8_0_qkvgr_bf16_mb(
         ctx_handle: u64,
