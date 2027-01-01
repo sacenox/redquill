@@ -131,6 +131,7 @@ typedef struct {
     rq_hip_function_t fn_qk_conv_clip_vnorm_kv_store;
     rq_hip_function_t fn_relbias_sink_attn_gate;
     rq_hip_function_t fn_relbias_sink_attn_gate_q8_0;
+    rq_hip_function_t fn_relbias_sink_attn_combine;
     rq_hip_function_t fn_moe_router_top8_f32;
     rq_hip_function_t fn_moe_gate_up_situ_nvfp4;
     rq_hip_function_t fn_moe_down_accum_nvfp4;
@@ -164,25 +165,35 @@ typedef struct {
     rq_hip_function_t fn_moe_reduce_postconv_batch_snap;
     rq_hip_function_t fn_rmsnorm_weighted_mb_f32;
     rq_hip_function_t fn_attn_res_mix_mb_f32;
+    rq_hip_function_t fn_f32_to_f16_vec;
     rq_hip_function_t fn_moe_router_mb_f32;
+    rq_hip_function_t fn_moe_router_mb_f32_m[5];
     rq_hip_function_t fn_gemm_q8_0_qkvgr_bf16_mb;
+    rq_hip_function_t fn_gemm_q8_0_qkvgr_bf16_mb_m[5];
     rq_hip_function_t fn_gemm_q8_0_postconv_mb;
+    rq_hip_function_t fn_gemm_q8_0_postconv_mb_m[5];
     rq_hip_function_t fn_loop_ctrl_down_mb;
+    rq_hip_function_t fn_loop_ctrl_down_mb_m[5];
     rq_hip_function_t fn_loop_ctrl_apply_mb;
+    rq_hip_function_t fn_loop_ctrl_apply_mb_m[5];
     rq_hip_function_t fn_relbias_sink_attn_gate_mb;
     rq_hip_function_t fn_relbias_sink_attn_gate_mb_q8_0;
+    rq_hip_function_t fn_relbias_sink_attn_mb_combine;
     rq_hip_function_t fn_moe_gate_up_situ_mb_nvfp4;
     rq_hip_function_t fn_moe_down_mb_nvfp4;
     rq_hip_function_t fn_moe_gate_up_situ_mb_q8_0;
     rq_hip_function_t fn_moe_down_mb_q8_0;
     rq_hip_function_t fn_gemm_q8_0_mb_f32;
+    rq_hip_function_t fn_gemm_q8_0_mb_f32_m[5];
     rq_hip_function_t fn_gemm_q8_0_argmax_mb_stage1;
+    rq_hip_function_t fn_gemm_q8_0_argmax_mb_stage1_m[5];
     rq_hip_function_t fn_argmax_mb_stage2;
     rq_hip_function_t fn_quantize_bf16_to_q8_0;
     rq_hip_function_t fn_dspark_ctx_mix_norm;
     rq_hip_function_t fn_dspark_qk_norm_rope_kv_store;
     rq_hip_function_t fn_dspark_embed_block;
     rq_hip_function_t fn_dspark_block_attn;
+    rq_hip_function_t fn_dspark_block_attn_combine;
     rq_hip_function_t fn_dspark_add_residual_rmsnorm;
     rq_hip_function_t fn_dspark_swiglu_mul;
     rq_hip_function_t fn_dspark_markov_rnn_step;
@@ -191,6 +202,17 @@ typedef struct {
     rq_hip_function_t fn_dspark_markov_bias_logits_q8_0;
     rq_hip_function_t fn_dspark_top64_stage1;
     rq_hip_function_t fn_dspark_top64_sample_stage2;
+    rq_hip_function_t fn_set_verify_params;
+    rq_hip_function_t fn_set_draft_params;
+    rq_hip_function_t fn_dspark_qkv_mb_q8_0_m[5];
+    rq_hip_function_t fn_dspark_ffn_gate_up_swiglu_mb_q8_0_m[5];
+    rq_hip_function_t fn_quantize_q8_0_to_nvfp4;
+    rq_hip_function_t fn_quantize_bf16_to_nvfp4;
+    rq_hip_function_t fn_gemm_nvfp4_mb_f32_m[6];
+    rq_hip_function_t fn_dspark_qkv_mb_nvfp4_m[5];
+    rq_hip_function_t fn_dspark_ffn_gate_up_swiglu_mb_nvfp4_m[5];
+    rq_hip_function_t fn_dspark_markov_bias_argmax_nvfp4_stage1;
+    rq_hip_function_t fn_dspark_markov_bias_logits_nvfp4;
     rq_hip_module_t vision_module;
     rq_hip_function_t fn_vision_patch_conv2d_pos_cls;
     rq_hip_function_t fn_vision_layernorm;
@@ -380,6 +402,7 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "qk_conv_clip_vnorm_kv_store", &ctx->fn_qk_conv_clip_vnorm_kv_store, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "relbias_sink_attn_gate", &ctx->fn_relbias_sink_attn_gate, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "relbias_sink_attn_gate_q8_0", &ctx->fn_relbias_sink_attn_gate_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "relbias_sink_attn_combine", &ctx->fn_relbias_sink_attn_combine, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_router_top8_f32", &ctx->fn_moe_router_top8_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_gate_up_situ_nvfp4", &ctx->fn_moe_gate_up_situ_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_down_accum_nvfp4", &ctx->fn_moe_down_accum_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -413,25 +436,63 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "moe_reduce_postconv_batch_snap", &ctx->fn_moe_reduce_postconv_batch_snap, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "rmsnorm_weighted_mb_f32", &ctx->fn_rmsnorm_weighted_mb_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "attn_res_mix_mb_f32", &ctx->fn_attn_res_mix_mb_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "f32_to_f16_vec", &ctx->fn_f32_to_f16_vec, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_router_mb_f32", &ctx->fn_moe_router_mb_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "moe_router_mb_f32_m2", &ctx->fn_moe_router_mb_f32_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "moe_router_mb_f32_m3", &ctx->fn_moe_router_mb_f32_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "moe_router_mb_f32_m4", &ctx->fn_moe_router_mb_f32_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "moe_router_mb_f32_m5", &ctx->fn_moe_router_mb_f32_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "moe_router_mb_f32_m6", &ctx->fn_moe_router_mb_f32_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "gemm_q8_0_qkvgr_bf16_mb", &ctx->fn_gemm_q8_0_qkvgr_bf16_mb, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_qkvgr_bf16_mb_m2", &ctx->fn_gemm_q8_0_qkvgr_bf16_mb_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_qkvgr_bf16_mb_m3", &ctx->fn_gemm_q8_0_qkvgr_bf16_mb_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_qkvgr_bf16_mb_m4", &ctx->fn_gemm_q8_0_qkvgr_bf16_mb_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_qkvgr_bf16_mb_m5", &ctx->fn_gemm_q8_0_qkvgr_bf16_mb_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_qkvgr_bf16_mb_m6", &ctx->fn_gemm_q8_0_qkvgr_bf16_mb_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "gemm_q8_0_postconv_mb", &ctx->fn_gemm_q8_0_postconv_mb, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_postconv_mb_m2", &ctx->fn_gemm_q8_0_postconv_mb_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_postconv_mb_m3", &ctx->fn_gemm_q8_0_postconv_mb_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_postconv_mb_m4", &ctx->fn_gemm_q8_0_postconv_mb_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_postconv_mb_m5", &ctx->fn_gemm_q8_0_postconv_mb_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_postconv_mb_m6", &ctx->fn_gemm_q8_0_postconv_mb_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "loop_ctrl_down_mb", &ctx->fn_loop_ctrl_down_mb, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_down_mb_m2", &ctx->fn_loop_ctrl_down_mb_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_down_mb_m3", &ctx->fn_loop_ctrl_down_mb_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_down_mb_m4", &ctx->fn_loop_ctrl_down_mb_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_down_mb_m5", &ctx->fn_loop_ctrl_down_mb_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_down_mb_m6", &ctx->fn_loop_ctrl_down_mb_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "loop_ctrl_apply_mb", &ctx->fn_loop_ctrl_apply_mb, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_apply_mb_m2", &ctx->fn_loop_ctrl_apply_mb_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_apply_mb_m3", &ctx->fn_loop_ctrl_apply_mb_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_apply_mb_m4", &ctx->fn_loop_ctrl_apply_mb_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_apply_mb_m5", &ctx->fn_loop_ctrl_apply_mb_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "loop_ctrl_apply_mb_m6", &ctx->fn_loop_ctrl_apply_mb_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "relbias_sink_attn_gate_mb", &ctx->fn_relbias_sink_attn_gate_mb, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "relbias_sink_attn_gate_mb_q8_0", &ctx->fn_relbias_sink_attn_gate_mb_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "relbias_sink_attn_mb_combine", &ctx->fn_relbias_sink_attn_mb_combine, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_gate_up_situ_mb_nvfp4", &ctx->fn_moe_gate_up_situ_mb_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_down_mb_nvfp4", &ctx->fn_moe_down_mb_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_gate_up_situ_mb_q8_0", &ctx->fn_moe_gate_up_situ_mb_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "moe_down_mb_q8_0", &ctx->fn_moe_down_mb_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "gemm_q8_0_mb_f32", &ctx->fn_gemm_q8_0_mb_f32, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_mb_f32_m2", &ctx->fn_gemm_q8_0_mb_f32_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_mb_f32_m3", &ctx->fn_gemm_q8_0_mb_f32_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_mb_f32_m4", &ctx->fn_gemm_q8_0_mb_f32_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_mb_f32_m5", &ctx->fn_gemm_q8_0_mb_f32_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_mb_f32_m6", &ctx->fn_gemm_q8_0_mb_f32_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "gemm_q8_0_argmax_mb_stage1", &ctx->fn_gemm_q8_0_argmax_mb_stage1, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_argmax_mb_stage1_m2", &ctx->fn_gemm_q8_0_argmax_mb_stage1_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_argmax_mb_stage1_m3", &ctx->fn_gemm_q8_0_argmax_mb_stage1_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_argmax_mb_stage1_m4", &ctx->fn_gemm_q8_0_argmax_mb_stage1_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_argmax_mb_stage1_m5", &ctx->fn_gemm_q8_0_argmax_mb_stage1_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_q8_0_argmax_mb_stage1_m6", &ctx->fn_gemm_q8_0_argmax_mb_stage1_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "argmax_mb_stage2", &ctx->fn_argmax_mb_stage2, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "quantize_bf16_to_q8_0", &ctx->fn_quantize_bf16_to_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_ctx_mix_norm", &ctx->fn_dspark_ctx_mix_norm, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_qk_norm_rope_kv_store", &ctx->fn_dspark_qk_norm_rope_kv_store, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_embed_block", &ctx->fn_dspark_embed_block, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_block_attn", &ctx->fn_dspark_block_attn, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_block_attn_combine", &ctx->fn_dspark_block_attn_combine, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_add_residual_rmsnorm", &ctx->fn_dspark_add_residual_rmsnorm, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_swiglu_mul", &ctx->fn_dspark_swiglu_mul, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_markov_rnn_step", &ctx->fn_dspark_markov_rnn_step, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
@@ -439,7 +500,39 @@ int32_t rq_hip_ctx_create(
         rq_load_fn(ctx->module, "dspark_argmax_stage2_store", &ctx->fn_dspark_argmax_stage2_store, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_markov_bias_logits_q8_0", &ctx->fn_dspark_markov_bias_logits_q8_0, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
         rq_load_fn(ctx->module, "dspark_top64_stage1", &ctx->fn_dspark_top64_stage1, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
-        rq_load_fn(ctx->module, "dspark_top64_sample_stage2", &ctx->fn_dspark_top64_sample_stage2, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK
+        rq_load_fn(ctx->module, "dspark_top64_sample_stage2", &ctx->fn_dspark_top64_sample_stage2, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "set_verify_params", &ctx->fn_set_verify_params, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "set_draft_params", &ctx->fn_set_draft_params, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_q8_0_m2", &ctx->fn_dspark_qkv_mb_q8_0_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_q8_0_m3", &ctx->fn_dspark_qkv_mb_q8_0_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_q8_0_m4", &ctx->fn_dspark_qkv_mb_q8_0_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_q8_0_m5", &ctx->fn_dspark_qkv_mb_q8_0_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_q8_0_m6", &ctx->fn_dspark_qkv_mb_q8_0_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_q8_0_m2", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_q8_0_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_q8_0_m3", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_q8_0_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_q8_0_m4", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_q8_0_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_q8_0_m5", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_q8_0_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_q8_0_m6", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_q8_0_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "quantize_q8_0_to_nvfp4", &ctx->fn_quantize_q8_0_to_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "quantize_bf16_to_nvfp4", &ctx->fn_quantize_bf16_to_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_nvfp4_mb_f32_m1", &ctx->fn_gemm_nvfp4_mb_f32_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_nvfp4_mb_f32_m2", &ctx->fn_gemm_nvfp4_mb_f32_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_nvfp4_mb_f32_m3", &ctx->fn_gemm_nvfp4_mb_f32_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_nvfp4_mb_f32_m4", &ctx->fn_gemm_nvfp4_mb_f32_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_nvfp4_mb_f32_m5", &ctx->fn_gemm_nvfp4_mb_f32_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "gemm_nvfp4_mb_f32_m6", &ctx->fn_gemm_nvfp4_mb_f32_m[5], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_nvfp4_m2", &ctx->fn_dspark_qkv_mb_nvfp4_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_nvfp4_m3", &ctx->fn_dspark_qkv_mb_nvfp4_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_nvfp4_m4", &ctx->fn_dspark_qkv_mb_nvfp4_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_nvfp4_m5", &ctx->fn_dspark_qkv_mb_nvfp4_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_qkv_mb_nvfp4_m6", &ctx->fn_dspark_qkv_mb_nvfp4_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_nvfp4_m2", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_nvfp4_m[0], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_nvfp4_m3", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_nvfp4_m[1], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_nvfp4_m4", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_nvfp4_m[2], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_nvfp4_m5", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_nvfp4_m[3], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_ffn_gate_up_swiglu_mb_nvfp4_m6", &ctx->fn_dspark_ffn_gate_up_swiglu_mb_nvfp4_m[4], out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_markov_bias_argmax_nvfp4_stage1", &ctx->fn_dspark_markov_bias_argmax_nvfp4_stage1, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK ||
+        rq_load_fn(ctx->module, "dspark_markov_bias_logits_nvfp4", &ctx->fn_dspark_markov_bias_logits_nvfp4, out_status, err_buf, err_cap, out_err_len) != RQ_RT_OK
     ) {
         g_api.module_unload(ctx->module);
         g_api.stream_destroy(ctx->stream);
@@ -778,6 +871,54 @@ int32_t rq_hip_launch_set_step_params(
     void *p_kp = (void *)(uintptr_t)key_pos_ptr;
     void *args[] = { &p_params, &p_kp, &token_id, &pos, &full_idx, &full_tau, &tap_slot };
     return g_api.module_launch(ctx->fn_set_step_params, 1u, 1u, 1u, 1u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_set_verify_params(
+    uint64_t ctx_handle,
+    uint64_t verify_params,
+    uint64_t token_ids_dst,
+    uint64_t key_pos,
+    uint32_t pos0,
+    uint32_t full_pos0,
+    uint32_t m_tokens,
+    uint32_t t0,
+    uint32_t t1,
+    uint32_t t2,
+    uint32_t t3,
+    uint32_t t4,
+    uint32_t t5
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_vp = (void *)(uintptr_t)verify_params;
+    void *p_ti = (void *)(uintptr_t)token_ids_dst;
+    void *p_kp = (void *)(uintptr_t)key_pos;
+    void *args[] = { &p_vp, &p_ti, &p_kp, &pos0, &full_pos0, &m_tokens, &t0, &t1, &t2, &t3, &t4, &t5 };
+    return g_api.module_launch(ctx->fn_set_verify_params, 1u, 1u, 1u, 32u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_set_draft_params(
+    uint64_t ctx_handle,
+    uint64_t draft_params,
+    uint64_t prev_tok_dev,
+    uint64_t markov_state,
+    uint32_t rank,
+    uint32_t anchor_id,
+    uint32_t pos0,
+    uint32_t full_pos0,
+    uint32_t f_rnn_slot,
+    uint32_t inv_temp_bits,
+    uint32_t u0,
+    uint32_t u1,
+    uint32_t u2,
+    uint32_t u3,
+    uint32_t u4
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_dp = (void *)(uintptr_t)draft_params;
+    void *p_pt = (void *)(uintptr_t)prev_tok_dev;
+    void *p_ms = (void *)(uintptr_t)markov_state;
+    void *args[] = { &p_dp, &p_pt, &p_ms, &rank, &anchor_id, &pos0, &full_pos0, &f_rnn_slot, &inv_temp_bits, &u0, &u1, &u2, &u3, &u4 };
+    return g_api.module_launch(ctx->fn_set_draft_params, 1u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_set_key_pos_batch(
@@ -1293,6 +1434,9 @@ int32_t rq_hip_launch_relbias_sink_attn_gate(
     uint32_t n_head_kv,
     uint32_t head_dim,
     uint32_t d_rel,
+    uint64_t split_m,
+    uint64_t split_l,
+    uint64_t split_o,
     uint64_t attn_o
 ) {
     rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
@@ -1305,15 +1449,27 @@ int32_t rq_hip_launch_relbias_sink_attn_gate(
     void *p_g = (void *)(uintptr_t)gate_vec;
     void *p_sp = (void *)(uintptr_t)step_params;
     void *p_kp = (void *)(uintptr_t)key_pos;
+    void *p_sm = (void *)(uintptr_t)split_m;
+    void *p_sl = (void *)(uintptr_t)split_l;
+    void *p_so = (void *)(uintptr_t)split_o;
     void *p_o = (void *)(uintptr_t)attn_o;
     void *args[] = {
         &p_q, &p_r, &p_s, &p_rb, &p_kc, &p_vc, &p_g,
         &p_sp, &p_kp, &is_swa, &sliding_window, &swa_cap, &rel_extent,
-        &n_head, &n_head_kv, &head_dim, &d_rel, &p_o
+        &n_head, &n_head_kv, &head_dim, &d_rel, &p_sm, &p_sl, &p_so, &p_o
     };
     uint32_t gx = (n_head == 3u * n_head_kv) ? n_head_kv : n_head;
+    uint32_t max_splits = (is_swa != 0u) ? 2u : 8u;
     rq_hip_function_t fn = (kv_is_q8 != 0u) ? ctx->fn_relbias_sink_attn_gate_q8_0 : ctx->fn_relbias_sink_attn_gate;
-    return g_api.module_launch(fn, gx, 1u, 1u, 512u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    int32_t st = g_api.module_launch(fn, gx, max_splits, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    if (st != 0) {
+        return st;
+    }
+    void *cargs[] = {
+        &p_s, &p_g, &p_sp, &is_swa, &sliding_window, &max_splits, &n_head, &head_dim,
+        &p_sm, &p_sl, &p_so, &p_o
+    };
+    return g_api.module_launch(ctx->fn_relbias_sink_attn_combine, n_head, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, cargs, NULL);
 }
 
 int32_t rq_hip_launch_moe_router_top8(
@@ -1554,13 +1710,15 @@ int32_t rq_hip_launch_loop_ctrl_batch(
     if (m_tokens <= 8u) {
         void *args1[] = { &p_wd0, &p_wd1, &p_wd2, &p_cur, &p_msg, &m_tokens, &gate_rank, &d_model, &eps, &p_h };
         uint32_t gx1 = (gate_rank + 1u) / 2u;
-        int32_t st = g_api.module_launch(ctx->fn_loop_ctrl_down_mb, gx1, n_ctrls, 1u, 64u, 1u, 1u, 0u, ctx->stream, args1, NULL);
+        rq_hip_function_t fn1 = (m_tokens >= 2u && m_tokens <= 6u) ? ctx->fn_loop_ctrl_down_mb_m[m_tokens - 2u] : ctx->fn_loop_ctrl_down_mb;
+        int32_t st = g_api.module_launch(fn1, gx1, n_ctrls, 1u, 64u, 1u, 1u, 0u, ctx->stream, args1, NULL);
         if (st != 0) {
             return st;
         }
         void *args2[] = { &p_cur, &p_msg, &p_wg0, &p_wg1, &p_wg2, &p_wf0, &p_wf1, &p_wf2, &p_h, &m_tokens, &gate_rank, &d_model };
         uint32_t gx2 = (d_model + 7u) / 8u;
-        return g_api.module_launch(ctx->fn_loop_ctrl_apply_mb, gx2, n_ctrls, 1u, 128u, 1u, 1u, 0u, ctx->stream, args2, NULL);
+        rq_hip_function_t fn2 = (m_tokens >= 2u && m_tokens <= 6u) ? ctx->fn_loop_ctrl_apply_mb_m[m_tokens - 2u] : ctx->fn_loop_ctrl_apply_mb;
+        return g_api.module_launch(fn2, gx2, n_ctrls, 1u, 128u, 1u, 1u, 0u, ctx->stream, args2, NULL);
     }
     void *args1[] = { &p_wd0, &p_wd1, &p_wd2, &p_cur, &p_msg, &m_tokens, &gate_rank, &d_model, &eps, &p_h };
     uint32_t gx1 = (m_tokens + 63u) / 64u;
@@ -1702,6 +1860,7 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store_batch(
     uint64_t rel_clip,
     uint64_t k_cache,
     uint64_t v_cache,
+    uint64_t verify_params,
     uint32_t pos0,
     uint32_t full_pos0,
     uint32_t m_tokens,
@@ -1733,10 +1892,11 @@ int32_t rq_hip_launch_qk_conv_clip_vnorm_kv_store_batch(
     void *p_rc = (void *)(uintptr_t)rel_clip;
     void *p_kc = (void *)(uintptr_t)k_cache;
     void *p_vc = (void *)(uintptr_t)v_cache;
+    void *p_vp = (void *)(uintptr_t)verify_params;
     void *args[] = {
         &p_q, &p_kr, &p_vr, &p_r,
         &p_kcw, &p_vcw, &p_kcs, &p_vcs, &p_kd, &p_vd,
-        &p_qc, &p_rc, &p_kc, &p_vc,
+        &p_qc, &p_rc, &p_kc, &p_vc, &p_vp,
         &pos0, &full_pos0, &m_tokens, &is_swa, &swa_cap, &kv_is_q8,
         &n_head, &n_head_kv, &head_dim, &d_rel,
         &qk_clip_thr, &rel_clip_thr, &eps, &log_scale_floor, &log_scale_alpha
@@ -1768,6 +1928,7 @@ int32_t rq_hip_launch_relbias_sink_attn_gate_batch(
     uint64_t v_cache,
     uint64_t gate_vec,
     uint64_t key_pos,
+    uint64_t verify_params,
     uint32_t pos0,
     uint32_t full_pos0,
     uint32_t m_tokens,
@@ -1780,6 +1941,9 @@ int32_t rq_hip_launch_relbias_sink_attn_gate_batch(
     uint32_t n_head_kv,
     uint32_t head_dim,
     uint32_t d_rel,
+    uint64_t split_m,
+    uint64_t split_l,
+    uint64_t split_o,
     uint64_t attn_o
 ) {
     rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
@@ -1791,17 +1955,36 @@ int32_t rq_hip_launch_relbias_sink_attn_gate_batch(
     void *p_vc = (void *)(uintptr_t)v_cache;
     void *p_g = (void *)(uintptr_t)gate_vec;
     void *p_kp = (void *)(uintptr_t)key_pos;
+    void *p_vp = (void *)(uintptr_t)verify_params;
+    void *p_sm = (void *)(uintptr_t)split_m;
+    void *p_sl = (void *)(uintptr_t)split_l;
+    void *p_so = (void *)(uintptr_t)split_o;
     void *p_o = (void *)(uintptr_t)attn_o;
+    if (m_tokens <= 8u) {
+        void *sargs[] = {
+            &p_q, &p_r, &p_s, &p_rb, &p_kc, &p_vc, &p_g, &p_kp, &p_vp,
+            &pos0, &full_pos0, &m_tokens, &is_swa, &sliding_window, &swa_cap, &rel_extent,
+            &n_head, &n_head_kv, &head_dim, &d_rel, &p_sm, &p_sl, &p_so, &p_o
+        };
+        uint32_t g_cnt = n_head / n_head_kv;
+        uint32_t gz = (g_cnt * m_tokens + 15u) / 16u;
+        uint32_t max_splits = (is_swa != 0u) ? 2u : 8u;
+        rq_hip_function_t fn = (kv_is_q8 != 0u) ? ctx->fn_relbias_sink_attn_gate_mb_q8_0 : ctx->fn_relbias_sink_attn_gate_mb;
+        int32_t st = g_api.module_launch(fn, n_head_kv, max_splits, gz, 128u, 1u, 1u, 0u, ctx->stream, sargs, NULL);
+        if (st != 0) {
+            return st;
+        }
+        void *cargs[] = {
+            &p_s, &p_g, &p_vp, &pos0, &full_pos0, &m_tokens, &is_swa, &sliding_window, &max_splits,
+            &n_head, &head_dim, &p_sm, &p_sl, &p_so, &p_o
+        };
+        return g_api.module_launch(ctx->fn_relbias_sink_attn_mb_combine, n_head, m_tokens, 1u, 128u, 1u, 1u, 0u, ctx->stream, cargs, NULL);
+    }
     void *args[] = {
         &p_q, &p_r, &p_s, &p_rb, &p_kc, &p_vc, &p_g, &p_kp,
         &pos0, &full_pos0, &m_tokens, &is_swa, &sliding_window, &swa_cap, &rel_extent,
         &n_head, &n_head_kv, &head_dim, &d_rel, &p_o
     };
-    if (m_tokens <= 8u) {
-        uint32_t gx = (n_head == 3u * n_head_kv) ? n_head_kv : n_head;
-        rq_hip_function_t fn = (kv_is_q8 != 0u) ? ctx->fn_relbias_sink_attn_gate_mb_q8_0 : ctx->fn_relbias_sink_attn_gate_mb;
-        return g_api.module_launch(fn, gx, m_tokens, 1u, 512u, 1u, 1u, 0u, ctx->stream, args, NULL);
-    }
     uint32_t gy = (m_tokens + 63u) / 64u;
     rq_hip_function_t fn = (kv_is_q8 != 0u) ? ctx->fn_relbias_sink_attn_gate_batch_q8_0 : ctx->fn_relbias_sink_attn_gate_batch;
     return g_api.module_launch(fn, n_head, gy, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
@@ -1854,6 +2037,7 @@ int32_t rq_hip_launch_moe_batch(
     uint64_t dn_weights,
     uint64_t dn_scales,
     uint64_t moe_in,
+    uint64_t moe_in_f16,
     uint64_t router_logits,
     uint64_t sel_ids,
     uint64_t sel_weights,
@@ -1891,7 +2075,8 @@ int32_t rq_hip_launch_moe_batch(
     int32_t st;
     if (m_tokens <= 8u) {
         uint32_t gx_rt = (n_exp + 3u) / 4u;
-        st = g_api.module_launch(ctx->fn_moe_router_mb_f32, gx_rt, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args_rt, NULL);
+        rq_hip_function_t fn_rt = (m_tokens >= 2u && m_tokens <= 6u) ? ctx->fn_moe_router_mb_f32_m[m_tokens - 2u] : ctx->fn_moe_router_mb_f32;
+        st = g_api.module_launch(fn_rt, gx_rt, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args_rt, NULL);
     } else {
         uint32_t gx_rt = (m_tokens + 31u) / 32u;
         uint32_t gy_rt = (n_exp + 31u) / 32u;
@@ -1942,11 +2127,20 @@ int32_t rq_hip_launch_moe_batch(
     void *p_gus = (void *)(uintptr_t)gu_scales;
     void *p_hid = (void *)(uintptr_t)moe_hidden;
     if (m_tokens <= 8u) {
-        void *args_gu_mb[] = { &p_guw, &p_gus, &p_in, &p_st, &p_te, &p_ts, &p_tl, &p_nt, &d_model, &d_ff, &gu_stride, &beta, &lb, &p_hid };
         uint32_t gy_gu = (d_ff + 63u) / 64u;
         if (gu_dtype_id == RQ_DTYPE_NVFP4) {
+            void *p_in16 = (void *)(uintptr_t)moe_in_f16;
+            uint32_t n_conv = m_tokens * d_model;
+            void *args_c[] = { &p_in, &p_in16, &n_conv };
+            uint32_t gx_c = ((n_conv >> 2) + 255u) / 256u;
+            st = g_api.module_launch(ctx->fn_f32_to_f16_vec, gx_c, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args_c, NULL);
+            if (st != 0) {
+                return st;
+            }
+            void *args_gu_mb[] = { &p_guw, &p_gus, &p_in16, &p_st, &p_te, &p_ts, &p_tl, &p_nt, &d_model, &d_ff, &gu_stride, &beta, &lb, &p_hid };
             st = g_api.module_launch(ctx->fn_moe_gate_up_situ_mb_nvfp4, max_tiles, gy_gu, 1u, 128u, 1u, 1u, 0u, ctx->stream, args_gu_mb, NULL);
         } else if (gu_dtype_id == RQ_DTYPE_Q8_0) {
+            void *args_gu_mb[] = { &p_guw, &p_gus, &p_in, &p_st, &p_te, &p_ts, &p_tl, &p_nt, &d_model, &d_ff, &gu_stride, &beta, &lb, &p_hid };
             st = g_api.module_launch(ctx->fn_moe_gate_up_situ_mb_q8_0, max_tiles, gy_gu, 1u, 128u, 1u, 1u, 0u, ctx->stream, args_gu_mb, NULL);
         } else {
             return 1;
@@ -2063,7 +2257,8 @@ int32_t rq_hip_launch_gemm_q8_0_qkvgr_bf16_mb(
         &m_tokens, &n_in, &q_dim, &kv_dim, &rel_dim, &n_head, &dyn_len,
         &p_oq, &p_ok, &p_ov, &p_og, &p_or, &p_os, &p_okd, &p_ovd
     };
-    return g_api.module_launch(ctx->fn_gemm_q8_0_qkvgr_bf16_mb, 64u, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    rq_hip_function_t fn = (m_tokens >= 2u && m_tokens <= 6u) ? ctx->fn_gemm_q8_0_qkvgr_bf16_mb_m[m_tokens - 2u] : ctx->fn_gemm_q8_0_qkvgr_bf16_mb;
+    return g_api.module_launch(fn, 64u, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_gemm_q8_0_postconv_mb(
@@ -2091,7 +2286,8 @@ int32_t rq_hip_launch_gemm_q8_0_postconv_mb(
     void *p_bd = (void *)(uintptr_t)block_dst;
     void *p_o = (void *)(uintptr_t)out;
     void *args[] = { &p_w, &p_x, &m_tokens, &n_in, &n_out, &p_cw, &p_cs, &p_sn, &snap_stride_floats, &p_sa, &p_bd, &p_o };
-    return g_api.module_launch(ctx->fn_gemm_q8_0_postconv_mb, 72u, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    rq_hip_function_t fn = (m_tokens >= 2u && m_tokens <= 6u) ? ctx->fn_gemm_q8_0_postconv_mb_m[m_tokens - 2u] : ctx->fn_gemm_q8_0_postconv_mb;
+    return g_api.module_launch(fn, 72u, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_gemm_q8_0_mb_f32(
@@ -2109,11 +2305,13 @@ int32_t rq_hip_launch_gemm_q8_0_mb_f32(
     void *p_x = (void *)(uintptr_t)x;
     void *p_o = (void *)(uintptr_t)out;
     void *args[] = { &p_w, &p_x, &m_tokens, &n_in, &n_out, &softcap, &p_o };
-    uint32_t gx = (n_out + 3u) / 4u;
+    rq_hip_function_t fn = (m_tokens >= 2u && m_tokens <= 6u) ? ctx->fn_gemm_q8_0_mb_f32_m[m_tokens - 2u] : ctx->fn_gemm_q8_0_mb_f32;
+    uint32_t rows_per_blk = (m_tokens >= 2u && m_tokens <= 6u) ? 8u : 4u;
+    uint32_t gx = (n_out + rows_per_blk - 1u) / rows_per_blk;
     if (gx > 128u) {
         gx = 128u;
     }
-    return g_api.module_launch(ctx->fn_gemm_q8_0_mb_f32, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    return g_api.module_launch(fn, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
 int32_t rq_hip_launch_gemm_q8_0_argmax_mb(
@@ -2135,7 +2333,8 @@ int32_t rq_hip_launch_gemm_q8_0_argmax_mb(
     void *p_bi = (void *)(uintptr_t)block_ids;
     void *p_out = (void *)(uintptr_t)out_ids;
     void *args1[] = { &p_w, &p_x, &m_tokens, &n_in, &n_out, &p_bv, &p_bi };
-    int32_t st = g_api.module_launch(ctx->fn_gemm_q8_0_argmax_mb_stage1, n_blocks, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args1, NULL);
+    rq_hip_function_t fn1 = (m_tokens >= 2u && m_tokens <= 6u) ? ctx->fn_gemm_q8_0_argmax_mb_stage1_m[m_tokens - 2u] : ctx->fn_gemm_q8_0_argmax_mb_stage1;
+    int32_t st = g_api.module_launch(fn1, n_blocks, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args1, NULL);
     if (st != 0) {
         return st;
     }
@@ -2197,6 +2396,7 @@ int32_t rq_hip_launch_dspark_qk_norm_rope_kv_store(
     uint64_t k_norm_w,
     uint64_t k_cache,
     uint64_t v_cache,
+    uint64_t draft_params,
     uint32_t pos0,
     uint32_t full_pos0,
     uint32_t m_tokens,
@@ -2217,8 +2417,9 @@ int32_t rq_hip_launch_dspark_qk_norm_rope_kv_store(
     void *p_kn = (void *)(uintptr_t)k_norm_w;
     void *p_kc = (void *)(uintptr_t)k_cache;
     void *p_vc = (void *)(uintptr_t)v_cache;
+    void *p_dp = (void *)(uintptr_t)draft_params;
     void *args[] = {
-        &p_q, &p_k, &p_v, &p_qn, &p_kn, &p_kc, &p_vc,
+        &p_q, &p_k, &p_v, &p_qn, &p_kn, &p_kc, &p_vc, &p_dp,
         &pos0, &full_pos0, &m_tokens, &is_swa, &swa_cap, &n_head, &n_head_kv, &head_dim,
         &eps, &freq_base, &store_to_kv
     };
@@ -2231,6 +2432,7 @@ int32_t rq_hip_launch_dspark_embed_block(
     uint64_t target_embd_q8,
     uint64_t tok_norm_w,
     uint64_t mask_embd,
+    uint64_t draft_params,
     uint32_t anchor_id,
     uint32_t m_blk,
     uint32_t d_model,
@@ -2241,8 +2443,9 @@ int32_t rq_hip_launch_dspark_embed_block(
     void *p_te = (void *)(uintptr_t)target_embd_q8;
     void *p_tn = (void *)(uintptr_t)tok_norm_w;
     void *p_me = (void *)(uintptr_t)mask_embd;
+    void *p_dp = (void *)(uintptr_t)draft_params;
     void *p_o = (void *)(uintptr_t)out;
-    void *args[] = { &p_te, &p_tn, &p_me, &anchor_id, &m_blk, &d_model, &eps, &p_o };
+    void *args[] = { &p_te, &p_tn, &p_me, &p_dp, &anchor_id, &m_blk, &d_model, &eps, &p_o };
     return g_api.module_launch(ctx->fn_dspark_embed_block, m_blk, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
@@ -2253,6 +2456,7 @@ int32_t rq_hip_launch_dspark_block_attn(
     uint64_t v_blk,
     uint64_t k_cache,
     uint64_t v_cache,
+    uint64_t draft_params,
     uint32_t pos0,
     uint32_t full_pos0,
     uint32_t m_blk,
@@ -2262,6 +2466,9 @@ int32_t rq_hip_launch_dspark_block_attn(
     uint32_t n_head,
     uint32_t n_head_kv,
     uint32_t head_dim,
+    uint64_t split_m,
+    uint64_t split_l,
+    uint64_t split_o,
     uint64_t attn_o
 ) {
     rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
@@ -2270,14 +2477,28 @@ int32_t rq_hip_launch_dspark_block_attn(
     void *p_v = (void *)(uintptr_t)v_blk;
     void *p_kc = (void *)(uintptr_t)k_cache;
     void *p_vc = (void *)(uintptr_t)v_cache;
+    void *p_dp = (void *)(uintptr_t)draft_params;
+    void *p_sm = (void *)(uintptr_t)split_m;
+    void *p_sl = (void *)(uintptr_t)split_l;
+    void *p_so = (void *)(uintptr_t)split_o;
     void *p_o = (void *)(uintptr_t)attn_o;
-    void *args[] = {
-        &p_q, &p_k, &p_v, &p_kc, &p_vc,
+    void *sargs[] = {
+        &p_q, &p_k, &p_v, &p_kc, &p_vc, &p_dp,
         &pos0, &full_pos0, &m_blk, &is_swa, &sliding_window, &swa_cap,
-        &n_head, &n_head_kv, &head_dim, &p_o
+        &n_head, &n_head_kv, &head_dim, &p_sm, &p_sl, &p_so, &p_o
     };
-    uint32_t gx = (n_head == 3u * n_head_kv) ? n_head_kv : n_head;
-    return g_api.module_launch(ctx->fn_dspark_block_attn, gx, m_blk, 1u, 512u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    uint32_t g_cnt = n_head / n_head_kv;
+    uint32_t gz = (g_cnt * m_blk + 15u) / 16u;
+    uint32_t max_splits = (is_swa != 0u) ? 2u : 8u;
+    int32_t st = g_api.module_launch(ctx->fn_dspark_block_attn, n_head_kv, max_splits, gz, 128u, 1u, 1u, 0u, ctx->stream, sargs, NULL);
+    if (st != 0) {
+        return st;
+    }
+    void *cargs[] = {
+        &p_dp, &pos0, &full_pos0, &m_blk, &is_swa, &sliding_window, &max_splits,
+        &n_head, &head_dim, &p_sm, &p_sl, &p_so, &p_o
+    };
+    return g_api.module_launch(ctx->fn_dspark_block_attn_combine, n_head, m_blk, 1u, 128u, 1u, 1u, 0u, ctx->stream, cargs, NULL);
 }
 
 int32_t rq_hip_launch_dspark_add_residual_rmsnorm(
@@ -2315,6 +2536,73 @@ int32_t rq_hip_launch_dspark_swiglu_mul(
     return g_api.module_launch(ctx->fn_dspark_swiglu_mul, gx, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
 
+int32_t rq_hip_launch_dspark_qkv_mb_q8_0(
+    uint64_t ctx_handle,
+    uint64_t wq,
+    uint64_t wk,
+    uint64_t wv,
+    uint64_t x,
+    uint32_t m_tokens,
+    uint32_t n_in,
+    uint32_t q_dim,
+    uint32_t kv_dim,
+    uint64_t out_q,
+    uint64_t out_k,
+    uint64_t out_v
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    if (m_tokens >= 2u && m_tokens <= 6u) {
+        void *p_wq = (void *)(uintptr_t)wq;
+        void *p_wk = (void *)(uintptr_t)wk;
+        void *p_wv = (void *)(uintptr_t)wv;
+        void *p_x = (void *)(uintptr_t)x;
+        void *p_oq = (void *)(uintptr_t)out_q;
+        void *p_ok = (void *)(uintptr_t)out_k;
+        void *p_ov = (void *)(uintptr_t)out_v;
+        void *args[] = { &p_wq, &p_wk, &p_wv, &p_x, &m_tokens, &n_in, &q_dim, &kv_dim, &p_oq, &p_ok, &p_ov };
+        uint32_t total = q_dim + 2u * kv_dim;
+        uint32_t div = (m_tokens <= 4u) ? 8u : 4u;
+        uint32_t gx = (total + div - 1u) / div;
+        if (gx > 256u) { gx = 256u; }
+        return g_api.module_launch(ctx->fn_dspark_qkv_mb_q8_0_m[m_tokens - 2u], gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    }
+    int32_t st = rq_hip_launch_gemm_q8_0_mb_f32(ctx_handle, wq, x, m_tokens, n_in, q_dim, 0.0f, out_q);
+    if (st != 0) { return st; }
+    st = rq_hip_launch_gemm_q8_0_mb_f32(ctx_handle, wk, x, m_tokens, n_in, kv_dim, 0.0f, out_k);
+    if (st != 0) { return st; }
+    return rq_hip_launch_gemm_q8_0_mb_f32(ctx_handle, wv, x, m_tokens, n_in, kv_dim, 0.0f, out_v);
+}
+
+int32_t rq_hip_launch_dspark_ffn_gate_up_swiglu_mb_q8_0(
+    uint64_t ctx_handle,
+    uint64_t w_gate,
+    uint64_t w_up,
+    uint64_t x,
+    uint32_t m_tokens,
+    uint32_t n_in,
+    uint32_t d_ff,
+    uint64_t out_act,
+    uint64_t tmp_gate,
+    uint64_t tmp_up
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    if (m_tokens >= 2u && m_tokens <= 6u) {
+        void *p_wg = (void *)(uintptr_t)w_gate;
+        void *p_wu = (void *)(uintptr_t)w_up;
+        void *p_x = (void *)(uintptr_t)x;
+        void *p_oa = (void *)(uintptr_t)out_act;
+        void *args[] = { &p_wg, &p_wu, &p_x, &m_tokens, &n_in, &d_ff, &p_oa };
+        uint32_t gx = (d_ff + 3u) / 4u;
+        if (gx > 256u) { gx = 256u; }
+        return g_api.module_launch(ctx->fn_dspark_ffn_gate_up_swiglu_mb_q8_0_m[m_tokens - 2u], gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+    }
+    int32_t st = rq_hip_launch_gemm_q8_0_mb_f32(ctx_handle, w_gate, x, m_tokens, n_in, d_ff, 0.0f, tmp_gate);
+    if (st != 0) { return st; }
+    st = rq_hip_launch_gemm_q8_0_mb_f32(ctx_handle, w_up, x, m_tokens, n_in, d_ff, 0.0f, tmp_up);
+    if (st != 0) { return st; }
+    return rq_hip_launch_dspark_swiglu_mul(ctx_handle, tmp_gate, tmp_up, m_tokens * d_ff, out_act);
+}
+
 int32_t rq_hip_launch_dspark_markov_rnn_step(
     uint64_t ctx_handle,
     uint64_t markov_w1_bf16,
@@ -2322,6 +2610,7 @@ int32_t rq_hip_launch_dspark_markov_rnn_step(
     uint64_t joint_b,
     uint64_t hidden_i,
     uint64_t f_rnn,
+    uint64_t draft_params,
     uint64_t prev_tok_ptr,
     uint64_t state_in,
     uint64_t state_out,
@@ -2335,11 +2624,12 @@ int32_t rq_hip_launch_dspark_markov_rnn_step(
     void *p_jb = (void *)(uintptr_t)joint_b;
     void *p_hi = (void *)(uintptr_t)hidden_i;
     void *p_fr = (void *)(uintptr_t)f_rnn;
+    void *p_dp = (void *)(uintptr_t)draft_params;
     void *p_pt = (void *)(uintptr_t)prev_tok_ptr;
     void *p_si = (void *)(uintptr_t)state_in;
     void *p_so = (void *)(uintptr_t)state_out;
     void *p_mo = (void *)(uintptr_t)markov_out;
-    void *args[] = { &p_w1, &p_jw, &p_jb, &p_hi, &p_fr, &p_pt, &p_si, &p_so, &p_mo, &d_model, &rank };
+    void *args[] = { &p_w1, &p_jw, &p_jb, &p_hi, &p_fr, &p_dp, &p_pt, &p_si, &p_so, &p_mo, &d_model, &rank };
     uint32_t gx = (rank + 3u) / 4u;
     return g_api.module_launch(ctx->fn_dspark_markov_rnn_step, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
 }
@@ -2385,6 +2675,8 @@ int32_t rq_hip_launch_dspark_markov_sample_top64_q8_0(
     uint32_t rank,
     uint32_t n_vocab,
     float softcap,
+    uint64_t draft_params,
+    uint32_t step_idx,
     float inv_temp,
     float uniform_u,
     uint64_t logits_buf,
@@ -2415,11 +2707,238 @@ int32_t rq_hip_launch_dspark_markov_sample_top64_q8_0(
         return st;
     }
     uint32_t total_cands = n_parts * 64u;
+    void *p_dp = (void *)(uintptr_t)draft_params;
     void *p_ot = (void *)(uintptr_t)out_tok;
     void *p_pt = (void *)(uintptr_t)prev_tok_ptr;
     void *p_ci = (void *)(uintptr_t)out_cand_ids;
     void *p_cp = (void *)(uintptr_t)out_cand_probs;
-    void *args3[] = { &p_pv, &p_pi, &total_cands, &inv_temp, &uniform_u, &p_ot, &p_pt, &p_ci, &p_cp };
+    void *args3[] = { &p_pv, &p_pi, &total_cands, &p_dp, &step_idx, &inv_temp, &uniform_u, &p_ot, &p_pt, &p_ci, &p_cp };
+    return g_api.module_launch(ctx->fn_dspark_top64_sample_stage2, 1u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args3, NULL);
+}
+
+int32_t rq_hip_launch_quantize_q8_0_to_nvfp4(
+    uint64_t ctx_handle,
+    uint64_t src_q8,
+    uint64_t dst_nvfp4,
+    uint64_t row_scales,
+    uint32_t n_rows,
+    uint32_t n_in
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_s = (void *)(uintptr_t)src_q8;
+    void *p_d = (void *)(uintptr_t)dst_nvfp4;
+    void *p_sc = (void *)(uintptr_t)row_scales;
+    void *args[] = { &p_s, &p_d, &p_sc, &n_rows, &n_in };
+    uint32_t gx = (n_rows + 3u) / 4u;
+    return g_api.module_launch(ctx->fn_quantize_q8_0_to_nvfp4, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_quantize_bf16_to_nvfp4(
+    uint64_t ctx_handle,
+    uint64_t src_bf16,
+    uint64_t dst_nvfp4,
+    uint64_t row_scales,
+    uint32_t n_rows,
+    uint32_t n_in
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_s = (void *)(uintptr_t)src_bf16;
+    void *p_d = (void *)(uintptr_t)dst_nvfp4;
+    void *p_sc = (void *)(uintptr_t)row_scales;
+    void *args[] = { &p_s, &p_d, &p_sc, &n_rows, &n_in };
+    uint32_t gx = (n_rows + 3u) / 4u;
+    return g_api.module_launch(ctx->fn_quantize_bf16_to_nvfp4, gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_gemm_nvfp4_mb_f32(
+    uint64_t ctx_handle,
+    uint64_t w,
+    uint64_t row_scales,
+    uint64_t x_f32,
+    uint64_t x_f16,
+    uint32_t m_tokens,
+    uint32_t n_in,
+    uint32_t n_out,
+    uint64_t out
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    uint32_t n_elems = m_tokens * n_in;
+    void *p_xf32 = (void *)(uintptr_t)x_f32;
+    void *p_xf16 = (void *)(uintptr_t)x_f16;
+    void *cargs[] = { &p_xf32, &p_xf16, &n_elems };
+    int32_t st = g_api.module_launch(ctx->fn_f32_to_f16_vec, (n_elems + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, cargs, NULL);
+    if (st != 0) {
+        return st;
+    }
+    void *p_w = (void *)(uintptr_t)w;
+    void *p_sc = (void *)(uintptr_t)row_scales;
+    void *p_o = (void *)(uintptr_t)out;
+    void *args[] = { &p_w, &p_sc, &p_xf16, &m_tokens, &n_in, &n_out, &p_o };
+    uint32_t gx = (n_out + 3u) / 4u;
+    if (gx > 512u) { gx = 512u; }
+    uint32_t idx = (m_tokens >= 1u && m_tokens <= 6u) ? (m_tokens - 1u) : 0u;
+    return g_api.module_launch(ctx->fn_gemm_nvfp4_mb_f32_m[idx], gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_dspark_qkv_mb_nvfp4(
+    uint64_t ctx_handle,
+    uint64_t wq,
+    uint64_t sq,
+    uint64_t wk,
+    uint64_t sk,
+    uint64_t wv,
+    uint64_t sv,
+    uint64_t x_f32,
+    uint64_t x_f16,
+    uint32_t m_tokens,
+    uint32_t n_in,
+    uint32_t q_dim,
+    uint32_t kv_dim,
+    uint64_t out_q,
+    uint64_t out_k,
+    uint64_t out_v
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    uint32_t n_elems = m_tokens * n_in;
+    void *p_xf32 = (void *)(uintptr_t)x_f32;
+    void *p_xf16 = (void *)(uintptr_t)x_f16;
+    void *cargs[] = { &p_xf32, &p_xf16, &n_elems };
+    int32_t st = g_api.module_launch(ctx->fn_f32_to_f16_vec, (n_elems + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, cargs, NULL);
+    if (st != 0) {
+        return st;
+    }
+    void *p_wq = (void *)(uintptr_t)wq;
+    void *p_sq = (void *)(uintptr_t)sq;
+    void *p_wk = (void *)(uintptr_t)wk;
+    void *p_sk = (void *)(uintptr_t)sk;
+    void *p_wv = (void *)(uintptr_t)wv;
+    void *p_sv = (void *)(uintptr_t)sv;
+    void *p_oq = (void *)(uintptr_t)out_q;
+    void *p_ok = (void *)(uintptr_t)out_k;
+    void *p_ov = (void *)(uintptr_t)out_v;
+    void *args[] = { &p_wq, &p_sq, &p_wk, &p_sk, &p_wv, &p_sv, &p_xf16, &m_tokens, &n_in, &q_dim, &kv_dim, &p_oq, &p_ok, &p_ov };
+    uint32_t total = q_dim + 2u * kv_dim;
+    uint32_t gx = (total + 3u) / 4u;
+    if (gx > 256u) { gx = 256u; }
+    return g_api.module_launch(ctx->fn_dspark_qkv_mb_nvfp4_m[m_tokens - 2u], gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_dspark_ffn_gate_up_swiglu_mb_nvfp4(
+    uint64_t ctx_handle,
+    uint64_t w_gate,
+    uint64_t s_gate,
+    uint64_t w_up,
+    uint64_t s_up,
+    uint64_t x_f32,
+    uint64_t x_f16,
+    uint32_t m_tokens,
+    uint32_t n_in,
+    uint32_t d_ff,
+    uint64_t out_act
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    uint32_t n_elems = m_tokens * n_in;
+    void *p_xf32 = (void *)(uintptr_t)x_f32;
+    void *p_xf16 = (void *)(uintptr_t)x_f16;
+    void *cargs[] = { &p_xf32, &p_xf16, &n_elems };
+    int32_t st = g_api.module_launch(ctx->fn_f32_to_f16_vec, (n_elems + 1023u) / 1024u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, cargs, NULL);
+    if (st != 0) {
+        return st;
+    }
+    void *p_wg = (void *)(uintptr_t)w_gate;
+    void *p_sg = (void *)(uintptr_t)s_gate;
+    void *p_wu = (void *)(uintptr_t)w_up;
+    void *p_su = (void *)(uintptr_t)s_up;
+    void *p_oa = (void *)(uintptr_t)out_act;
+    void *args[] = { &p_wg, &p_sg, &p_wu, &p_su, &p_xf16, &m_tokens, &n_in, &d_ff, &p_oa };
+    uint32_t gx = (d_ff + 3u) / 4u;
+    if (gx > 256u) { gx = 256u; }
+    return g_api.module_launch(ctx->fn_dspark_ffn_gate_up_swiglu_mb_nvfp4_m[m_tokens - 2u], gx, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args, NULL);
+}
+
+int32_t rq_hip_launch_dspark_markov_argmax_nvfp4(
+    uint64_t ctx_handle,
+    uint64_t w2_nvfp4,
+    uint64_t w2_scales,
+    uint64_t w2_bias,
+    uint64_t base_logits,
+    uint64_t markov,
+    uint32_t rank,
+    uint32_t n_vocab,
+    uint64_t block_vals,
+    uint64_t block_ids,
+    uint64_t out_slot,
+    uint64_t prev_tok_ptr
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    uint32_t n_blocks = 64u;
+    void *p_w2 = (void *)(uintptr_t)w2_nvfp4;
+    void *p_sc = (void *)(uintptr_t)w2_scales;
+    void *p_wb = (void *)(uintptr_t)w2_bias;
+    void *p_bl = (void *)(uintptr_t)base_logits;
+    void *p_mk = (void *)(uintptr_t)markov;
+    void *p_bv = (void *)(uintptr_t)block_vals;
+    void *p_bi = (void *)(uintptr_t)block_ids;
+    void *p_os = (void *)(uintptr_t)out_slot;
+    void *p_pt = (void *)(uintptr_t)prev_tok_ptr;
+    void *args1[] = { &p_w2, &p_sc, &p_wb, &p_bl, &p_mk, &rank, &n_vocab, &p_bv, &p_bi };
+    int32_t st = g_api.module_launch(ctx->fn_dspark_markov_bias_argmax_nvfp4_stage1, n_blocks, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args1, NULL);
+    if (st != 0) {
+        return st;
+    }
+    void *args2[] = { &p_bv, &p_bi, &n_blocks, &p_os, &p_pt };
+    return g_api.module_launch(ctx->fn_dspark_argmax_stage2_store, 1u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args2, NULL);
+}
+
+int32_t rq_hip_launch_dspark_markov_sample_top64_nvfp4(
+    uint64_t ctx_handle,
+    uint64_t w2_nvfp4,
+    uint64_t w2_scales,
+    uint64_t w2_bias,
+    uint64_t base_logits,
+    uint64_t markov,
+    uint32_t rank,
+    uint32_t n_vocab,
+    float softcap,
+    uint64_t draft_params,
+    uint32_t step_idx,
+    float inv_temp,
+    float uniform_u,
+    uint64_t logits_buf,
+    uint64_t part_vals,
+    uint64_t part_ids,
+    uint64_t out_tok,
+    uint64_t prev_tok_ptr,
+    uint64_t out_cand_ids,
+    uint64_t out_cand_probs
+) {
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
+    void *p_w2 = (void *)(uintptr_t)w2_nvfp4;
+    void *p_sc = (void *)(uintptr_t)w2_scales;
+    void *p_wb = (void *)(uintptr_t)w2_bias;
+    void *p_bl = (void *)(uintptr_t)base_logits;
+    void *p_mk = (void *)(uintptr_t)markov;
+    void *p_lb = (void *)(uintptr_t)logits_buf;
+    void *args1[] = { &p_w2, &p_sc, &p_wb, &p_bl, &p_mk, &rank, &n_vocab, &softcap, &p_lb };
+    int32_t st = g_api.module_launch(ctx->fn_dspark_markov_bias_logits_nvfp4, 64u, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args1, NULL);
+    if (st != 0) {
+        return st;
+    }
+    uint32_t n_parts = 64u;
+    void *p_pv = (void *)(uintptr_t)part_vals;
+    void *p_pi = (void *)(uintptr_t)part_ids;
+    void *args2[] = { &p_lb, &n_vocab, &p_pv, &p_pi };
+    st = g_api.module_launch(ctx->fn_dspark_top64_stage1, n_parts, 1u, 1u, 128u, 1u, 1u, 0u, ctx->stream, args2, NULL);
+    if (st != 0) {
+        return st;
+    }
+    uint32_t total_cands = n_parts * 64u;
+    void *p_dp = (void *)(uintptr_t)draft_params;
+    void *p_ot = (void *)(uintptr_t)out_tok;
+    void *p_pt = (void *)(uintptr_t)prev_tok_ptr;
+    void *p_ci = (void *)(uintptr_t)out_cand_ids;
+    void *p_cp = (void *)(uintptr_t)out_cand_probs;
+    void *args3[] = { &p_pv, &p_pi, &total_cands, &p_dp, &step_idx, &inv_temp, &uniform_u, &p_ot, &p_pt, &p_ci, &p_cp };
     return g_api.module_launch(ctx->fn_dspark_top64_sample_stage2, 1u, 1u, 1u, 256u, 1u, 1u, 0u, ctx->stream, args3, NULL);
 }
 
