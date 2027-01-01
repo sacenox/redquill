@@ -449,3 +449,47 @@ test "parse_chat_request and parse_completion_request enforce u64 seed and singl
     let two_prompts = "{\"prompt\":[\"a\",\"b\"]}"
     assert (try parse_completion_request(std.bytes.of_str(two_prompts).view_of(), "m", 1)).is_err()
 }
+
+test "ServeStats tracks rolling telemetry, formats /v1/stats JSON, and emits 1-line logs" {
+    let stats = new_serve_stats(1000)
+    let init_json = format_stats_json(stats, 1010).into_str_lossy()
+    assert init_json.contains("\"uptime_seconds\":10")
+    assert init_json.contains("\"total_requests\":0")
+    assert init_json.contains("\"last_request\":null")
+
+    let line1 = stats_record_inference(
+        mut stats,
+        "chatcmpl-1", "/v1/chat/completions", true, 200,
+        4096, 3920, 210, 200,
+        287_394_000, 9_174_311_926,
+        95, 148, false, 1, 9840,
+    )
+    assert line1.contains("req=chatcmpl-1 status=200 prompt=4096 cached=3920 eval=176")
+    assert line1.contains("comp=210")
+    assert line1.contains("acc=64.2%")
+    assert line1.contains("soft_close=0 ms=9840")
+
+    let line2 = stats_record_kv_drop(mut stats, 200, 256, 1200, 1456, 1.25)
+    assert line2 == "req=kv_drop status=200 dropped=256 full_kv_len=1200 logical_pos=1456 ms=1.25"
+
+    let _ = stats_record_inference(
+        mut stats,
+        "chatcmpl-2", "/v1/chat/completions", true, 500,
+        100, 0, 0, 0, 0, 0, 0, 0, true, 0, 5,
+    )
+    let j = format_stats_json(stats, 1060).into_str_lossy()
+    assert j.contains("\"uptime_seconds\":60")
+    assert j.contains("\"total_requests\":3")
+    assert j.contains("\"chat_requests\":2")
+    assert j.contains("\"prompt_tokens\":4196")
+    assert j.contains("\"cached_tokens\":3920")
+    assert j.contains("\"completion_tokens\":210")
+    assert j.contains("\"draft_accepted\":95")
+    assert j.contains("\"draft_attempted\":148")
+    assert j.contains("\"kv_drops_count\":1")
+    assert j.contains("\"kv_tokens_dropped\":256")
+    assert j.contains("\"thinking_capped_count\":1")
+    assert j.contains("\"vision_images_encoded\":1")
+    assert j.contains("\"errors_count\":1")
+    assert j.contains("\"id\":\"chatcmpl-2\"")
+}

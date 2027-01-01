@@ -340,6 +340,7 @@ priv enum InferError {
 priv struct PrefillOutcome {
     first_tok: u32
     cached_tokens: u64
+    images_encoded: u64
 }
 
 priv struct PreparedImage {
@@ -520,7 +521,7 @@ priv fn ServeRuntime.prefill_multimodal_with_cache(
                         engine.save_prefix_checkpoint(sentinel_ids) catch {
                             err => fail InferError.Engine { detail: err.describe() }
                         }
-                        PrefillOutcome { first_tok, cached_tokens: cached }
+                        PrefillOutcome { first_tok, cached_tokens: cached, images_encoded: enc_devs.len() }
                     }
                     venc.sync_quiet()
                     free_server_vision_devs(enc_devs.view_of())
@@ -598,7 +599,7 @@ priv fn ServeRuntime.prefill_multimodal_with_cache(
                     pos += 1
                 }
                 let first_tok = redquill_core.sampler.sample_next_token(last_logits.view_of(), sampler, mut rng)
-                PrefillOutcome { first_tok, cached_tokens: 0 }
+                PrefillOutcome { first_tok, cached_tokens: 0, images_encoded: cpu_embs.len() }
             }
             let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
             match move prev {
@@ -642,7 +643,7 @@ priv fn ServeRuntime.prefill_with_cache(
                 engine.save_prefix_checkpoint(prompt_ids) catch {
                     err => fail InferError.Engine { detail: err.describe() }
                 }
-                PrefillOutcome { first_tok, cached_tokens: cached }
+                PrefillOutcome { first_tok, cached_tokens: cached, images_encoded: 0 }
             }
             let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
             match move prev {
@@ -670,7 +671,7 @@ priv fn ServeRuntime.prefill_with_cache(
                     }
                 }
                 let first_tok = redquill_core.sampler.sample_next_token(last_logits.view_of(), sampler, mut rng)
-                PrefillOutcome { first_tok, cached_tokens: 0 }
+                PrefillOutcome { first_tok, cached_tokens: 0, images_encoded: 0 }
             }
             let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
             match move prev {
@@ -1716,6 +1717,19 @@ priv fn unix_timestamp_s() -> u64 needs { std.sys.Clock } {
     } else {
         (ns / 1_000_000_000).to_u64()
     }
+}
+
+priv fn push_f64_1(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) || v <= 0.0 {
+        out.push_str("0.0")
+        return
+    }
+    let scaled = std.f64.floor(v * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    out.push_u64(whole)
+    out.push_byte('.')
+    out.push_u64(frac)
 }
 
 priv fn push_f64_2(mut out: std.bytes.Bytes, v: f64) {
@@ -2799,6 +2813,306 @@ priv fn send_chat_final_chunk(
     send_sse_data(fd, chunk.view_of())
 }
 
+priv const ROLLING_ALPHA: f64 = 0.25
+
+priv struct LastRequestStats {
+    id: str
+    endpoint: str
+    status: u16
+    prompt_tokens: u64
+    cached_tokens: u64
+    eval_tokens: u64
+    completion_tokens: u64
+    prompt_per_second: f64
+    predicted_per_second: f64
+    draft_accepted: u64
+    draft_attempted: u64
+    accept_rate: f64
+    thinking_capped: bool
+    vision_images_encoded: u64
+    duration_ms: u64
+}
+
+priv struct ServeStats {
+    started_at: u64
+    total_requests: u64
+    chat_requests: u64
+    completion_requests: u64
+    prompt_tokens: u64
+    cached_tokens: u64
+    eval_tokens: u64
+    completion_tokens: u64
+    decode_forwards: u64
+    prefill_ns: u64
+    decode_ns: u64
+    rolling_pp_tps: f64
+    rolling_tg_tps: f64
+    has_rolling_pp: bool
+    has_rolling_tg: bool
+    draft_accepted: u64
+    draft_attempted: u64
+    kv_drops_count: u64
+    kv_tokens_dropped: u64
+    thinking_capped_count: u64
+    vision_images_encoded: u64
+    errors_count: u64
+    last_request: Option<LastRequestStats>
+}
+
+priv fn new_serve_stats(started_at: u64) -> ServeStats {
+    ServeStats {
+        started_at
+        total_requests: 0
+        chat_requests: 0
+        completion_requests: 0
+        prompt_tokens: 0
+        cached_tokens: 0
+        eval_tokens: 0
+        completion_tokens: 0
+        decode_forwards: 0
+        prefill_ns: 0
+        decode_ns: 0
+        rolling_pp_tps: 0.0
+        rolling_tg_tps: 0.0
+        has_rolling_pp: false
+        has_rolling_tg: false
+        draft_accepted: 0
+        draft_attempted: 0
+        kv_drops_count: 0
+        kv_tokens_dropped: 0
+        thinking_capped_count: 0
+        vision_images_encoded: 0
+        errors_count: 0
+        last_request: .None
+    }
+}
+
+priv fn tok_per_sec(tokens: u64, ns: u64) -> f64 {
+    if tokens > 0 && ns > 0 {
+        (tokens.to_f64() * 1_000_000_000.0) / ns.to_f64()
+    } else {
+        0.0
+    }
+}
+
+priv fn stats_record_inference(
+    mut s: ServeStats,
+    req_id: str,
+    endpoint: str,
+    is_chat: bool,
+    status: u16,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    completion_tokens: u64,
+    decode_forwards: u64,
+    prefill_ns: u64,
+    decode_ns: u64,
+    draft_accepted: u64,
+    draft_attempted: u64,
+    thinking_capped: bool,
+    vision_images_encoded: u64,
+    duration_ms: u64,
+) -> str {
+    let eval_tokens = if prompt_tokens > cached_tokens { prompt_tokens - cached_tokens } else { 0 }
+    let pp_tps = tok_per_sec(eval_tokens, prefill_ns)
+    let tg_tps = tok_per_sec(decode_forwards, decode_ns)
+    let acc_rate: f64 = if draft_attempted > 0 {
+        (draft_accepted.to_f64() * 100.0) / draft_attempted.to_f64()
+    } else {
+        0.0
+    }
+
+    s.total_requests += 1
+    if is_chat {
+        s.chat_requests += 1
+    } else {
+        s.completion_requests += 1
+    }
+    if status >= 400 {
+        s.errors_count += 1
+    }
+    s.prompt_tokens += prompt_tokens
+    s.cached_tokens += cached_tokens
+    s.eval_tokens += eval_tokens
+    s.completion_tokens += completion_tokens
+    s.decode_forwards += decode_forwards
+    s.prefill_ns += prefill_ns
+    s.decode_ns += decode_ns
+    if eval_tokens > 0 && prefill_ns > 0 {
+        if s.has_rolling_pp {
+            s.rolling_pp_tps = ROLLING_ALPHA * pp_tps + (1.0 - ROLLING_ALPHA) * s.rolling_pp_tps
+        } else {
+            s.rolling_pp_tps = pp_tps
+            s.has_rolling_pp = true
+        }
+    }
+    if decode_forwards > 0 && decode_ns > 0 {
+        if s.has_rolling_tg {
+            s.rolling_tg_tps = ROLLING_ALPHA * tg_tps + (1.0 - ROLLING_ALPHA) * s.rolling_tg_tps
+        } else {
+            s.rolling_tg_tps = tg_tps
+            s.has_rolling_tg = true
+        }
+    }
+    s.draft_accepted += draft_accepted
+    s.draft_attempted += draft_attempted
+    if thinking_capped {
+        s.thinking_capped_count += 1
+    }
+    s.vision_images_encoded += vision_images_encoded
+    s.last_request = .Some(LastRequestStats {
+        id: req_id.clone()
+        endpoint: endpoint.clone()
+        status
+        prompt_tokens
+        cached_tokens
+        eval_tokens
+        completion_tokens
+        prompt_per_second: pp_tps
+        predicted_per_second: tg_tps
+        draft_accepted
+        draft_attempted
+        accept_rate: acc_rate
+        thinking_capped
+        vision_images_encoded
+        duration_ms
+    })
+
+    let line = std.bytes.Bytes.with_capacity(160)
+    line.push_str("req=$req_id status=$status prompt=$prompt_tokens cached=$cached_tokens eval=$eval_tokens pp_tps=")
+    push_f64_1(mut line, pp_tps)
+    line.push_str(" comp=$completion_tokens tg_tps=")
+    push_f64_1(mut line, tg_tps)
+    line.push_str(" acc=")
+    push_f64_1(mut line, acc_rate)
+    line.push_str("% soft_close=")
+    line.push_str(if thinking_capped { "1" } else { "0" })
+    line.push_str(" ms=$duration_ms")
+    line.into_str_lossy()
+}
+
+priv fn stats_record_kv_drop(
+    mut s: ServeStats,
+    status: u16,
+    dropped: u32,
+    full_kv_len: u32,
+    logical_pos: u32,
+    drop_ms: f64,
+) -> str {
+    s.total_requests += 1
+    if status >= 400 {
+        s.errors_count += 1
+    } else {
+        s.kv_drops_count += 1
+        s.kv_tokens_dropped += dropped.to_u64()
+    }
+    let line = std.bytes.Bytes.with_capacity(128)
+    line.push_str("req=kv_drop status=$status dropped=$dropped full_kv_len=$full_kv_len logical_pos=$logical_pos ms=")
+    push_f64_2(mut line, drop_ms)
+    line.into_str_lossy()
+}
+
+priv fn stats_record_error(mut s: ServeStats) {
+    s.errors_count += 1
+}
+
+priv fn format_stats_json(s: ServeStats, now_s: u64) -> std.bytes.Bytes {
+    let uptime = if now_s >= s.started_at { now_s - s.started_at } else { 0 }
+    let avg_pp = tok_per_sec(s.eval_tokens, s.prefill_ns)
+    let avg_tg = tok_per_sec(s.decode_forwards, s.decode_ns)
+    let acc_rate: f64 = if s.draft_attempted > 0 {
+        (s.draft_accepted.to_f64() * 100.0) / s.draft_attempted.to_f64()
+    } else {
+        0.0
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"uptime_seconds\":")
+    out.push_u64(uptime)
+    out.push_str(",\"total_requests\":")
+    out.push_u64(s.total_requests)
+    out.push_str(",\"chat_requests\":")
+    out.push_u64(s.chat_requests)
+    out.push_str(",\"completion_requests\":")
+    out.push_u64(s.completion_requests)
+    out.push_str(",\"prompt_tokens\":")
+    out.push_u64(s.prompt_tokens)
+    out.push_str(",\"cached_tokens\":")
+    out.push_u64(s.cached_tokens)
+    out.push_str(",\"eval_tokens\":")
+    out.push_u64(s.eval_tokens)
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(s.completion_tokens)
+    out.push_str(",\"prompt_per_second\":")
+    push_f64_2(mut out, avg_pp)
+    out.push_str(",\"predicted_per_second\":")
+    push_f64_2(mut out, avg_tg)
+    out.push_str(",\"rolling_prompt_per_second\":")
+    push_f64_2(mut out, s.rolling_pp_tps)
+    out.push_str(",\"rolling_predicted_per_second\":")
+    push_f64_2(mut out, s.rolling_tg_tps)
+    out.push_str(",\"draft_accepted\":")
+    out.push_u64(s.draft_accepted)
+    out.push_str(",\"draft_attempted\":")
+    out.push_u64(s.draft_attempted)
+    out.push_str(",\"accept_rate\":")
+    push_f64_2(mut out, acc_rate)
+    out.push_str(",\"kv_drops_count\":")
+    out.push_u64(s.kv_drops_count)
+    out.push_str(",\"kv_tokens_dropped\":")
+    out.push_u64(s.kv_tokens_dropped)
+    out.push_str(",\"thinking_capped_count\":")
+    out.push_u64(s.thinking_capped_count)
+    out.push_str(",\"vision_images_encoded\":")
+    out.push_u64(s.vision_images_encoded)
+    out.push_str(",\"errors_count\":")
+    out.push_u64(s.errors_count)
+    out.push_str(",\"last_request\":")
+    match s.last_request {
+        .None => out.push_str("null")
+        .Some(lr) => {
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, lr.id)
+            out.push_str(",\"endpoint\":")
+            std.json.push_str(mut out, lr.endpoint)
+            out.push_str(",\"status\":")
+            out.push_u64(lr.status.to_u64())
+            out.push_str(",\"prompt_tokens\":")
+            out.push_u64(lr.prompt_tokens)
+            out.push_str(",\"cached_tokens\":")
+            out.push_u64(lr.cached_tokens)
+            out.push_str(",\"eval_tokens\":")
+            out.push_u64(lr.eval_tokens)
+            out.push_str(",\"completion_tokens\":")
+            out.push_u64(lr.completion_tokens)
+            out.push_str(",\"prompt_per_second\":")
+            push_f64_2(mut out, lr.prompt_per_second)
+            out.push_str(",\"predicted_per_second\":")
+            push_f64_2(mut out, lr.predicted_per_second)
+            out.push_str(",\"draft_accepted\":")
+            out.push_u64(lr.draft_accepted)
+            out.push_str(",\"draft_attempted\":")
+            out.push_u64(lr.draft_attempted)
+            out.push_str(",\"accept_rate\":")
+            push_f64_2(mut out, lr.accept_rate)
+            out.push_str(",\"thinking_capped\":")
+            out.push_str(if lr.thinking_capped { "true" } else { "false" })
+            out.push_str(",\"vision_images_encoded\":")
+            out.push_u64(lr.vision_images_encoded)
+            out.push_str(",\"duration_ms\":")
+            out.push_u64(lr.duration_ms)
+            out.push_byte('}')
+        }
+    }
+    out.push_byte('}')
+    out
+}
+
+priv fn log_request_line(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(line)
+    }
+}
+
 priv fn validate_vision_enabled(image_urls: [str], has_vision: bool) fails { ReqParseError } {
     if !image_urls.is_empty() && !has_vision {
         fail ReqParseError.Bad { message: "image_url requires starting redquill serve with --mmproj <path>" }
@@ -2811,12 +3125,17 @@ priv fn handle_chat_completions(
     mut rt: ServeRuntime,
     req_seq: u64,
     cors: CorsPolicy,
+    mut stats: ServeStats,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    let req_timer = std.time.Timer.start()
+    let req_id = "chatcmpl-$req_seq"
     let default_model = rt.model_name()
     let fallback_seed = std.time.wall_ns().to_u64()
     let req = parse_chat_request(body, default_model, fallback_seed) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
@@ -2824,6 +3143,8 @@ priv fn handle_chat_completions(
     validate_vision_enabled(req.image_urls.view_of(), rt.has_vision()) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
@@ -2836,6 +3157,8 @@ priv fn handle_chat_completions(
     ) catch {
         err => {
             send_error(fd, 400, "invalid_request_error", err.describe(), cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
@@ -2848,6 +3171,8 @@ priv fn handle_chat_completions(
     ) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
@@ -2856,16 +3181,19 @@ priv fn handle_chat_completions(
     let max_ctx = rt.max_ctx().to_u64()
     if n_prompt == 0 {
         send_error(fd, 400, "invalid_request_error", "rendered prompt encoded to 0 tokens", cors)
+        let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+        log_request_line(log)
         return
     }
     if n_prompt >= max_ctx {
         send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx", cors)
+        let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, n_prompt, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+        log_request_line(log)
         return
     }
 
     let avail = (max_ctx - n_prompt).to_u32()
     let max_steps = if req.max_tokens < avail { req.max_tokens } else { avail }
-    let req_id = "chatcmpl-$req_seq"
     let created = unix_timestamp_s()
     let rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed)
 
@@ -2878,22 +3206,31 @@ priv fn handle_chat_completions(
     ) catch {
         InferError.Engine { detail } => {
             send_error(fd, 500, "server_error", "prefill failed: $detail", cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
         InferError.Tokenizer { detail } => {
             send_error(fd, 500, "server_error", "tokenizer failed: $detail", cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
     let prefill_ns = prefill_timer.elapsed_ns()
     let first_tok = prefill_out.first_tok
     let cached_tokens = prefill_out.cached_tokens
+    let images_encoded = prefill_out.images_encoded
 
     if req.stream {
         if !send_sse_headers(fd, cors) {
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, images_encoded, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
         if !send_chat_role_chunk(fd, req_id, created, req.model) {
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, images_encoded, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
@@ -2930,9 +3267,11 @@ priv fn handle_chat_completions(
                 }
                 if !req.stream {
                     send_error(fd, 500, "server_error", "tool grammar init failed: $msg", cors)
-                    return
+                } else {
+                    send_sse_error(fd, "server_error", "tool grammar init failed: $msg")
                 }
-                send_sse_error(fd, "server_error", "tool grammar init failed: $msg")
+                let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, images_encoded, req_timer.elapsed_ms())
+                log_request_line(log)
                 return
             }
         }
@@ -2958,9 +3297,9 @@ priv fn handle_chat_completions(
             err => {
                 if !req.stream {
                     send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
-                    return
+                } else {
+                    send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                 }
-                send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                 stream_errored = true
                 stopped = true
                 false
@@ -3067,9 +3406,9 @@ priv fn handle_chat_completions(
                     }
                     if !req.stream {
                         send_error(fd, 500, "server_error", "decode failed: $msg", cors)
-                        return
+                    } else {
+                        send_sse_error(fd, "server_error", "decode failed: $msg")
                     }
-                    send_sse_error(fd, "server_error", "decode failed: $msg")
                     stream_errored = true
                     break
                 }
@@ -3091,9 +3430,9 @@ priv fn handle_chat_completions(
                     err => {
                         if !req.stream {
                             send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
-                            return
+                        } else {
+                            send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                         }
-                        send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                         stream_errored = true
                         stopped = true
                         break
@@ -3149,7 +3488,14 @@ priv fn handle_chat_completions(
         }
     }
 
+    let decode_ns = decode_timer.elapsed_ns()
     if stream_errored {
+        let log = stats_record_inference(mut stats, 
+            req_id, "/v1/chat/completions", true, 500,
+            n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+            spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, images_encoded, req_timer.elapsed_ms(),
+        )
+        log_request_line(log)
         return
     }
 
@@ -3164,7 +3510,6 @@ priv fn handle_chat_completions(
 
     step_deltas.clear()
     parser.finish(mut step_deltas)
-    let decode_ns = decode_timer.elapsed_ns()
     let thinking_timings = ThinkingTimings {
         enabled: req.max_thinking_tokens > 0
         tokens: parser.thinking_token_count()
@@ -3176,23 +3521,31 @@ priv fn handle_chat_completions(
     }
 
     if req.stream {
-        if !client_alive {
-            return
-        }
-        for di in 0..step_deltas.len() {
-            if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
-                return
+        if client_alive {
+            let ok_deltas = for di in 0..step_deltas.len() {
+                if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok_deltas {
+                let finish_reason = parser.finish_reason()
+                if send_chat_final_chunk(
+                    fd, req_id, created, req.model, finish_reason, req.include_usage,
+                    n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+                    has_spec, spec_stats, grammar_mask_tokens, grammar_mask_us_per_tok, thinking_timings,
+                ) {
+                    let _ = send_sse_done(fd)
+                }
             }
         }
-        let finish_reason = parser.finish_reason()
-        if !send_chat_final_chunk(
-            fd, req_id, created, req.model, finish_reason, req.include_usage,
+        let log = stats_record_inference(mut stats, 
+            req_id, "/v1/chat/completions", true, 200,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-            has_spec, spec_stats, grammar_mask_tokens, grammar_mask_us_per_tok, thinking_timings,
-        ) {
-            return
-        }
-        let _ = send_sse_done(fd)
+            spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, images_encoded, req_timer.elapsed_ms(),
+        )
+        log_request_line(log)
         return
     }
 
@@ -3248,6 +3601,12 @@ priv fn handle_chat_completions(
     )
     out.push_byte('}')
     send_json(fd, 200, out.view_of(), cors)
+    let log = stats_record_inference(mut stats, 
+        req_id, "/v1/chat/completions", true, 200,
+        n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+        spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, images_encoded, req_timer.elapsed_ms(),
+    )
+    log_request_line(log)
 }
 
 priv fn send_completion_chunk(
@@ -3299,12 +3658,17 @@ priv fn handle_completions(
     mut rt: ServeRuntime,
     req_seq: u64,
     cors: CorsPolicy,
+    mut stats: ServeStats,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    let req_timer = std.time.Timer.start()
+    let req_id = "cmpl-$req_seq"
     let default_model = rt.model_name()
     let fallback_seed = std.time.wall_ns().to_u64()
     let req = parse_completion_request(body, default_model, fallback_seed) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
@@ -3314,17 +3678,20 @@ priv fn handle_completions(
     let max_ctx = rt.max_ctx().to_u64()
     if n_prompt == 0 {
         send_error(fd, 400, "invalid_request_error", "prompt encoded to 0 tokens", cors)
+        let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+        log_request_line(log)
         return
     }
     if n_prompt >= max_ctx {
         send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx", cors)
+        let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, n_prompt, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+        log_request_line(log)
         return
     }
 
     let avail = (max_ctx - n_prompt).to_u32()
     let max_steps = if req.max_tokens < avail { req.max_tokens } else { avail }
     let eos_id = rt.eos_id()
-    let req_id = "cmpl-$req_seq"
     let created = unix_timestamp_s()
     let rng = redquill_core.sampler.SamplerRng.from_seed(req.sampler.seed)
 
@@ -3332,10 +3699,14 @@ priv fn handle_completions(
     let prefill_out = rt.prefill_with_cache(prompt_ids.view_of(), req.sampler, mut rng) catch {
         InferError.Engine { detail } => {
             send_error(fd, 500, "server_error", "prefill failed: $detail", cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
         InferError.Tokenizer { detail } => {
             send_error(fd, 500, "server_error", "tokenizer failed: $detail", cors)
+            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
@@ -3345,6 +3716,8 @@ priv fn handle_completions(
 
     if req.stream {
         if !send_sse_headers(fd, cors) {
+            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            log_request_line(log)
             return
         }
     }
@@ -3382,9 +3755,9 @@ priv fn handle_completions(
                     err => {
                         if !req.stream {
                             send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
-                            return
+                        } else {
+                            send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                         }
-                        send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                         stream_errored = true
                         stopped = true
                         false
@@ -3436,9 +3809,9 @@ priv fn handle_completions(
                         }
                         if !req.stream {
                             send_error(fd, 500, "server_error", "decode failed: $msg", cors)
-                            return
+                        } else {
+                            send_sse_error(fd, "server_error", "decode failed: $msg")
                         }
-                        send_sse_error(fd, "server_error", "decode failed: $msg")
                         stream_errored = true
                         break
                     }
@@ -3462,9 +3835,9 @@ priv fn handle_completions(
                         err => {
                             if !req.stream {
                                 send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
-                                return
+                            } else {
+                                send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                             }
-                            send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                             stream_errored = true
                             stopped = true
                             break
@@ -3522,9 +3895,9 @@ priv fn handle_completions(
                             }
                             if !req.stream {
                                 send_error(fd, 500, "server_error", "decode failed: $msg", cors)
-                                return
+                            } else {
+                                send_sse_error(fd, "server_error", "decode failed: $msg")
                             }
-                            send_sse_error(fd, "server_error", "decode failed: $msg")
                             stream_errored = true
                             break
                         }
@@ -3541,9 +3914,9 @@ priv fn handle_completions(
                     err => {
                         if !req.stream {
                             send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
-                            return
+                        } else {
+                            send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                         }
-                        send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
                         stream_errored = true
                         break
                     }
@@ -3572,39 +3945,51 @@ priv fn handle_completions(
         }
     }
 
+    let decode_ns = decode_timer.elapsed_ns()
     if stream_errored {
+        let log = stats_record_inference(mut stats, 
+            req_id, "/v1/completions", false, 500,
+            n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+            spec_stats.draft_accepted, spec_stats.draft_total, false, 0, req_timer.elapsed_ms(),
+        )
+        log_request_line(log)
         return
     }
 
     let tail = filter.finish()
-    let decode_ns = decode_timer.elapsed_ns()
 
     if decode_forwards > 0 {
         rt.save_turn_checkpoint(fed_tokens.view_of())
     }
 
     if req.stream {
-        if !client_alive {
-            return
-        }
-        if !tail.is_empty() {
-            if !send_completion_chunk(
-                fd, req_id, created, req.model, tail, .None, false,
-                n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-                has_spec, spec_stats,
-            ) {
-                return
+        if client_alive {
+            let ok_tail = if !tail.is_empty() {
+                send_completion_chunk(
+                    fd, req_id, created, req.model, tail, .None, false,
+                    n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+                    has_spec, spec_stats,
+                )
+            } else {
+                true
+            }
+            if ok_tail {
+                let finish_reason = if stopped_eos || filter.stopped { "stop" } else { "length" }
+                if send_completion_chunk(
+                    fd, req_id, created, req.model, "", .Some(finish_reason), req.include_usage,
+                    n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+                    has_spec, spec_stats,
+                ) {
+                    let _ = send_sse_done(fd)
+                }
             }
         }
-        let finish_reason = if stopped_eos || filter.stopped { "stop" } else { "length" }
-        if !send_completion_chunk(
-            fd, req_id, created, req.model, "", .Some(finish_reason), req.include_usage,
+        let log = stats_record_inference(mut stats, 
+            req_id, "/v1/completions", false, 200,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-            has_spec, spec_stats,
-        ) {
-            return
-        }
-        let _ = send_sse_done(fd)
+            spec_stats.draft_accepted, spec_stats.draft_total, false, 0, req_timer.elapsed_ms(),
+        )
+        log_request_line(log)
         return
     }
 
@@ -3632,19 +4017,28 @@ priv fn handle_completions(
     )
     out.push_byte('}')
     send_json(fd, 200, out.view_of(), cors)
+    let log = stats_record_inference(mut stats, 
+        req_id, "/v1/completions", false, 200,
+        n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
+        spec_stats.draft_accepted, spec_stats.draft_total, false, 0, req_timer.elapsed_ms(),
+    )
+    log_request_line(log)
 }
 
 priv fn handle_kv_reset(
     fd: std.os.Fd,
     mut rt: ServeRuntime,
     cors: CorsPolicy,
+    mut stats: ServeStats,
 ) needs { std.sys.Net, std.sys.Poll, redquill_hip_ffi.runtime.HipRtRaw } {
     rt.reset_kv() catch {
         InferError.Engine { detail } => {
+            stats_record_error(mut stats)
             send_error(fd, 500, "server_error", "kv reset failed: $detail", cors)
             return
         }
         InferError.Tokenizer { detail } => {
+            stats_record_error(mut stats)
             send_error(fd, 500, "server_error", "kv reset failed: $detail", cors)
             return
         }
@@ -3658,24 +4052,38 @@ priv fn handle_kv_drop(
     body: [u8],
     mut rt: ServeRuntime,
     cors: CorsPolicy,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
+    mut stats: ServeStats,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
     let req = parse_kv_drop_request(body) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
+            let log = stats_record_kv_drop(mut stats, 400, 0, 0, 0, 0.0)
+            log_request_line(log)
             return
         }
     }
     let outcome = rt.drop_kv(req.start_pos, req.end_pos) catch {
         KvDropRuntimeError.BadRange { detail } => {
             send_error(fd, 400, "invalid_request_error", detail, cors)
+            let log = stats_record_kv_drop(mut stats, 400, 0, 0, 0, 0.0)
+            log_request_line(log)
             return
         }
         KvDropRuntimeError.Engine { detail } => {
             send_error(fd, 500, "server_error", "kv drop failed: $detail", cors)
+            let log = stats_record_kv_drop(mut stats, 500, 0, 0, 0, 0.0)
+            log_request_line(log)
             return
         }
     }
     let out = format_kv_drop_response(outcome)
+    send_json(fd, 200, out.view_of(), cors)
+    let log = stats_record_kv_drop(mut stats, 200, outcome.dropped, outcome.full_kv_len, outcome.logical_pos, outcome.drop_ms)
+    log_request_line(log)
+}
+
+priv fn handle_stats(fd: std.os.Fd, stats: ServeStats, cors: CorsPolicy) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = format_stats_json(stats, unix_timestamp_s())
     send_json(fd, 200, out.view_of(), cors)
 }
 
@@ -3684,9 +4092,11 @@ priv fn handle_tokenize(
     body: [u8],
     rt: ServeRuntime,
     cors: CorsPolicy,
+    mut stats: ServeStats,
 ) needs { std.sys.Net, std.sys.Poll } {
     let req = parse_tokenize_request(body) catch {
         ReqParseError.Bad { message } => {
+            stats_record_error(mut stats)
             send_error(fd, 400, "invalid_request_error", message, cors)
             return
         }
@@ -3694,6 +4104,7 @@ priv fn handle_tokenize(
     if req is .Chat { prompt } {
         validate_vision_enabled(prompt.image_urls.view_of(), rt.has_vision()) catch {
             ReqParseError.Bad { message } => {
+                stats_record_error(mut stats)
                 send_error(fd, 400, "invalid_request_error", message, cors)
                 return
             }
@@ -3702,6 +4113,7 @@ priv fn handle_tokenize(
     let (patch_size, merge_size) = rt.vision_grid_params()
     let tokens = tokenize_request_with_vision(req, rt.tok, patch_size, merge_size) catch {
         ReqParseError.Bad { message } => {
+            stats_record_error(mut stats)
             send_error(fd, 400, "invalid_request_error", message, cors)
             return
         }
@@ -3740,20 +4152,24 @@ priv fn handle_connection(
     started_at: u64,
     mut req_seq: u64,
     cors_origin: Option<str>,
+    mut stats: ServeStats,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
     let no_cors = resolve_cors(cors_origin, .None)
     let req = read_http_request(fd) catch {
         HttpReadError.Closed => return
         HttpReadError.Io => return
         HttpReadError.TimedOut => {
+            stats_record_error(mut stats)
             send_error(fd, 408, "timeout_error", "request timed out", no_cors)
             return
         }
         HttpReadError.PayloadTooLarge => {
+            stats_record_error(mut stats)
             send_error(fd, 413, "invalid_request_error", "request body exceeds 16 MiB limit", no_cors)
             return
         }
         HttpReadError.BadRequest { message } => {
+            stats_record_error(mut stats)
             send_error(fd, 400, "invalid_request_error", message, no_cors)
             return
         }
@@ -3767,6 +4183,7 @@ priv fn handle_connection(
 
     if req.path == "/health" {
         if req.method != "GET" {
+            stats_record_error(mut stats)
             send_method_not_allowed(fd, "GET, OPTIONS", cors)
             return
         }
@@ -3776,6 +4193,7 @@ priv fn handle_connection(
 
     if req.path == "/v1/models" {
         if req.method != "GET" {
+            stats_record_error(mut stats)
             send_method_not_allowed(fd, "GET, OPTIONS", cors)
             return
         }
@@ -3783,53 +4201,69 @@ priv fn handle_connection(
         return
     }
 
+    if req.path == "/v1/stats" {
+        if req.method != "GET" {
+            stats_record_error(mut stats)
+            send_method_not_allowed(fd, "GET, OPTIONS", cors)
+            return
+        }
+        handle_stats(fd, stats, cors)
+        return
+    }
+
     if req.path == "/v1/chat/completions" {
         if req.method != "POST" {
+            stats_record_error(mut stats)
             send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
         req_seq += 1
-        handle_chat_completions(fd, req.body.view_of(), mut rt, req_seq, cors)
+        handle_chat_completions(fd, req.body.view_of(), mut rt, req_seq, cors, mut stats)
         return
     }
 
     if req.path == "/v1/completions" {
         if req.method != "POST" {
+            stats_record_error(mut stats)
             send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
         req_seq += 1
-        handle_completions(fd, req.body.view_of(), mut rt, req_seq, cors)
+        handle_completions(fd, req.body.view_of(), mut rt, req_seq, cors, mut stats)
         return
     }
 
     if req.path == "/v1/kv/reset" {
         if req.method != "POST" {
+            stats_record_error(mut stats)
             send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
-        handle_kv_reset(fd, mut rt, cors)
+        handle_kv_reset(fd, mut rt, cors, mut stats)
         return
     }
 
     if req.path == "/v1/kv/drop" {
         if req.method != "POST" {
+            stats_record_error(mut stats)
             send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
-        handle_kv_drop(fd, req.body.view_of(), mut rt, cors)
+        handle_kv_drop(fd, req.body.view_of(), mut rt, cors, mut stats)
         return
     }
 
     if req.path == "/v1/tokenize" {
         if req.method != "POST" {
+            stats_record_error(mut stats)
             send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
-        handle_tokenize(fd, req.body.view_of(), rt, cors)
+        handle_tokenize(fd, req.body.view_of(), rt, cors, mut stats)
         return
     }
 
+    stats_record_error(mut stats)
     send_error(fd, 404, "not_found_error", "unknown route '${req.path}'", cors)
 }
 
@@ -4151,6 +4585,7 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
     }
 
     let req_seq: u64 = 0
+    let stats = new_serve_stats(started_at)
     while true {
         let conn_res = try std.sys.Net.accept(listener)
         let conn = match move conn_res {
@@ -4164,7 +4599,7 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
                 continue
             }
         }
-        handle_connection(conn, mut runtime, started_at, mut req_seq, cfg_args.cors_origin)
+        handle_connection(conn, mut runtime, started_at, mut req_seq, cfg_args.cors_origin, mut stats)
         std.sys.Net.close_quiet(move conn)
     }
 
