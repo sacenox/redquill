@@ -25,11 +25,14 @@ const KV_FLOAT64: u32 = 12
 const EXP_FLOOR_SIGMA: f32 = 87.0
 
 pub const MAX_DRAFT_K: u32 = 7
-pub const DEFAULT_AUTO_MAX_K: u32 = 3
+pub const DEFAULT_AUTO_MAX_K: u32 = 5
+pub const AUTO_INIT_K: u32 = 3
 pub const AUTO_EWMA_ALPHA: f64 = 0.25
+pub const AUTO_K5_THRESHOLD: f64 = 0.85
+pub const AUTO_K4_THRESHOLD: f64 = 0.76
 pub const AUTO_HIGH_THRESHOLD: f64 = 0.62
-pub const AUTO_LOW_THRESHOLD: f64 = 0.38
-pub const AUTO_COOLDOWN_TOKENS: u32 = 24
+pub const AUTO_LOW_THRESHOLD: f64 = 0.42
+pub const AUTO_COOLDOWN_TOKENS: u32 = 16
 pub const AUTO_PROBE_K: u32 = 2
 
 priv enum KvValue {
@@ -895,7 +898,7 @@ pub fn AdaptiveKController.new(mode: DraftMode) -> AdaptiveKController {
     let init_k = match mode {
         .Off => 0
         .Fixed { k } => clamp_k(k, MAX_DRAFT_K)
-        .Auto { max_k } => clamp_k(DEFAULT_AUTO_MAX_K, max_k)
+        .Auto { max_k } => clamp_k(AUTO_INIT_K, max_k)
     }
     let phase: AutoPhase = if init_k == 0 {
         .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
@@ -944,7 +947,8 @@ pub fn AdaptiveKController.record_verify(mut ctrl: AdaptiveKController, drafted:
         return
     }
     let acc_clamped = if accepted > drafted { drafted } else { accepted }
-    let rate = acc_clamped.to_f64() / drafted.to_f64()
+    let tested = if acc_clamped < drafted { acc_clamped + 1 } else { drafted }
+    let rate = acc_clamped.to_f64() / tested.to_f64()
     ctrl.ewma_accept = (1.0 - AUTO_EWMA_ALPHA) * ctrl.ewma_accept + AUTO_EWMA_ALPHA * rate
 
     match ctrl.phase {
@@ -967,6 +971,10 @@ pub fn AdaptiveKController.record_verify(mut ctrl: AdaptiveKController, drafted:
             let next_steps = steps_in_active + 1
             if ctrl.ewma_accept < AUTO_LOW_THRESHOLD && next_steps >= 2 {
                 ctrl.phase = .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
+            } else if ctrl.ewma_accept >= AUTO_K5_THRESHOLD {
+                ctrl.phase = .Active { current_k: clamp_k(5, max_k), steps_in_active: next_steps }
+            } else if ctrl.ewma_accept >= AUTO_K4_THRESHOLD {
+                ctrl.phase = .Active { current_k: clamp_k(4, max_k), steps_in_active: next_steps }
             } else if ctrl.ewma_accept >= AUTO_HIGH_THRESHOLD {
                 ctrl.phase = .Active { current_k: clamp_k(3, max_k), steps_in_active: next_steps }
             } else {
@@ -1298,4 +1306,127 @@ pub fn verify_stochastic(
     let bonus = redquill_core.sampler.sample_next_token(bonus_row, cfg, mut rng)
     emitted.push(bonus)
     VerifyOutcome { accepted, emitted }
+}
+
+pub fn f32_to_ue4m3(x: f32) -> u8 {
+    if x <= 0.0 {
+        return 0
+    }
+    if x >= 448.0 {
+        return 0x7E
+    }
+    if x < 0.015625 {
+        let m = (x * 512.0 + 0.5).to_u32()
+        return if m > 7 { 8 } else { m.to_u8() }
+    }
+    let bits = std.f32.to_bits(x)
+    let fexp = ((bits >> 23) & 0xFF).to_i32() - 127
+    let ue_exp = (fexp + 7).to_u32()
+    let fman = bits & 0x7FFFFF
+    let rounded = (fman + 0x00080000) >> 20
+    if rounded >= 8 {
+        rounded = 0
+        ue_exp += 1
+    }
+    let code = (ue_exp << 3) | rounded
+    if code >= 0x7F { 0x7E } else { code.to_u8() }
+}
+
+pub fn ue4m3_to_f32(raw: u8) -> f32 {
+    let u = (raw & 0x7F).to_u32()
+    if u == 0x7F {
+        return 0.0
+    }
+    let exp = u >> 3
+    let man = u & 7
+    if exp == 0 {
+        man.to_f32() * 0.001953125
+    } else {
+        std.f32.from_bits(((exp + 120) << 23) | (man << 20))
+    }
+}
+
+priv fn quant_e2m1(x: f32) -> (u8, f32) {
+    let sign: u8 = if x < 0.0 { 8 } else { 0 }
+    let a = if x < 0.0 { -x } else { x }
+    let mag: u8 = 0
+    let dq: f32 = 0.0
+    if a < 0.25 { mag = 0; dq = 0.0 }
+    else if a < 0.75 { mag = 1; dq = 0.5 }
+    else if a < 1.25 { mag = 2; dq = 1.0 }
+    else if a < 1.75 { mag = 3; dq = 1.5 }
+    else if a < 2.5 { mag = 4; dq = 2.0 }
+    else if a < 3.5 { mag = 5; dq = 3.0 }
+    else if a < 5.0 { mag = 6; dq = 4.0 }
+    else { mag = 7; dq = 6.0 }
+    (sign | mag, if sign != 0 { -dq } else { dq })
+}
+
+pub fn quantize_nvfp4_row_4over6(row: [f32], mut dst: [u8]) -> f32 {
+    let n = row.len()
+    let nb64 = n / 64
+    let amax: f32 = 0.0
+    for i in 0..n {
+        let a = if row[i] < 0.0 { -row[i] } else { row[i] }
+        if a > amax {
+            amax = a
+        }
+    }
+    let raw_rs = amax / (4.0 * 448.0)
+    let row_scale: f32 = if raw_rs > 1.0e-12 { raw_rs } else { 1.0e-12 }
+
+    for b in 0..nb64 {
+        let boff = b * 36
+        for s in 0..4u64 {
+            let base = b * 64 + s * 16
+            let samax: f32 = 0.0
+            for j in 0..16u64 {
+                let a = if row[base + j] < 0.0 { -row[base + j] } else { row[base + j] }
+                if a > samax {
+                    samax = a
+                }
+            }
+            if samax <= 0.0 {
+                dst[boff + s] = 0
+                for j in 0..8u64 {
+                    dst[boff + 4 + s * 8 + j] = 0
+                }
+            } else {
+                let raw6 = f32_to_ue4m3(samax / (6.0 * row_scale))
+                let dec6 = ue4m3_to_f32(raw6) * row_scale
+                let inv6: f32 = if dec6 > 0.0 { 1.0 / dec6 } else { 0.0 }
+                let err6: f32 = 0.0
+                let q6: [u8; 16] = [0; 16]
+                for j in 0..16u64 {
+                    let v = row[base + j]
+                    let (code, dq) = quant_e2m1(v * inv6)
+                    q6[j] = code
+                    let diff = v - dq * dec6
+                    err6 += diff * diff
+                }
+
+                let raw4 = f32_to_ue4m3(samax / (4.0 * row_scale))
+                let dec4 = ue4m3_to_f32(raw4) * row_scale
+                let inv4: f32 = if dec4 > 0.0 { 1.0 / dec4 } else { 0.0 }
+                let err4: f32 = 0.0
+                let q4: [u8; 16] = [0; 16]
+                for j in 0..16u64 {
+                    let v = row[base + j]
+                    let (code, dq) = quant_e2m1(v * inv4)
+                    q4[j] = code
+                    let diff = v - dq * dec4
+                    err4 += diff * diff
+                }
+
+                let pick4 = err4 < err6
+                dst[boff + s] = if pick4 { raw4 } else { raw6 }
+                for j in 0..8u64 {
+                    let lo = if pick4 { q4[j] } else { q6[j] }
+                    let hi = if pick4 { q4[j + 8] } else { q6[j + 8] }
+                    dst[boff + 4 + s * 8 + j] = lo | (hi << 4)
+                }
+            }
+        }
+    }
+    row_scale
 }

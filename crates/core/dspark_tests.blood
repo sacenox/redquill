@@ -198,26 +198,37 @@ test "parses and validates 58-tensor DSpark GGUF" {
 }
 
 test "DraftMode parsing and AdaptiveKController transitions" {
-    assert DraftMode.parse("auto")? == .Auto { max_k: 3 }
+    assert DraftMode.parse("auto")? == .Auto { max_k: 5 }
     assert DraftMode.parse("0")? == .Off
     assert DraftMode.parse("off")? == .Off
     assert DraftMode.parse("2")? == .Fixed { k: 2 }
+    assert DraftMode.parse("5")? == .Fixed { k: 5 }
     assert DraftMode.parse("7")? == .Fixed { k: 7 }
     assert (try DraftMode.parse("8")).is_err()
     assert (try DraftMode.parse("wat")).is_err()
 
-    let ctrl = AdaptiveKController.new(.Auto { max_k: 3 })
+    let ctrl = AdaptiveKController.new(.Auto { max_k: 5 })
     assert ctrl.next_k() == 3
 
     ctrl.record_verify(3, 3)
     assert ctrl.next_k() == 3
 
-    ctrl.record_verify(3, 0)
-    ctrl.record_verify(3, 0)
-    ctrl.record_verify(3, 0)
+    ctrl.record_verify(3, 3)
+    assert ctrl.next_k() == 4
+
+    ctrl.record_verify(4, 4)
+    ctrl.record_verify(4, 4)
+    assert ctrl.next_k() == 5
+
+    ctrl.record_verify(5, 2)
+    assert ctrl.next_k() == 4
+
+    ctrl.record_verify(4, 0)
+    ctrl.record_verify(4, 0)
+    ctrl.record_verify(4, 0)
     assert ctrl.next_k() == 0
 
-    for _ in 0..23u32 {
+    for _ in 0..15u32 {
         ctrl.record_direct_token()
         assert ctrl.next_k() == 0
     }
@@ -227,17 +238,60 @@ test "DraftMode parsing and AdaptiveKController transitions" {
     ctrl.record_verify(2, 0)
     assert ctrl.next_k() == 0
 
-    for _ in 0..24u32 {
+    for _ in 0..16u32 {
         ctrl.record_direct_token()
     }
     assert ctrl.next_k() == 2
     ctrl.record_verify(2, 2)
     assert ctrl.next_k() == 3
 
-    let fixed = AdaptiveKController.new(.Fixed { k: 2 })
-    fixed.record_verify(2, 0)
-    fixed.record_verify(2, 0)
-    assert fixed.next_k() == 2
+    let capped = AdaptiveKController.new(.Auto { max_k: 4 })
+    capped.record_verify(3, 3)
+    capped.record_verify(3, 3)
+    capped.record_verify(4, 4)
+    capped.record_verify(4, 4)
+    assert capped.next_k() == 4
+
+    let fixed = AdaptiveKController.new(.Fixed { k: 5 })
+    fixed.record_verify(5, 0)
+    fixed.record_verify(5, 0)
+    assert fixed.next_k() == 5
+}
+
+test "NVFP4 4-over-6 decode-before-quantize preserves accuracy and small scales" {
+    let row: Vec<f32> = Vec.filled(64, 0.0)
+    for i in 0..64u64 {
+        let centered = i.to_f32() - 31.5
+        row[i] = centered * 0.0005
+    }
+    let qbuf: Vec<u8> = Vec.filled(36, 0)
+    let rs = quantize_nvfp4_row_4over6(row.view_of(), mut qbuf.slice_mut(0, 36))
+    assert rs > 0.0
+
+    let dq: Vec<f32> = Vec.filled(64, 0.0)
+    redquill_core.dequant.dequant_row(.Nvfp4, qbuf.view_of(), mut dq.slice_mut(0, 64))
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0..64u64 {
+        let a = row[i].to_f64()
+        let b = (dq[i] * rs).to_f64()
+        dot += a * b
+        na += a * a
+        nb += b * b
+    }
+    let cos = dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+    assert cos > 0.994
+
+    let zeros: Vec<f32> = Vec.filled(64, 0.0)
+    let qz: Vec<u8> = Vec.filled(36, 1)
+    let rsz = quantize_nvfp4_row_4over6(zeros.view_of(), mut qz.slice_mut(0, 36))
+    assert rsz > 0.0
+    let dqz: Vec<f32> = Vec.filled(64, 1.0)
+    redquill_core.dequant.dequant_row(.Nvfp4, qz.view_of(), mut dqz.slice_mut(0, 64))
+    for i in 0..64u64 {
+        assert dqz[i] == 0.0
+    }
 }
 
 test "SWA rewind safety invariant holds with slack" {
