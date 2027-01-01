@@ -34,6 +34,8 @@ pub linear struct DsparkDrafter {
     priv w2_q8_dev: u64
     pub kv_base: u64
     pub swa_kv_bytes: u64
+    pub one_full_kv_bytes: u64
+    pub full_kv_buf_count: u32
     priv kv_layers: Vec<DraftKvLayerDev>
     priv scratch_base: u64
     pub taps_buf: u64
@@ -80,6 +82,7 @@ pub linear struct DsparkDrafter {
     pub max_ctx: u32
     pub swa_cap: u32
     pub pending_ring_pos: u32
+    pub pending_ring_full_pos: u32
     pub pending_ring_start: u32
     pub pending_ring_count: u32
     pub total_vram_bytes: u64
@@ -243,6 +246,8 @@ pub fn DsparkDrafter.new(
         w2_q8_dev
         kv_base
         swa_kv_bytes
+        one_full_kv_bytes: one_full
+        full_kv_buf_count: (full_count * 2).to_u32()
         kv_layers
         scratch_base
         taps_buf: scratch_base + o_taps_buf
@@ -289,6 +294,7 @@ pub fn DsparkDrafter.new(
         max_ctx
         swa_cap
         pending_ring_pos: 0
+        pending_ring_full_pos: 0
         pending_ring_start: 0
         pending_ring_count: 0
         total_vram_bytes
@@ -305,8 +311,33 @@ pub fn DsparkDrafter.close(move d: DsparkDrafter) needs { redquill_hip_ffi.runti
 
 pub fn DsparkDrafter.reset(mut d: DsparkDrafter) {
     d.pending_ring_pos = 0
+    d.pending_ring_full_pos = 0
     d.pending_ring_start = 0
     d.pending_ring_count = 0
+}
+
+pub fn DsparkDrafter.compact_full_kv_drop(
+    d: DsparkDrafter,
+    start_idx: u32,
+    end_idx: u32,
+    tail_len: u32,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    if tail_len == 0 || d.full_kv_buf_count == 0 {
+        return
+    }
+    let kv_dim = d.config.head_count_kv * d.config.key_length
+    let st = redquill_hip_ffi.runtime.HipRtRaw.launch_compact_full_kv_drop(
+        d.ctx,
+        d.kv_base + d.swa_kv_bytes,
+        d.one_full_kv_bytes,
+        d.full_kv_buf_count,
+        0,
+        start_idx,
+        end_idx,
+        tail_len,
+        kv_dim,
+    )
+    redquill_hip_ffi.runtime.check_status(st, "dspark_compact_full_kv_drop")?
 }
 
 pub fn DsparkDrafter.f_rnn_bytes(d: DsparkDrafter) -> u64 {
@@ -320,6 +351,7 @@ pub fn DsparkDrafter.inject_from_taps(
     tap_ring_offset: u32,
     tap_ring_cap: u32,
     pos0: u32,
+    full_pos0: u32,
     m_tokens: u32,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     if m_tokens == 0 {
@@ -417,6 +449,7 @@ pub fn DsparkDrafter.inject_from_taps(
             kv.k_ptr,
             kv.v_ptr,
             pos0,
+            full_pos0,
             m_tokens,
             is_swa_u32,
             kv.capacity,
@@ -443,6 +476,7 @@ pub fn DsparkDrafter.flush_pending_ring(
         d.pending_ring_start,
         TAP_RING_CAP,
         d.pending_ring_pos,
+        d.pending_ring_full_pos,
         d.pending_ring_count,
     )?
     d.pending_ring_count = 0
@@ -452,6 +486,7 @@ priv fn run_draft_backbone(
     d: DsparkDrafter,
     anchor_id: u32,
     pos0: u32,
+    full_pos0: u32,
     k: u32,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     let cfg = d.config
@@ -509,6 +544,7 @@ priv fn run_draft_backbone(
             kv.k_ptr,
             kv.v_ptr,
             pos0,
+            full_pos0,
             m_blk,
             is_swa_u32,
             kv.capacity,
@@ -529,6 +565,7 @@ priv fn run_draft_backbone(
             kv.k_ptr,
             kv.v_ptr,
             pos0,
+            full_pos0,
             m_blk,
             is_swa_u32,
             cfg.sliding_window,
@@ -596,6 +633,7 @@ pub fn DsparkDrafter.draft_greedy(
     d: DsparkDrafter,
     anchor_id: u32,
     pos0: u32,
+    full_pos0: u32,
     k: u32,
     mut out_tokens: Vec<u32>,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
@@ -610,7 +648,7 @@ pub fn DsparkDrafter.draft_greedy(
     let rank = cfg.markov_rank
     let vocab = cfg.vocab_size
 
-    run_draft_backbone(d, anchor_id, pos0, k)?
+    run_draft_backbone(d, anchor_id, pos0, full_pos0, k)?
 
     let st_z = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(d.ctx, d.markov_state, rank.to_u64() * 4)
     redquill_hip_ffi.runtime.check_status(st_z, "dspark_zero_markov_state")?
@@ -672,6 +710,7 @@ pub fn DsparkDrafter.draft_stochastic(
     d: DsparkDrafter,
     anchor_id: u32,
     pos0: u32,
+    full_pos0: u32,
     k: u32,
     temperature: f32,
     mut rng: redquill_core.sampler.SamplerRng,
@@ -688,7 +727,7 @@ pub fn DsparkDrafter.draft_stochastic(
     let vocab = cfg.vocab_size
     let inv_temp: f32 = if temperature > 0.0 { 1.0 / temperature } else { 1.0 }
 
-    run_draft_backbone(d, anchor_id, pos0, k)?
+    run_draft_backbone(d, anchor_id, pos0, full_pos0, k)?
 
     let st_z = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(d.ctx, d.markov_state, rank.to_u64() * 4)
     redquill_hip_ffi.runtime.check_status(st_z, "dspark_zero_markov_state")?

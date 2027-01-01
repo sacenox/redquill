@@ -391,3 +391,61 @@ test "push_usage_and_timings records thinking_tokens and thinking_capped when en
     let s_uncapped = out_uncapped.into_str_lossy()
     assert s_uncapped.contains("\"thinking_tokens\":12,\"thinking_capped\":false")
 }
+
+test "chunked decoding rejects u64::MAX overflow, bad CRLF, and incomplete trailers" {
+    let valid = std.bytes.of_str("4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: ok\r\n\r\n")
+    let decoded = decode_chunked_bytes(valid.view_of())?
+    assert decoded.into_str_lossy() == "Wikipedia"
+
+    let overflow = std.bytes.of_str("1\r\nA\r\nffffffffffffffff\r\n")
+    let ov_res = try decode_chunked_bytes(overflow.view_of())
+    assert ov_res is .Err(.PayloadTooLarge)
+
+    let bad_crlf = std.bytes.of_str("1\r\nAXX0\r\n\r\n")
+    let crlf_res = try decode_chunked_bytes(bad_crlf.view_of())
+    assert crlf_res is .Err(.BadRequest { .. })
+
+    let missing_trailer_end = std.bytes.of_str("1\r\nA\r\n0\r\n")
+    let tr_res = try decode_chunked_bytes(missing_trailer_end.view_of())
+    assert tr_res is .Err(.BadRequest { .. })
+}
+
+test "CORS policy omits wildcard by default, reflects loopback origins, and honors --cors-origin" {
+    let evil = resolve_cors(.None, .Some("https://evil.example"))
+    assert evil.allow_origin is .None
+
+    let local = resolve_cors(.None, .Some("http://127.0.0.1:3000"))
+    assert local.allow_origin == .Some("http://127.0.0.1:3000")
+    assert local.vary_origin
+
+    let local_host = resolve_cors(.None, .Some("http://localhost:5173"))
+    assert local_host.allow_origin == .Some("http://localhost:5173")
+    assert local_host.vary_origin
+
+    let spoof = resolve_cors(.None, .Some("http://localhost.evil.com"))
+    assert spoof.allow_origin is .None
+
+    let explicit = resolve_cors(.Some("https://app.example"), .Some("https://evil.example"))
+    assert explicit.allow_origin == .Some("https://app.example")
+    assert !explicit.vary_origin
+
+    let args: [str; 6] = ["serve", "model.gguf", "--cors-origin", "http://127.0.0.1:3000", "--vision-hsaco", "vision.hsaco"]
+    let parsed = parse_serve_args(args)?
+    assert parsed.cors_origin == .Some("http://127.0.0.1:3000")
+}
+
+test "parse_chat_request and parse_completion_request enforce u64 seed and single-element prompt array" {
+    let neg_seed = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"seed\":-1}"
+    assert (try parse_chat_request(std.bytes.of_str(neg_seed).view_of(), "m", 1)).is_err()
+
+    let hi_seed = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"seed\":18446744073709551615}"
+    let req_hi = parse_chat_request(std.bytes.of_str(hi_seed).view_of(), "m", 1)?
+    assert req_hi.sampler.seed == std.u64.MAX
+
+    let one_prompt = "{\"prompt\":[\"hello\"]}"
+    let req1 = parse_completion_request(std.bytes.of_str(one_prompt).view_of(), "m", 1)?
+    assert req1.prompt == "hello"
+
+    let two_prompts = "{\"prompt\":[\"a\",\"b\"]}"
+    assert (try parse_completion_request(std.bytes.of_str(two_prompts).view_of(), "m", 1)).is_err()
+}

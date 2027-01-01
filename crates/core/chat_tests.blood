@@ -622,4 +622,22 @@ test "SoftThinkingController and apply_soft_thinking_mask enforce TMLv0 soft clo
     let tiny = SoftThinkingController.new(2, true)
     assert !tiny.allow_speculative(false, 0, 4)
     assert tiny.allow_speculative(false, 0, 2)
+    assert !budget.allow_speculative(false, 62, 4)
+    assert budget.allow_speculative(false, 61, 4)
+    assert !budget.allow_speculative(false, 64, 4)
+}
+
+test "tool JSON rejects trailing garbage/non-object args and invalid UTF-8 does not stall streaming" {
+    assert (try canonicalize_tool_args("bash", "{\"cmd\":\"ls\"} trailing")).is_err()
+    assert parse_tool_payload("bash", std.bytes.of_str("{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}} trailing").view_of(), 0).is_none()
+    assert parse_tool_payload("bash", std.bytes.of_str("{\"name\":\"bash\",\"args\":[1,2]}").view_of(), 0).is_none()
+    assert parse_tool_payload("bash", std.bytes.of_str("{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}}").view_of(), 0).is_some()
+
+    let p = OutputParser.new([])
+    let deltas: Vec<OutputDelta> = []
+    assert !feed_str(mut p, ID_CONTENT_TEXT, TOK_CONTENT_TEXT, true, mut deltas)
+    let bad_lead: [u8; 1] = [0x80]
+    assert !p.push_token(40, bad_lead, false, mut deltas)
+    assert !feed_str(mut p, 41, "ok", false, mut deltas)
+    assert deltas.len() >= 2
 }

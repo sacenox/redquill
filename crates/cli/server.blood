@@ -8,6 +8,8 @@ priv const DEFAULT_COMPLETION_MAX_TOKENS: u32 = 128
 priv const MAX_HEADER_BYTES: u64 = 65_536
 priv const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024
 priv const READ_CHUNK_BYTES: u64 = 16_384
+priv const SOCKET_READ_TIMEOUT_NS: u64 = 15_000_000_000
+priv const SOCKET_WRITE_TIMEOUT_NS: u64 = 30_000_000_000
 
 pub enum ServeArgError {
     Usage
@@ -18,6 +20,7 @@ pub enum ServeBackend {
     Hip {
         weight_mode: redquill_hip_ffi.runtime.WeightMode
         hsaco_path: Option<str>
+        vision_hsaco_path: Option<str>
         draft_path: Option<str>
         draft_mode: redquill_core.dspark.DraftMode
     }
@@ -30,6 +33,7 @@ pub struct ServeArgs {
     pub host: str
     pub port: u16
     pub max_ctx: u32
+    pub cors_origin: Option<str>
     pub backend: ServeBackend
 }
 
@@ -72,9 +76,11 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let has_weight_mode = false
     let hsaco_path: Option<str> = .None
+    let vision_hsaco_path: Option<str> = .None
     let draft_path: Option<str> = .None
     let draft_mode_opt: Option<redquill_core.dspark.DraftMode> = .None
     let max_ctx: u32 = DEFAULT_SERVE_MAX_CTX
+    let cors_origin: Option<str> = .None
 
     let i: u64 = 2
     while i < args.len() {
@@ -120,6 +126,18 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
             if i + 1 >= args.len() { fail ServeArgError.Usage }
             hsaco_path = .Some(args[i + 1].clone())
             i += 2
+        } else if flag == "--vision-hsaco" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            vision_hsaco_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--cors-origin" {
+            if i + 1 >= args.len() { fail ServeArgError.Usage }
+            let co = args[i + 1].trim()
+            if co.is_empty() || co.contains("\r") || co.contains("\n") {
+                fail ServeArgError.Message { text: "invalid --cors-origin value" }
+            }
+            cors_origin = .Some(co.clone())
+            i += 2
         } else if flag == "--mmproj" {
             if i + 1 >= args.len() { fail ServeArgError.Usage }
             mmproj_path = .Some(args[i + 1].clone())
@@ -151,13 +169,16 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
     }
 
     let backend: ServeBackend = if use_hip {
-        .Hip { weight_mode, hsaco_path, draft_path, draft_mode }
+        .Hip { weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode }
     } else {
         if has_weight_mode {
             fail ServeArgError.Message { text: "--weight-mode requires --backend hip" }
         }
         if hsaco_path is .Some(_) {
             fail ServeArgError.Message { text: "--hsaco requires --backend hip" }
+        }
+        if vision_hsaco_path is .Some(_) {
+            fail ServeArgError.Message { text: "--vision-hsaco requires --backend hip" }
         }
         if draft_path is .Some(_) {
             fail ServeArgError.Message { text: "--draft requires --backend hip" }
@@ -171,6 +192,7 @@ pub fn parse_serve_args(args: [str]) -> ServeArgs fails { ServeArgError } {
         host
         port
         max_ctx
+        cors_origin
         backend
     }
 }
@@ -500,6 +522,7 @@ priv fn ServeRuntime.prefill_multimodal_with_cache(
                         }
                         PrefillOutcome { first_tok, cached_tokens: cached }
                     }
+                    venc.sync_quiet()
                     free_server_vision_devs(enc_devs.view_of())
                     let prev_v = std.mem.replace(mut rt.vision, .Some(venc))
                     match move prev_v {
@@ -1012,6 +1035,8 @@ priv fn ServeRuntime.decode_speculative(
     mut ctrl: redquill_core.dspark.AdaptiveKController,
     mut spec_stats: redquill_core.dspark.SpecStats,
     stop_before_token: Option<u32>,
+    eos_token_id: Option<u32>,
+    max_emit: u32,
 ) -> Vec<u32> needs { std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } fails { InferError } {
     let b = std.mem.replace(mut rt.backend, .Closed)
     match move b {
@@ -1026,6 +1051,8 @@ priv fn ServeRuntime.decode_speculative(
                     mut spec_stats,
                     mut logits,
                     stop_before_token,
+                    eos_token_id,
+                    max_emit,
                 ) catch {
                     err => fail InferError.Engine { detail: err.describe() }
                 }
@@ -1051,9 +1078,39 @@ priv fn ServeRuntime.decode_speculative(
     }
 }
 
+priv fn ServeRuntime.rewind_last_speculative(
+    mut rt: ServeRuntime,
+    keep_committed: u32,
+) needs { std.sys.Stdio, redquill_hip_ffi.runtime.HipRtRaw } {
+    let b = std.mem.replace(mut rt.backend, .Closed)
+    match move b {
+        .Hip { engine, logits, draft_mode } => {
+            engine.rewind_last_speculative(keep_committed) catch {
+                err => std.sys.Stdio.eprintln("warn: speculative rewind failed: ${err.describe()}")
+            }
+            let prev = std.mem.replace(mut rt.backend, .Hip { engine, logits, draft_mode })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+        }
+        .Cpu { weights, state } => {
+            let prev = std.mem.replace(mut rt.backend, .Cpu { weights, state })
+            match move prev {
+                .Closed => {}
+                .Hip { engine: e2, .. } => e2.close()
+                .Cpu { .. } => {}
+            }
+        }
+        .Closed => {}
+    }
+}
+
 priv struct HttpRequest {
     method: str
     path: str
+    origin: Option<str>
     body: std.bytes.Bytes
 }
 
@@ -1061,6 +1118,7 @@ priv enum HttpReadError {
     Closed
     BadRequest { message: str }
     PayloadTooLarge
+    TimedOut
     Io
 }
 
@@ -1131,7 +1189,146 @@ priv fn parse_hex_u64(slice: [u8]) -> Option<u64> {
     .Some(acc)
 }
 
-priv fn read_chunked_body(fd: std.os.Fd, mut raw: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net } fails { HttpReadError } {
+priv fn wait_socket_ready(fd: std.os.Fd, writable: bool, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return false
+    }
+    let interest = if writable {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let reg_ok = match (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !reg_ok {
+        let closed = match (try std.sys.Poll.close(mut poller)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        return closed && false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let w_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))
+    let dereg_ok = match (try std.sys.Poll.deregister_fd(mut poller, fd.borrow())) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let close_ok = match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !dereg_ok || !close_ok {
+        return false
+    }
+    match w_res {
+        .Ok(n) => {
+            if n == 0 || events.is_empty() {
+                return false
+            }
+            let ev = events[0]
+            if writable {
+                ev.writable && !ev.error
+            } else {
+                ev.readable || ev.hangup || ev.error
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn recv_upto_timeout(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { HttpReadError } {
+    while true {
+        let r = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+        match r {
+            .Ok(n) => return n
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind == .WouldBlock {
+                    let now = std.perf.now_ns()
+                    if now >= deadline_ns {
+                        fail HttpReadError.TimedOut
+                    }
+                    if !wait_socket_ready(fd, false, deadline_ns - now) {
+                        fail HttpReadError.TimedOut
+                    }
+                } else {
+                    fail HttpReadError.Io
+                }
+            }
+        }
+    }
+    0
+}
+
+priv fn checked_chunk_size(cur_len: u64, chunk_len: u64) -> u64 fails { HttpReadError } {
+    if chunk_len > MAX_BODY_BYTES || cur_len > MAX_BODY_BYTES || chunk_len > MAX_BODY_BYTES - cur_len {
+        fail HttpReadError.PayloadTooLarge
+    }
+    cur_len + chunk_len
+}
+
+priv fn decode_chunked_bytes(raw_in: [u8]) -> std.bytes.Bytes fails { HttpReadError } {
+    let raw = std.bytes.Bytes.with_capacity(raw_in.len())
+    raw.push_bytes(raw_in)
+    let out = std.bytes.Bytes.new()
+    while true {
+        let .Some(line_end) = find_crlf(raw.view_of(), 0) else {
+            if raw.len() > MAX_HEADER_BYTES {
+                fail HttpReadError.BadRequest { message: "chunk size line too long" }
+            }
+            fail HttpReadError.BadRequest { message: "unexpected EOF while reading chunk size" }
+        }
+        let .Some(chunk_len) = parse_hex_u64(raw.view_range(0, line_end)) else {
+            fail HttpReadError.BadRequest { message: "invalid hex chunk size" }
+        }
+        raw.consume(line_end + 2)
+        if chunk_len == 0 {
+            let trailer_bytes: u64 = 0
+            while true {
+                let .Some(t_end) = find_crlf(raw.view_of(), 0) else {
+                    if raw.len() > MAX_HEADER_BYTES || trailer_bytes > MAX_HEADER_BYTES - raw.len() {
+                        fail HttpReadError.BadRequest { message: "chunked trailer exceeds 64 KiB limit" }
+                    }
+                    fail HttpReadError.BadRequest { message: "unexpected EOF in chunked trailers" }
+                }
+                let step = t_end + 2
+                raw.consume(step)
+                if t_end == 0 {
+                    break
+                }
+                if trailer_bytes > MAX_HEADER_BYTES - step {
+                    fail HttpReadError.BadRequest { message: "chunked trailer exceeds 64 KiB limit" }
+                }
+                trailer_bytes += step
+            }
+            break
+        }
+        let _ = checked_chunk_size(out.len(), chunk_len)?
+        let need = chunk_len + 2
+        if raw.len() < need {
+            fail HttpReadError.BadRequest { message: "unexpected EOF in chunked body" }
+        }
+        let view = raw.view_of()
+        if view[chunk_len] != 13 || view[chunk_len + 1] != 10 {
+            fail HttpReadError.BadRequest { message: "missing CRLF after chunk payload" }
+        }
+        out.push_bytes(raw.view_range(0, chunk_len))
+        raw.consume(need)
+    }
+    out
+}
+
+priv fn read_chunked_body(
+    fd: std.os.Fd,
+    mut raw: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { HttpReadError } {
     let out = std.bytes.Bytes.new()
     while true {
         let line_end: u64 = 0
@@ -1143,9 +1340,7 @@ priv fn read_chunked_body(fd: std.os.Fd, mut raw: std.bytes.Bytes) -> std.bytes.
             if raw.len() > MAX_HEADER_BYTES {
                 fail HttpReadError.BadRequest { message: "chunk size line too long" }
             }
-            let got = std.sys.Net.recv_upto(fd, mut raw, READ_CHUNK_BYTES) catch {
-                std.sys.IoError { .. } => fail HttpReadError.Io
-            }
+            let got = recv_upto_timeout(fd, mut raw, READ_CHUNK_BYTES, deadline_ns)?
             if got == 0 {
                 fail HttpReadError.BadRequest { message: "unexpected EOF while reading chunk size" }
             }
@@ -1155,21 +1350,47 @@ priv fn read_chunked_body(fd: std.os.Fd, mut raw: std.bytes.Bytes) -> std.bytes.
         }
         raw.consume(line_end + 2)
         if chunk_len == 0 {
+            let trailer_bytes: u64 = 0
+            while true {
+                let t_end: u64 = 0
+                while true {
+                    if find_crlf(raw.view_of(), 0) is .Some(pos) {
+                        t_end = pos
+                        break
+                    }
+                    if raw.len() > MAX_HEADER_BYTES || trailer_bytes > MAX_HEADER_BYTES - raw.len() {
+                        fail HttpReadError.BadRequest { message: "chunked trailer exceeds 64 KiB limit" }
+                    }
+                    let got = recv_upto_timeout(fd, mut raw, READ_CHUNK_BYTES, deadline_ns)?
+                    if got == 0 {
+                        fail HttpReadError.BadRequest { message: "unexpected EOF in chunked trailers" }
+                    }
+                }
+                let step = t_end + 2
+                raw.consume(step)
+                if t_end == 0 {
+                    break
+                }
+                if trailer_bytes > MAX_HEADER_BYTES - step {
+                    fail HttpReadError.BadRequest { message: "chunked trailer exceeds 64 KiB limit" }
+                }
+                trailer_bytes += step
+            }
             break
         }
-        if out.len() + chunk_len > MAX_BODY_BYTES {
-            fail HttpReadError.PayloadTooLarge
-        }
+        let _ = checked_chunk_size(out.len(), chunk_len)?
         let need = chunk_len + 2
         while raw.len() < need {
             let rem = need - raw.len()
             let want = if rem < READ_CHUNK_BYTES { rem } else { READ_CHUNK_BYTES }
-            let got = std.sys.Net.recv_upto(fd, mut raw, want) catch {
-                std.sys.IoError { .. } => fail HttpReadError.Io
-            }
+            let got = recv_upto_timeout(fd, mut raw, want, deadline_ns)?
             if got == 0 {
                 fail HttpReadError.BadRequest { message: "unexpected EOF in chunked body" }
             }
+        }
+        let view = raw.view_of()
+        if view[chunk_len] != 13 || view[chunk_len + 1] != 10 {
+            fail HttpReadError.BadRequest { message: "missing CRLF after chunk payload" }
         }
         out.push_bytes(raw.view_range(0, chunk_len))
         raw.consume(need)
@@ -1177,7 +1398,8 @@ priv fn read_chunked_body(fd: std.os.Fd, mut raw: std.bytes.Bytes) -> std.bytes.
     out
 }
 
-priv fn read_http_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fails { HttpReadError } {
+priv fn read_http_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net, std.sys.Poll } fails { HttpReadError } {
+    let deadline_ns = std.perf.now_ns() + SOCKET_READ_TIMEOUT_NS
     let raw = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0
     let body_start: u64 = 0
@@ -1191,9 +1413,7 @@ priv fn read_http_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fa
         if raw.len() >= MAX_HEADER_BYTES {
             fail HttpReadError.BadRequest { message: "HTTP headers exceed 64 KiB limit" }
         }
-        let got = std.sys.Net.recv_upto(fd, mut raw, READ_CHUNK_BYTES) catch {
-            std.sys.IoError { .. } => fail HttpReadError.Io
-        }
+        let got = recv_upto_timeout(fd, mut raw, READ_CHUNK_BYTES, deadline_ns)?
         if got == 0 {
             if raw.is_empty() {
                 fail HttpReadError.Closed
@@ -1224,6 +1444,7 @@ priv fn read_http_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fa
     let content_length: Option<u64> = .None
     let is_chunked = false
     let expect_continue = false
+    let origin: Option<str> = .None
 
     for i in 1..lines.len() {
         let line = lines[i].trim()
@@ -1253,27 +1474,29 @@ priv fn read_http_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fa
             if std.text.ascii_lower_str(val).contains("100-continue") {
                 expect_continue = true
             }
+        } else if std.text.eq_ignore_ascii_case(key, "origin") {
+            if !val.is_empty() && !val.contains("\r") && !val.contains("\n") {
+                origin = .Some(val.clone())
+            }
         }
     }
 
     raw.consume(body_start)
 
     if expect_continue {
-        let cont = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")
-        std.sys.Net.send(fd, cont.view_of()) catch {
-            std.sys.IoError { .. } => fail HttpReadError.Io
+        let cont = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))
+        if !send_all_timeout(fd, cont) {
+            fail HttpReadError.Io
         }
     }
 
     let body = if is_chunked {
-        read_chunked_body(fd, mut raw)?
+        read_chunked_body(fd, mut raw, deadline_ns)?
     } else if content_length is .Some(cl) {
         while raw.len() < cl {
             let rem = cl - raw.len()
             let want = if rem < READ_CHUNK_BYTES { rem } else { READ_CHUNK_BYTES }
-            let got = std.sys.Net.recv_upto(fd, mut raw, want) catch {
-                std.sys.IoError { .. } => fail HttpReadError.Io
-            }
+            let got = recv_upto_timeout(fd, mut raw, want, deadline_ns)?
             if got == 0 {
                 fail HttpReadError.BadRequest { message: "unexpected EOF while reading request body" }
             }
@@ -1289,7 +1512,70 @@ priv fn read_http_request(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net } fa
     HttpRequest {
         method
         path
+        origin
         body
+    }
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0 || bs.len() > 5 {
+        return false
+    }
+    for i in 0..bs.len() {
+        if bs[i] < 48 || bs[i] > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_loopback_origin(origin: str) -> bool {
+    let rest = if starts_with_icase(origin, "http://") {
+        origin[7..origin.len()]
+    } else if starts_with_icase(origin, "https://") {
+        origin[8..origin.len()]
+    } else {
+        return false
+    }
+    if rest == "localhost" || rest == "127.0.0.1" || rest == "[::1]" {
+        return true
+    }
+    if rest.starts_with("localhost:") {
+        return is_ascii_digits(rest[10..rest.len()])
+    }
+    if rest.starts_with("127.0.0.1:") {
+        return is_ascii_digits(rest[10..rest.len()])
+    }
+    if rest.starts_with("[::1]:") {
+        return is_ascii_digits(rest[6..rest.len()])
+    }
+    false
+}
+
+priv struct CorsPolicy {
+    allow_origin: Option<str>
+    vary_origin: bool
+}
+
+priv fn resolve_cors(configured: Option<str>, req_origin: Option<str>) -> CorsPolicy {
+    if configured is .Some(c) {
+        return CorsPolicy { allow_origin: .Some(c.clone()), vary_origin: false }
+    }
+    if req_origin is .Some(o) {
+        if is_loopback_origin(o) {
+            return CorsPolicy { allow_origin: .Some(o.clone()), vary_origin: true }
+        }
+    }
+    CorsPolicy { allow_origin: .None, vary_origin: false }
+}
+
+priv fn push_cors_headers(mut resp: std.bytes.Bytes, cors: CorsPolicy) {
+    if cors.allow_origin is .Some(ao) {
+        resp.push_str("Access-Control-Allow-Origin: $ao\r\n")
+        if cors.vary_origin {
+            resp.push_str("Vary: Origin\r\n")
+        }
     }
 }
 
@@ -1300,51 +1586,78 @@ priv fn status_reason(code: u16) -> str {
         400 => "Bad Request"
         404 => "Not Found"
         405 => "Method Not Allowed"
+        408 => "Request Timeout"
         413 => "Payload Too Large"
         500 => "Internal Server Error"
         _ => "Error"
     }
 }
 
-priv fn send_raw(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
-    std.sys.Net.send(fd, bytes) catch {
-        std.sys.IoError { .. } => return false
+priv fn send_all_timeout(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let total = tx.len()
+    let sent: u64 = 0
+    let start_ns = std.perf.now_ns()
+    while sent < total {
+        let r = try std.sys.Net.send_from(fd, tx, sent)
+        match r {
+            .Ok(n) => {
+                if n == 0 {
+                    return false
+                }
+                sent += n
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind == .WouldBlock {
+                    let elapsed = std.perf.now_ns() - start_ns
+                    if elapsed >= SOCKET_WRITE_TIMEOUT_NS {
+                        return false
+                    }
+                    if !wait_socket_ready(fd, true, SOCKET_WRITE_TIMEOUT_NS - elapsed) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
     }
     true
 }
 
-priv fn send_json(fd: std.os.Fd, status: u16, body: [u8]) needs { std.sys.Net } {
+priv fn send_json(fd: std.os.Fd, status: u16, body: [u8], cors: CorsPolicy) needs { std.sys.Net, std.sys.Poll } {
     let resp = std.bytes.Bytes.with_capacity(body.len() + 256)
     resp.push_str("HTTP/1.1 $status ${status_reason(status)}\r\n")
     resp.push_str("Content-Type: application/json\r\n")
     resp.push_str("Content-Length: ${body.len()}\r\n")
-    resp.push_str("Access-Control-Allow-Origin: *\r\n")
+    push_cors_headers(mut resp, cors)
     resp.push_str("Connection: close\r\n\r\n")
     resp.push_bytes(body)
-    let _ = send_raw(fd, resp.view_of())
+    let _ = send_all_timeout(fd, resp)
 }
 
-priv fn send_no_content_cors(fd: std.os.Fd) needs { std.sys.Net } {
+priv fn send_no_content_cors(fd: std.os.Fd, cors: CorsPolicy) needs { std.sys.Net, std.sys.Poll } {
     let resp = std.bytes.Bytes.new()
     resp.push_str("HTTP/1.1 204 No Content\r\n")
-    resp.push_str("Access-Control-Allow-Origin: *\r\n")
-    resp.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
-    resp.push_str("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+    push_cors_headers(mut resp, cors)
+    if cors.allow_origin is .Some(_) {
+        resp.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+        resp.push_str("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+    }
     resp.push_str("Connection: close\r\n\r\n")
-    let _ = send_raw(fd, resp.view_of())
+    let _ = send_all_timeout(fd, resp)
 }
 
-priv fn send_error(fd: std.os.Fd, status: u16, err_type: str, message: str) needs { std.sys.Net } {
+priv fn send_error(fd: std.os.Fd, status: u16, err_type: str, message: str, cors: CorsPolicy) needs { std.sys.Net, std.sys.Poll } {
     let body = std.bytes.Bytes.with_capacity(message.len() + 96)
     body.push_str("{\"error\":{\"message\":")
     std.json.push_str(mut body, message)
     body.push_str(",\"type\":")
     std.json.push_str(mut body, err_type)
     body.push_str("}}")
-    send_json(fd, status, body.view_of())
+    send_json(fd, status, body.view_of(), cors)
 }
 
-priv fn send_method_not_allowed(fd: std.os.Fd, allow: str) needs { std.sys.Net } {
+priv fn send_method_not_allowed(fd: std.os.Fd, allow: str, cors: CorsPolicy) needs { std.sys.Net, std.sys.Poll } {
     let body = std.bytes.Bytes.new()
     body.push_str("{\"error\":{\"message\":\"method not allowed; allowed: $allow\",\"type\":\"method_not_allowed\"}}")
     let resp = std.bytes.Bytes.with_capacity(body.len() + 256)
@@ -1352,36 +1665,48 @@ priv fn send_method_not_allowed(fd: std.os.Fd, allow: str) needs { std.sys.Net }
     resp.push_str("Allow: $allow\r\n")
     resp.push_str("Content-Type: application/json\r\n")
     resp.push_str("Content-Length: ${body.len()}\r\n")
-    resp.push_str("Access-Control-Allow-Origin: *\r\n")
+    push_cors_headers(mut resp, cors)
     resp.push_str("Connection: close\r\n\r\n")
     resp.push_bytes(body.view_of())
-    let _ = send_raw(fd, resp.view_of())
+    let _ = send_all_timeout(fd, resp)
 }
 
-priv fn send_sse_headers(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+priv fn send_sse_headers(fd: std.os.Fd, cors: CorsPolicy) -> bool needs { std.sys.Net, std.sys.Poll } {
     let hdr = std.bytes.Bytes.new()
     hdr.push_str("HTTP/1.1 200 OK\r\n")
     hdr.push_str("Content-Type: text/event-stream\r\n")
     hdr.push_str("Cache-Control: no-cache\r\n")
-    hdr.push_str("Access-Control-Allow-Origin: *\r\n")
+    push_cors_headers(mut hdr, cors)
     hdr.push_str("Transfer-Encoding: chunked\r\n")
     hdr.push_str("Connection: close\r\n\r\n")
-    send_raw(fd, hdr.view_of())
+    send_all_timeout(fd, hdr)
 }
 
-priv fn send_sse_data(fd: std.os.Fd, json_payload: [u8]) -> bool needs { std.sys.Net } {
+priv fn send_sse_data(fd: std.os.Fd, json_payload: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
     let payload_len = 6 + json_payload.len() + 2
     let frame = std.bytes.Bytes.with_capacity(payload_len + 32)
     frame.push_hex(payload_len, 1, .Lower)
     frame.push_str("\r\ndata: ")
     frame.push_bytes(json_payload)
     frame.push_str("\n\n\r\n")
-    send_raw(fd, frame.view_of())
+    send_all_timeout(fd, frame)
 }
 
-priv fn send_sse_done(fd: std.os.Fd) -> bool needs { std.sys.Net } {
-    let done = std.bytes.of_str("e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
-    send_raw(fd, done.view_of())
+priv fn send_sse_done(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let done = std.bytes.Bytes.from_vec(std.bytes.of_str("e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n"))
+    send_all_timeout(fd, done)
+}
+
+priv fn send_sse_error(fd: std.os.Fd, err_type: str, message: str) needs { std.sys.Net, std.sys.Poll } {
+    let payload = std.bytes.Bytes.with_capacity(message.len() + 96)
+    payload.push_str("{\"error\":{\"message\":")
+    std.json.push_str(mut payload, message)
+    payload.push_str(",\"type\":")
+    std.json.push_str(mut payload, err_type)
+    payload.push_str("}}")
+    let _ = send_sse_data(fd, payload.view_of())
+    let term = std.bytes.Bytes.from_vec(std.bytes.of_str("0\r\n\r\n"))
+    let _ = send_all_timeout(fd, term)
 }
 
 priv fn unix_timestamp_s() -> u64 needs { std.sys.Clock } {
@@ -1554,10 +1879,10 @@ priv fn cursor_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { ReqP
     if kind is .Null {
         return .None
     }
-    let v = fc.as_i64() catch {
-        err => fail ReqParseError.Bad { message: "field '$key' must be an integer: ${err.format()}" }
+    let v = fc.as_u64() catch {
+        err => fail ReqParseError.Bad { message: "field '$key' must be a non-negative u64 integer: ${err.format()}" }
     }
-    .Some(v.to_u64())
+    .Some(v)
 }
 
 priv fn cursor_opt_bool(c: std.json.Cursor, key: str, default_val: bool) -> bool fails { ReqParseError } {
@@ -2335,9 +2660,16 @@ priv fn parse_completion_request(
             let .Some(elem) = first else {
                 fail ReqParseError.Bad { message: "'prompt' array must not be empty" }
             }
-            elem.as_str() catch {
+            let s = elem.as_str() catch {
                 err => fail ReqParseError.Bad { message: "'prompt' array entry must be a string: ${err.format()}" }
             }
+            let second = iter.next_elem() catch {
+                err => fail ReqParseError.Bad { message: "invalid 'prompt' array: ${err.format()}" }
+            }
+            if second is .Some(_) {
+                fail ReqParseError.Bad { message: "batch 'prompt' arrays with more than 1 element are not supported" }
+            }
+            s
         }
         _ => fail ReqParseError.Bad { message: "'prompt' must be a string" }
     }
@@ -2382,7 +2714,7 @@ priv fn send_chat_chunk_delta(
     created: u64,
     model: str,
     delta: redquill_core.chat.OutputDelta,
-) -> bool needs { std.sys.Net } {
+) -> bool needs { std.sys.Net, std.sys.Poll } {
     let chunk = std.bytes.Bytes.with_capacity(256)
     chunk.push_str("{\"id\":")
     std.json.push_str(mut chunk, req_id)
@@ -2415,7 +2747,7 @@ priv fn send_chat_role_chunk(
     req_id: str,
     created: u64,
     model: str,
-) -> bool needs { std.sys.Net } {
+) -> bool needs { std.sys.Net, std.sys.Poll } {
     let chunk = std.bytes.Bytes.with_capacity(192)
     chunk.push_str("{\"id\":")
     std.json.push_str(mut chunk, req_id)
@@ -2445,7 +2777,7 @@ priv fn send_chat_final_chunk(
     grammar_mask_tokens: u64,
     grammar_mask_us_per_tok: f64,
     thinking: ThinkingTimings,
-) -> bool needs { std.sys.Net } {
+) -> bool needs { std.sys.Net, std.sys.Poll } {
     let chunk = std.bytes.Bytes.with_capacity(256)
     chunk.push_str("{\"id\":")
     std.json.push_str(mut chunk, req_id)
@@ -2478,19 +2810,20 @@ priv fn handle_chat_completions(
     body: [u8],
     mut rt: ServeRuntime,
     req_seq: u64,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    cors: CorsPolicy,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
     let default_model = rt.model_name()
     let fallback_seed = std.time.wall_ns().to_u64()
     let req = parse_chat_request(body, default_model, fallback_seed) catch {
         ReqParseError.Bad { message } => {
-            send_error(fd, 400, "invalid_request_error", message)
+            send_error(fd, 400, "invalid_request_error", message, cors)
             return
         }
     }
 
     validate_vision_enabled(req.image_urls.view_of(), rt.has_vision()) catch {
         ReqParseError.Bad { message } => {
-            send_error(fd, 400, "invalid_request_error", message)
+            send_error(fd, 400, "invalid_request_error", message, cors)
             return
         }
     }
@@ -2502,7 +2835,7 @@ priv fn handle_chat_completions(
         rt.tok,
     ) catch {
         err => {
-            send_error(fd, 400, "invalid_request_error", err.describe())
+            send_error(fd, 400, "invalid_request_error", err.describe(), cors)
             return
         }
     }
@@ -2514,7 +2847,7 @@ priv fn handle_chat_completions(
         merge_size,
     ) catch {
         ReqParseError.Bad { message } => {
-            send_error(fd, 400, "invalid_request_error", message)
+            send_error(fd, 400, "invalid_request_error", message, cors)
             return
         }
     }
@@ -2522,11 +2855,11 @@ priv fn handle_chat_completions(
     let n_prompt = prompt_ids.len()
     let max_ctx = rt.max_ctx().to_u64()
     if n_prompt == 0 {
-        send_error(fd, 400, "invalid_request_error", "rendered prompt encoded to 0 tokens")
+        send_error(fd, 400, "invalid_request_error", "rendered prompt encoded to 0 tokens", cors)
         return
     }
     if n_prompt >= max_ctx {
-        send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx")
+        send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx", cors)
         return
     }
 
@@ -2544,11 +2877,11 @@ priv fn handle_chat_completions(
         mut rng,
     ) catch {
         InferError.Engine { detail } => {
-            send_error(fd, 500, "server_error", "prefill failed: $detail")
+            send_error(fd, 500, "server_error", "prefill failed: $detail", cors)
             return
         }
         InferError.Tokenizer { detail } => {
-            send_error(fd, 500, "server_error", "tokenizer failed: $detail")
+            send_error(fd, 500, "server_error", "tokenizer failed: $detail", cors)
             return
         }
     }
@@ -2557,7 +2890,7 @@ priv fn handle_chat_completions(
     let cached_tokens = prefill_out.cached_tokens
 
     if req.stream {
-        if !send_sse_headers(fd) {
+        if !send_sse_headers(fd, cors) {
             return
         }
         if !send_chat_role_chunk(fd, req_id, created, req.model) {
@@ -2583,6 +2916,7 @@ priv fn handle_chat_completions(
     let completion_tokens: u64 = 0
     let decode_forwards: u64 = 0
     let client_alive = true
+    let stream_errored = false
     let has_spec = rt.has_speculative()
     let spec_stats = redquill_core.dspark.SpecStats.zero()
     let tool_grammar_opt: Option<redquill_core.tool_grammar.ToolCallGrammar> = if !req.tools.is_empty() && req.tool_grammar {
@@ -2595,10 +2929,11 @@ priv fn handle_chat_completions(
                     .Tokenizer { detail } => detail
                 }
                 if !req.stream {
-                    send_error(fd, 500, "server_error", "tool grammar init failed: $msg")
+                    send_error(fd, 500, "server_error", "tool grammar init failed: $msg", cors)
                     return
                 }
-                .None
+                send_sse_error(fd, "server_error", "tool grammar init failed: $msg")
+                return
             }
         }
     } else {
@@ -2622,9 +2957,11 @@ priv fn handle_chat_completions(
         let is_special0 = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
             err => {
                 if !req.stream {
-                    send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                    send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
                     return
                 }
+                send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
+                stream_errored = true
                 stopped = true
                 false
             }
@@ -2670,6 +3007,7 @@ priv fn handle_chat_completions(
                 .None => false
             }
             let soft_mask = soft_thinking.next_mask(parser.in_thinking(), parser.thinking_token_count())
+            let used_spec = false
             let batch_res: Result<Vec<u32>, InferError> = if grammar_active {
                 let tg_taken = std.mem.replace(mut tool_grammar_opt, .None)
                 match move tg_taken {
@@ -2700,6 +3038,7 @@ priv fn handle_chat_completions(
                 parser.thinking_token_count(),
                 spec_ctrl.next_k() + 1,
             ) {
+                used_spec = true
                 try rt.decode_speculative(
                     fed_id,
                     req.sampler,
@@ -2708,6 +3047,8 @@ priv fn handle_chat_completions(
                     mut spec_ctrl,
                     mut spec_stats,
                     spec_stop_before,
+                    .Some(redquill_core.chat.ID_EOS_END_SAMPLING),
+                    max_steps - step,
                 )
             } else {
                 let next_r = try rt.decode_next(fed_id, req.sampler, mut rng)
@@ -2720,27 +3061,27 @@ priv fn handle_chat_completions(
             let emitted = match move batch_res {
                 .Ok(v) => v
                 .Err(err) => {
+                    let msg = match err {
+                        .Engine { detail } => detail
+                        .Tokenizer { detail } => detail
+                    }
                     if !req.stream {
-                        let msg = match err {
-                            .Engine { detail } => detail
-                            .Tokenizer { detail } => detail
-                        }
-                        send_error(fd, 500, "server_error", "decode failed: $msg")
+                        send_error(fd, 500, "server_error", "decode failed: $msg", cors)
                         return
                     }
+                    send_sse_error(fd, "server_error", "decode failed: $msg")
+                    stream_errored = true
                     break
                 }
             }
-            fed_tokens.push(fed_id)
-            for ei in 0..(emitted.len() - 1) {
-                fed_tokens.push(emitted[ei])
-            }
+            let consumed: u32 = 0
             for ei in 0..emitted.len() {
                 if step >= max_steps {
                     stopped = true
                     break
                 }
                 let tid = emitted[ei]
+                consumed = (ei + 1).to_u32()
                 if !(soft_mask is .None) {
                     soft_thinking.on_masked_token(soft_mask, tid)
                 }
@@ -2749,9 +3090,11 @@ priv fn handle_chat_completions(
                 let is_special = rt.append_token_bytes(tid, mut tok_buf) catch {
                     err => {
                         if !req.stream {
-                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
                             return
                         }
+                        send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
+                        stream_errored = true
                         stopped = true
                         break
                     }
@@ -2793,8 +3136,21 @@ priv fn handle_chat_completions(
                     break
                 }
             }
-            cur_tok = emitted[emitted.len() - 1]
+            if consumed > 0 {
+                if used_spec && consumed < emitted.len().to_u32() {
+                    rt.rewind_last_speculative(consumed)
+                }
+                fed_tokens.push(fed_id)
+                for fi in 0..(consumed - 1).to_u64() {
+                    fed_tokens.push(emitted[fi])
+                }
+                cur_tok = emitted[(consumed - 1).to_u64()]
+            }
         }
+    }
+
+    if stream_errored {
+        return
     }
 
     let grammar_mask_tokens: u64 = match tool_grammar_opt {
@@ -2891,7 +3247,7 @@ priv fn handle_chat_completions(
         thinking_timings,
     )
     out.push_byte('}')
-    send_json(fd, 200, out.view_of())
+    send_json(fd, 200, out.view_of(), cors)
 }
 
 priv fn send_completion_chunk(
@@ -2910,7 +3266,7 @@ priv fn send_completion_chunk(
     decode_ns: u64,
     has_spec: bool,
     spec_stats: redquill_core.dspark.SpecStats,
-) -> bool needs { std.sys.Net } {
+) -> bool needs { std.sys.Net, std.sys.Poll } {
     let chunk = std.bytes.Bytes.with_capacity(text.len() + 256)
     chunk.push_str("{\"id\":")
     std.json.push_str(mut chunk, req_id)
@@ -2942,12 +3298,13 @@ priv fn handle_completions(
     body: [u8],
     mut rt: ServeRuntime,
     req_seq: u64,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    cors: CorsPolicy,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
     let default_model = rt.model_name()
     let fallback_seed = std.time.wall_ns().to_u64()
     let req = parse_completion_request(body, default_model, fallback_seed) catch {
         ReqParseError.Bad { message } => {
-            send_error(fd, 400, "invalid_request_error", message)
+            send_error(fd, 400, "invalid_request_error", message, cors)
             return
         }
     }
@@ -2956,11 +3313,11 @@ priv fn handle_completions(
     let n_prompt = prompt_ids.len()
     let max_ctx = rt.max_ctx().to_u64()
     if n_prompt == 0 {
-        send_error(fd, 400, "invalid_request_error", "prompt encoded to 0 tokens")
+        send_error(fd, 400, "invalid_request_error", "prompt encoded to 0 tokens", cors)
         return
     }
     if n_prompt >= max_ctx {
-        send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx")
+        send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx", cors)
         return
     }
 
@@ -2974,11 +3331,11 @@ priv fn handle_completions(
     let prefill_timer = std.time.Timer.start()
     let prefill_out = rt.prefill_with_cache(prompt_ids.view_of(), req.sampler, mut rng) catch {
         InferError.Engine { detail } => {
-            send_error(fd, 500, "server_error", "prefill failed: $detail")
+            send_error(fd, 500, "server_error", "prefill failed: $detail", cors)
             return
         }
         InferError.Tokenizer { detail } => {
-            send_error(fd, 500, "server_error", "tokenizer failed: $detail")
+            send_error(fd, 500, "server_error", "tokenizer failed: $detail", cors)
             return
         }
     }
@@ -2987,7 +3344,7 @@ priv fn handle_completions(
     let cached_tokens = prefill_out.cached_tokens
 
     if req.stream {
-        if !send_sse_headers(fd) {
+        if !send_sse_headers(fd, cors) {
             return
         }
     }
@@ -3003,6 +3360,7 @@ priv fn handle_completions(
     let decode_forwards: u64 = 0
     let stopped_eos = false
     let client_alive = true
+    let stream_errored = false
     let has_spec = rt.has_speculative()
     let spec_stats = redquill_core.dspark.SpecStats.zero()
     let decode_timer = std.time.Timer.start()
@@ -3023,9 +3381,11 @@ priv fn handle_completions(
                 let _ = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
                     err => {
                         if !req.stream {
-                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
                             return
                         }
+                        send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
+                        stream_errored = true
                         stopped = true
                         false
                     }
@@ -3064,31 +3424,33 @@ priv fn handle_completions(
                     mut spec_ctrl,
                     mut spec_stats,
                     .None,
+                    .Some(eos_id),
+                    max_steps - step,
                 )
                 let emitted = match move batch_res {
                     .Ok(v) => v
                     .Err(err) => {
+                        let msg = match err {
+                            .Engine { detail } => detail
+                            .Tokenizer { detail } => detail
+                        }
                         if !req.stream {
-                            let msg = match err {
-                                .Engine { detail } => detail
-                                .Tokenizer { detail } => detail
-                            }
-                            send_error(fd, 500, "server_error", "decode failed: $msg")
+                            send_error(fd, 500, "server_error", "decode failed: $msg", cors)
                             return
                         }
+                        send_sse_error(fd, "server_error", "decode failed: $msg")
+                        stream_errored = true
                         break
                     }
                 }
-                fed_tokens.push(fed_id)
-                for ei in 0..(emitted.len() - 1) {
-                    fed_tokens.push(emitted[ei])
-                }
+                let consumed: u32 = 0
                 for ei in 0..emitted.len() {
                     if step >= max_steps {
                         stopped = true
                         break
                     }
                     let tid = emitted[ei]
+                    consumed = (ei + 1).to_u32()
                     decode_forwards += 1
                     if tid == eos_id {
                         stopped_eos = true
@@ -3099,9 +3461,11 @@ priv fn handle_completions(
                     let _ = rt.append_token_bytes(tid, mut tok_buf) catch {
                         err => {
                             if !req.stream {
-                                send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                                send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
                                 return
                             }
+                            send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
+                            stream_errored = true
                             stopped = true
                             break
                         }
@@ -3129,7 +3493,16 @@ priv fn handle_completions(
                         break
                     }
                 }
-                cur_tok = emitted[emitted.len() - 1]
+                if consumed > 0 {
+                    if consumed < emitted.len().to_u32() {
+                        rt.rewind_last_speculative(consumed)
+                    }
+                    fed_tokens.push(fed_id)
+                    for fi in 0..(consumed - 1).to_u64() {
+                        fed_tokens.push(emitted[fi])
+                    }
+                    cur_tok = emitted[(consumed - 1).to_u64()]
+                }
             }
         } else {
             while step < max_steps {
@@ -3143,14 +3516,16 @@ priv fn handle_completions(
                             cur_tok = id
                         }
                         .Err(err) => {
+                            let msg = match err {
+                                .Engine { detail } => detail
+                                .Tokenizer { detail } => detail
+                            }
                             if !req.stream {
-                                let msg = match err {
-                                    .Engine { detail } => detail
-                                    .Tokenizer { detail } => detail
-                                }
-                                send_error(fd, 500, "server_error", "decode failed: $msg")
+                                send_error(fd, 500, "server_error", "decode failed: $msg", cors)
                                 return
                             }
+                            send_sse_error(fd, "server_error", "decode failed: $msg")
+                            stream_errored = true
                             break
                         }
                     }
@@ -3165,9 +3540,11 @@ priv fn handle_completions(
                 let _ = rt.append_token_bytes(cur_tok, mut tok_buf) catch {
                     err => {
                         if !req.stream {
-                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}")
+                            send_error(fd, 500, "server_error", "token decode failed: ${err.describe()}", cors)
                             return
                         }
+                        send_sse_error(fd, "server_error", "token decode failed: ${err.describe()}")
+                        stream_errored = true
                         break
                     }
                 }
@@ -3193,6 +3570,10 @@ priv fn handle_completions(
                 step += 1
             }
         }
+    }
+
+    if stream_errored {
+        return
     }
 
     let tail = filter.finish()
@@ -3250,75 +3631,86 @@ priv fn handle_completions(
         prefill_ns, decode_ns, has_spec, spec_stats, 0, 0.0, no_thinking_timings(),
     )
     out.push_byte('}')
-    send_json(fd, 200, out.view_of())
+    send_json(fd, 200, out.view_of(), cors)
 }
 
 priv fn handle_kv_reset(
     fd: std.os.Fd,
     mut rt: ServeRuntime,
-) needs { std.sys.Net, redquill_hip_ffi.runtime.HipRtRaw } {
+    cors: CorsPolicy,
+) needs { std.sys.Net, std.sys.Poll, redquill_hip_ffi.runtime.HipRtRaw } {
     rt.reset_kv() catch {
         InferError.Engine { detail } => {
-            send_error(fd, 500, "server_error", "kv reset failed: $detail")
+            send_error(fd, 500, "server_error", "kv reset failed: $detail", cors)
             return
         }
         InferError.Tokenizer { detail } => {
-            send_error(fd, 500, "server_error", "kv reset failed: $detail")
+            send_error(fd, 500, "server_error", "kv reset failed: $detail", cors)
             return
         }
     }
     let out = format_kv_reset_response()
-    send_json(fd, 200, out.view_of())
+    send_json(fd, 200, out.view_of(), cors)
 }
 
 priv fn handle_kv_drop(
     fd: std.os.Fd,
     body: [u8],
     mut rt: ServeRuntime,
-) needs { std.sys.Net, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
+    cors: CorsPolicy,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
     let req = parse_kv_drop_request(body) catch {
         ReqParseError.Bad { message } => {
-            send_error(fd, 400, "invalid_request_error", message)
+            send_error(fd, 400, "invalid_request_error", message, cors)
             return
         }
     }
     let outcome = rt.drop_kv(req.start_pos, req.end_pos) catch {
         KvDropRuntimeError.BadRange { detail } => {
-            send_error(fd, 400, "invalid_request_error", detail)
+            send_error(fd, 400, "invalid_request_error", detail, cors)
             return
         }
         KvDropRuntimeError.Engine { detail } => {
-            send_error(fd, 500, "server_error", "kv drop failed: $detail")
+            send_error(fd, 500, "server_error", "kv drop failed: $detail", cors)
             return
         }
     }
     let out = format_kv_drop_response(outcome)
-    send_json(fd, 200, out.view_of())
+    send_json(fd, 200, out.view_of(), cors)
 }
 
 priv fn handle_tokenize(
     fd: std.os.Fd,
     body: [u8],
     rt: ServeRuntime,
-) needs { std.sys.Net } {
+    cors: CorsPolicy,
+) needs { std.sys.Net, std.sys.Poll } {
     let req = parse_tokenize_request(body) catch {
         ReqParseError.Bad { message } => {
-            send_error(fd, 400, "invalid_request_error", message)
+            send_error(fd, 400, "invalid_request_error", message, cors)
             return
+        }
+    }
+    if req is .Chat { prompt } {
+        validate_vision_enabled(prompt.image_urls.view_of(), rt.has_vision()) catch {
+            ReqParseError.Bad { message } => {
+                send_error(fd, 400, "invalid_request_error", message, cors)
+                return
+            }
         }
     }
     let (patch_size, merge_size) = rt.vision_grid_params()
     let tokens = tokenize_request_with_vision(req, rt.tok, patch_size, merge_size) catch {
         ReqParseError.Bad { message } => {
-            send_error(fd, 400, "invalid_request_error", message)
+            send_error(fd, 400, "invalid_request_error", message, cors)
             return
         }
     }
     let out = format_tokenize_response(tokens.view_of())
-    send_json(fd, 200, out.view_of())
+    send_json(fd, 200, out.view_of(), cors)
 }
 
-priv fn handle_health(fd: std.os.Fd, rt: ServeRuntime) needs { std.sys.Net } {
+priv fn handle_health(fd: std.os.Fd, rt: ServeRuntime, cors: CorsPolicy) needs { std.sys.Net, std.sys.Poll } {
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_str("{\"status\":\"ok\",\"model\":")
     std.json.push_str(mut out, rt.model_name())
@@ -3327,10 +3719,10 @@ priv fn handle_health(fd: std.os.Fd, rt: ServeRuntime) needs { std.sys.Net } {
     out.push_str(",\"vision\":")
     out.push_str(if rt.has_vision() { "true" } else { "false" })
     out.push_byte('}')
-    send_json(fd, 200, out.view_of())
+    send_json(fd, 200, out.view_of(), cors)
 }
 
-priv fn handle_models(fd: std.os.Fd, rt: ServeRuntime, started_at: u64) needs { std.sys.Net } {
+priv fn handle_models(fd: std.os.Fd, rt: ServeRuntime, started_at: u64, cors: CorsPolicy) needs { std.sys.Net, std.sys.Poll } {
     let out = std.bytes.Bytes.with_capacity(192)
     out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
     std.json.push_str(mut out, rt.model_name())
@@ -3339,7 +3731,7 @@ priv fn handle_models(fd: std.os.Fd, rt: ServeRuntime, started_at: u64) needs { 
     out.push_str(",\"owned_by\":\"redquill\",\"vision\":")
     out.push_str(if rt.has_vision() { "true" } else { "false" })
     out.push_str("}]}")
-    send_json(fd, 200, out.view_of())
+    send_json(fd, 200, out.view_of(), cors)
 }
 
 priv fn handle_connection(
@@ -3347,91 +3739,98 @@ priv fn handle_connection(
     mut rt: ServeRuntime,
     started_at: u64,
     mut req_seq: u64,
-) needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    cors_origin: Option<str>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, redquill_hip_ffi.runtime.HipRtRaw } {
+    let no_cors = resolve_cors(cors_origin, .None)
     let req = read_http_request(fd) catch {
         HttpReadError.Closed => return
         HttpReadError.Io => return
+        HttpReadError.TimedOut => {
+            send_error(fd, 408, "timeout_error", "request timed out", no_cors)
+            return
+        }
         HttpReadError.PayloadTooLarge => {
-            send_error(fd, 413, "invalid_request_error", "request body exceeds 16 MiB limit")
+            send_error(fd, 413, "invalid_request_error", "request body exceeds 16 MiB limit", no_cors)
             return
         }
         HttpReadError.BadRequest { message } => {
-            send_error(fd, 400, "invalid_request_error", message)
+            send_error(fd, 400, "invalid_request_error", message, no_cors)
             return
         }
     }
+    let cors = resolve_cors(cors_origin, req.origin)
 
     if req.method == "OPTIONS" {
-        send_no_content_cors(fd)
+        send_no_content_cors(fd, cors)
         return
     }
 
     if req.path == "/health" {
         if req.method != "GET" {
-            send_method_not_allowed(fd, "GET, OPTIONS")
+            send_method_not_allowed(fd, "GET, OPTIONS", cors)
             return
         }
-        handle_health(fd, rt)
+        handle_health(fd, rt, cors)
         return
     }
 
     if req.path == "/v1/models" {
         if req.method != "GET" {
-            send_method_not_allowed(fd, "GET, OPTIONS")
+            send_method_not_allowed(fd, "GET, OPTIONS", cors)
             return
         }
-        handle_models(fd, rt, started_at)
+        handle_models(fd, rt, started_at, cors)
         return
     }
 
     if req.path == "/v1/chat/completions" {
         if req.method != "POST" {
-            send_method_not_allowed(fd, "POST, OPTIONS")
+            send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
         req_seq += 1
-        handle_chat_completions(fd, req.body.view_of(), mut rt, req_seq)
+        handle_chat_completions(fd, req.body.view_of(), mut rt, req_seq, cors)
         return
     }
 
     if req.path == "/v1/completions" {
         if req.method != "POST" {
-            send_method_not_allowed(fd, "POST, OPTIONS")
+            send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
         req_seq += 1
-        handle_completions(fd, req.body.view_of(), mut rt, req_seq)
+        handle_completions(fd, req.body.view_of(), mut rt, req_seq, cors)
         return
     }
 
     if req.path == "/v1/kv/reset" {
         if req.method != "POST" {
-            send_method_not_allowed(fd, "POST, OPTIONS")
+            send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
-        handle_kv_reset(fd, mut rt)
+        handle_kv_reset(fd, mut rt, cors)
         return
     }
 
     if req.path == "/v1/kv/drop" {
         if req.method != "POST" {
-            send_method_not_allowed(fd, "POST, OPTIONS")
+            send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
-        handle_kv_drop(fd, req.body.view_of(), mut rt)
+        handle_kv_drop(fd, req.body.view_of(), mut rt, cors)
         return
     }
 
     if req.path == "/v1/tokenize" {
         if req.method != "POST" {
-            send_method_not_allowed(fd, "POST, OPTIONS")
+            send_method_not_allowed(fd, "POST, OPTIONS", cors)
             return
         }
-        handle_tokenize(fd, req.body.view_of(), rt)
+        handle_tokenize(fd, req.body.view_of(), rt, cors)
         return
     }
 
-    send_error(fd, 404, "not_found_error", "unknown route '${req.path}'")
+    send_error(fd, 404, "not_found_error", "unknown route '${req.path}'", cors)
 }
 
 priv fn resolve_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
@@ -3464,6 +3863,7 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
     std.sys.Stdio,
     std.sys.Clock,
     std.sys.Net,
+    std.sys.Poll,
     std.tasks.Tasks,
     redquill_hip_ffi.runtime.HipRtRaw,
 } {
@@ -3552,8 +3952,18 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
 
     let n_vocab = gguf.parsed.config.vocab_size_unpadded.to_u64()
     let (backend_state, draft_gguf, vision_enc): (BackendState, Option<redquill_core.dspark.MappedDsparkGguf>, Option<redquill_hip_ffi.vision.HipVisionEncoder>) = match cfg_args.backend {
-        .Hip { weight_mode, hsaco_path, draft_path, draft_mode } => {
+        .Hip { weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode } => {
             let .Some(hsaco) = load_hsaco(hsaco_path) else {
+                match move mmproj_opt {
+                    .Some(m) => m.close() catch { e => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e.name()}: ${e.message()})") }
+                    .None => {}
+                }
+                gguf.close() catch {
+                    e => std.sys.Stdio.eprintln("error: munmap failed (${e.name()}: ${e.message()})")
+                }
+                return 1
+            }
+            let .Some(vision_hsaco) = load_hsaco(vision_hsaco_path) else {
                 match move mmproj_opt {
                     .Some(m) => m.close() catch { e => std.sys.Stdio.eprintln("error: munmap mmproj failed (${e.name()}: ${e.message()})") }
                     .None => {}
@@ -3671,7 +4081,7 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
             let (mmproj_kept, ve_opt): (Option<redquill_core.vision.MmprojModel>, Option<redquill_hip_ffi.vision.HipVisionEncoder>) = match move mmproj_opt {
                 .None => (.None, .None)
                 .Some(mm) => {
-                    let vres = try redquill_hip_ffi.vision.HipVisionEncoder.new_on_ctx(engine.ctx_handle(), mm, weight_mode)
+                    let vres = try redquill_hip_ffi.vision.HipVisionEncoder.new_on_ctx(engine.ctx_handle(), mm, vision_hsaco, weight_mode)
                     match move vres {
                         .Ok(v) => (.Some(mm), .Some(v))
                         .Err(err) => {
@@ -3747,7 +4157,14 @@ pub fn run_serve(cfg_args: ServeArgs) -> u8 needs {
             .Ok(fd) => fd
             .Err(std.sys.IoError { .. }) => continue
         }
-        handle_connection(conn, mut runtime, started_at, mut req_seq)
+        std.sys.Net.set_nonblocking(conn, true) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("warn: set_nonblocking failed on $path")
+                std.sys.Net.close_quiet(move conn)
+                continue
+            }
+        }
+        handle_connection(conn, mut runtime, started_at, mut req_seq, cfg_args.cors_origin)
         std.sys.Net.close_quiet(move conn)
     }
 

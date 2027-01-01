@@ -1,7 +1,7 @@
 namespace redquill_core.tool_grammar
 
 priv const MAX_DEPTH: u64 = 32
-priv const MAX_TRACKED_PROPS: u64 = 64
+priv const MAX_TRACKED_PROPS: u64 = 128
 
 priv const TY_STRING: u8 = 1
 priv const TY_INT: u8 = 2
@@ -516,7 +516,9 @@ priv struct LitNode {
     edge_off: u32
     edge_len: u16
     exact_id: i32
-    avail_mask: u64
+    avail_lo: u64
+    avail_hi: u64
+    avail_extra: bool
 }
 
 priv struct LitTrie {
@@ -546,14 +548,20 @@ priv fn build_lit_trie(lits: [RawLit], track_mask: bool) -> LitTrie {
     let edge_to: Vec<u32> = []
     let edges_per_node: Vec<Vec<(u8, u32)>> = []
 
-    nodes.push(LitNode { edge_off: 0, edge_len: 0, exact_id: -1, avail_mask: 0 })
+    nodes.push(LitNode { edge_off: 0, edge_len: 0, exact_id: -1, avail_lo: 0, avail_hi: 0, avail_extra: false })
     edges_per_node.push([])
 
     for li in 0..lits.len() {
         let id = lits[li].id
-        let bit: u64 = if track_mask && id < 64 { 1u64 << id.to_u64() } else { 0 }
+        let bit_lo: u64 = if track_mask && id < 64 { 1u64 << id.to_u64() } else { 0 }
+        let bit_hi: u64 = if track_mask && id >= 64 && id < 128 { 1u64 << (id - 64).to_u64() } else { 0 }
+        let is_extra = track_mask && id >= 128
         let cur: u32 = 0
-        nodes[0].avail_mask = nodes[0].avail_mask | bit
+        nodes[0].avail_lo = nodes[0].avail_lo | bit_lo
+        nodes[0].avail_hi = nodes[0].avail_hi | bit_hi
+        if is_extra {
+            nodes[0].avail_extra = true
+        }
         let bs = lits[li].bytes.view_of()
         for bi in 0..bs.len() {
             let b = bs[bi]
@@ -569,12 +577,16 @@ priv fn build_lit_trie(lits: [RawLit], track_mask: bool) -> LitTrie {
                 cur = found.to_u32()
             } else {
                 let next_id = nodes.len().to_u32()
-                nodes.push(LitNode { edge_off: 0, edge_len: 0, exact_id: -1, avail_mask: 0 })
+                nodes.push(LitNode { edge_off: 0, edge_len: 0, exact_id: -1, avail_lo: 0, avail_hi: 0, avail_extra: false })
                 edges_per_node.push([])
                 edges_per_node[cur.to_u64()].push((b, next_id))
                 cur = next_id
             }
-            nodes[cur.to_u64()].avail_mask = nodes[cur.to_u64()].avail_mask | bit
+            nodes[cur.to_u64()].avail_lo = nodes[cur.to_u64()].avail_lo | bit_lo
+            nodes[cur.to_u64()].avail_hi = nodes[cur.to_u64()].avail_hi | bit_hi
+            if is_extra {
+                nodes[cur.to_u64()].avail_extra = true
+            }
         }
         nodes[cur.to_u64()].exact_id = id.to_i32()
     }
@@ -592,15 +604,29 @@ priv fn build_lit_trie(lits: [RawLit], track_mask: bool) -> LitTrie {
     LitTrie { nodes, edge_b, edge_to }
 }
 
-priv fn lit_trie_step(trie: LitTrie, node: u32, b: u8, check_mask: bool, allowed_mask: u64) -> i32 {
+priv fn lit_trie_step(
+    trie: LitTrie,
+    node: u32,
+    b: u8,
+    check_mask: bool,
+    allowed_lo: u64,
+    allowed_hi: u64,
+    allow_extra: bool,
+) -> i32 {
     let n = trie.nodes[node.to_u64()]
     let start = n.edge_off.to_u64()
     let end = start + n.edge_len.to_u64()
     for i in start..end {
         if trie.edge_b[i] == b {
             let child = trie.edge_to[i]
-            if check_mask && (trie.nodes[child.to_u64()].avail_mask & allowed_mask) == 0 {
-                return -1
+            if check_mask {
+                let cn = trie.nodes[child.to_u64()]
+                let ok = (cn.avail_lo & allowed_lo) != 0
+                    || (cn.avail_hi & allowed_hi) != 0
+                    || (allow_extra && cn.avail_extra)
+                if !ok {
+                    return -1
+                }
             }
             return child.to_i32()
         }
@@ -664,8 +690,11 @@ priv fn parse_prop_type_mask(c: std.json.Cursor) -> u8 {
 priv struct ToolArgSchema {
     has_props: bool
     closed_props: bool
-    required_mask: u64
-    all_props_mask: u64
+    has_extra_props: bool
+    required_lo: u64
+    required_hi: u64
+    all_lo: u64
+    all_hi: u64
     prop_types: Vec<u8>
     key_trie: LitTrie
 }
@@ -675,11 +704,30 @@ priv fn open_arg_schema() -> ToolArgSchema {
     ToolArgSchema {
         has_props: false
         closed_props: false
-        required_mask: 0
-        all_props_mask: 0
+        has_extra_props: false
+        required_lo: 0
+        required_hi: 0
+        all_lo: 0
+        all_hi: 0
         prop_types: []
         key_trie: build_lit_trie(empty, true)
     }
+}
+
+priv fn mask_pair_for_count(count: u64) -> (u64, u64) {
+    let tracked = if count > MAX_TRACKED_PROPS { MAX_TRACKED_PROPS } else { count }
+    if tracked == 0 {
+        return (0, 0)
+    }
+    if tracked < 64 {
+        return ((1u64 << tracked) - 1, 0)
+    }
+    if tracked == 64 {
+        return (0xFFFF_FFFF_FFFF_FFFF, 0)
+    }
+    let hi_bits = tracked - 64
+    let hi = if hi_bits == 64 { 0xFFFF_FFFF_FFFF_FFFF } else { (1u64 << hi_bits) - 1 }
+    (0xFFFF_FFFF_FFFF_FFFF, hi)
 }
 
 priv fn parse_tool_arg_schema(parameters_json: str) -> ToolArgSchema {
@@ -694,37 +742,6 @@ priv fn parse_tool_arg_schema(parameters_json: str) -> ToolArgSchema {
     }
     if !(rk is .Object) {
         return open_arg_schema()
-    }
-    let props_opt = root.get_field("properties") catch {
-        std.json.Bad { .. } => return open_arg_schema()
-    }
-    let .Some(pc) = props_opt else { return open_arg_schema() }
-    let pk = pc.kind() catch {
-        std.json.Bad { .. } => return open_arg_schema()
-    }
-    if !(pk is .Object) {
-        return open_arg_schema()
-    }
-
-    let names: Vec<str> = []
-    let prop_types: Vec<u8> = []
-    let lits: Vec<RawLit> = []
-    let iter = pc
-    while true {
-        let next = iter.next_field() catch {
-            std.json.Bad { .. } => return open_arg_schema()
-        }
-        let .Some(f) = next else { break }
-        if names.len() >= MAX_TRACKED_PROPS {
-            return open_arg_schema()
-        }
-        let k = f.key_str() catch {
-            std.json.Bad { .. } => return open_arg_schema()
-        }
-        let idx = names.len().to_u32()
-        lits.push(RawLit { id: idx, bytes: json_escape_interior(k) })
-        names.push(k)
-        prop_types.push(parse_prop_type_mask(f.value))
     }
 
     let closed_props = false
@@ -745,7 +762,35 @@ priv fn parse_tool_arg_schema(parameters_json: str) -> ToolArgSchema {
         }
     }
 
-    let required_mask: u64 = 0
+    let raw_names: Vec<str> = []
+    let raw_types: Vec<u8> = []
+    let props_opt = root.get_field("properties") catch {
+        std.json.Bad { .. } => return open_arg_schema()
+    }
+    if props_opt is .Some(pc) {
+        let pk = pc.kind() catch {
+            std.json.Bad { .. } => return open_arg_schema()
+        }
+        if !(pk is .Object) {
+            return open_arg_schema()
+        }
+        let iter = pc
+        while true {
+            let next = iter.next_field() catch {
+                std.json.Bad { .. } => return open_arg_schema()
+            }
+            let .Some(f) = next else { break }
+            let k = f.key_str() catch {
+                std.json.Bad { .. } => return open_arg_schema()
+            }
+            raw_names.push(k)
+            raw_types.push(parse_prop_type_mask(f.value))
+        }
+    } else if !closed_props {
+        return open_arg_schema()
+    }
+
+    let req_names: Vec<str> = []
     let req_opt = root.get_field("required") catch {
         std.json.Bad { .. } => .None
     }
@@ -763,34 +808,81 @@ priv fn parse_tool_arg_schema(parameters_json: str) -> ToolArgSchema {
                 let rk_name = el.as_str() catch {
                     std.json.Bad { .. } => return open_arg_schema()
                 }
-                let found: i64 = -1
-                for ni in 0..names.len() {
-                    if names[ni] == rk_name {
-                        found = ni.to_i64()
-                        break
-                    }
-                }
-                if found < 0 {
-                    return open_arg_schema()
-                }
-                required_mask = required_mask | (1u64 << found.to_u64())
+                req_names.push(rk_name)
             }
         }
     }
 
-    let all_props_mask: u64 = if names.len() == 64 {
-        0xFFFF_FFFF_FFFF_FFFF
-    } else if names.len() == 0 {
-        0
-    } else {
-        (1u64 << names.len()) - 1
+    let is_req: Vec<bool> = Vec.filled(raw_names.len(), false)
+    for ri in 0..req_names.len() {
+        let found: i64 = -1
+        for ni in 0..raw_names.len() {
+            if raw_names[ni] == req_names[ri] {
+                found = ni.to_i64()
+                break
+            }
+        }
+        if found < 0 {
+            if closed_props {
+                return open_arg_schema()
+            }
+            raw_names.push(req_names[ri].clone())
+            raw_types.push(TY_ANY)
+            is_req.push(true)
+        } else {
+            is_req[found.to_u64()] = true
+        }
     }
 
+    let names: Vec<str> = Vec.with_capacity(raw_names.len())
+    let prop_types: Vec<u8> = Vec.with_capacity(raw_names.len())
+    let lits: Vec<RawLit> = Vec.with_capacity(raw_names.len())
+    let required_lo: u64 = 0
+    let required_hi: u64 = 0
+
+    for ni in 0..raw_names.len() {
+        if !is_req[ni] {
+            continue
+        }
+        let idx = names.len().to_u32()
+        let lit_bytes = if closed_props {
+            json_escape_interior(raw_names[ni])
+        } else {
+            std.bytes.of_str(raw_names[ni]).view_of().to_vec()
+        }
+        lits.push(RawLit { id: idx, bytes: lit_bytes })
+        names.push(raw_names[ni].clone())
+        prop_types.push(raw_types[ni])
+        if idx < 64 {
+            required_lo = required_lo | (1u64 << idx.to_u64())
+        } else if idx < 128 {
+            required_hi = required_hi | (1u64 << (idx - 64).to_u64())
+        }
+    }
+    for ni in 0..raw_names.len() {
+        if is_req[ni] {
+            continue
+        }
+        let idx = names.len().to_u32()
+        let lit_bytes = if closed_props {
+            json_escape_interior(raw_names[ni])
+        } else {
+            std.bytes.of_str(raw_names[ni]).view_of().to_vec()
+        }
+        lits.push(RawLit { id: idx, bytes: lit_bytes })
+        names.push(raw_names[ni].clone())
+        prop_types.push(raw_types[ni])
+    }
+
+    let (all_lo, all_hi) = mask_pair_for_count(names.len())
     ToolArgSchema {
         has_props: !names.is_empty()
         closed_props
-        required_mask
-        all_props_mask
+        has_extra_props: names.len() > MAX_TRACKED_PROPS
+        required_lo
+        required_hi
+        all_lo
+        all_hi
         prop_types
         key_trie: build_lit_trie(lits.view_of(), true)
     }
@@ -824,7 +916,7 @@ priv fn compile_tool_set(tools: [redquill_core.chat.ToolDef]) -> CompiledToolSet
 priv struct JsonState {
     phase: Phase
     depth: u8
-    stack: [u8; 32]
+    stack: u64
     val_types: u8
     str_sub: u8
     str_is_key: bool
@@ -832,12 +924,15 @@ priv struct JsonState {
     kw_kind: u8
     kw_pos: u8
     lit_kind: u8
+    lit_esc: bool
     lit_node: i32
+    key_u16: u16
     root_seen_name: bool
     root_seen_args: bool
     root_cur_field: u8
     selected_tool: i32
-    args_seen_keys: u64
+    args_seen_lo: u64
+    args_seen_hi: u64
     args_cur_prop: i32
 }
 
@@ -845,7 +940,7 @@ priv fn initial_json_state() -> JsonState {
     JsonState {
         phase: .ExpectVal
         depth: 0
-        stack: [0; 32]
+        stack: 0
         val_types: TY_OBJECT
         str_sub: STR_CLEAN
         str_is_key: false
@@ -853,21 +948,77 @@ priv fn initial_json_state() -> JsonState {
         kw_kind: KW_TRUE
         kw_pos: 0
         lit_kind: LIT_ROOT_KEY
+        lit_esc: false
         lit_node: -1
+        key_u16: 0
         root_seen_name: false
         root_seen_args: false
         root_cur_field: ROOT_FIELD_NONE
         selected_tool: -1
-        args_seen_keys: 0
+        args_seen_lo: 0
+        args_seen_hi: 0
         args_cur_prop: -1
     }
+}
+
+priv fn stack_get(stack: u64, idx: u8) -> u8 {
+    ((stack >> (idx.to_u64() * 2)) & 3u64).to_u8()
+}
+
+priv fn stack_set(stack: u64, idx: u8, val: u8) -> u64 {
+    let shift = idx.to_u64() * 2
+    let cleared = stack & ((3u64 << shift) ^ 0xFFFF_FFFF_FFFF_FFFF)
+    cleared | ((val.to_u64() & 3u64) << shift)
+}
+
+priv fn hex_val(b: u8) -> u16 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_u16()
+    } else if b >= 65 && b <= 70 {
+        (b - 65 + 10).to_u16()
+    } else {
+        (b - 97 + 10).to_u16()
+    }
+}
+
+priv fn step_open_key_trie_cp(trie: LitTrie, node: i32, cp: u16) -> i32 {
+    if node < 0 {
+        return -1
+    }
+    if cp < 0x80 {
+        return lit_trie_step(trie, node.to_u32(), cp.to_u8(), false, 0, 0, false)
+    }
+    if cp < 0x800 {
+        let b0 = (0xC0u16 | (cp >> 6)).to_u8()
+        let b1 = (0x80u16 | (cp & 0x3Fu16)).to_u8()
+        let n1 = lit_trie_step(trie, node.to_u32(), b0, false, 0, 0, false)
+        if n1 < 0 {
+            return -1
+        }
+        return lit_trie_step(trie, n1.to_u32(), b1, false, 0, 0, false)
+    }
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        return -1
+    }
+    let b0 = (0xE0u16 | (cp >> 12)).to_u8()
+    let b1 = (0x80u16 | ((cp >> 6) & 0x3Fu16)).to_u8()
+    let b2 = (0x80u16 | (cp & 0x3Fu16)).to_u8()
+    let n1 = lit_trie_step(trie, node.to_u32(), b0, false, 0, 0, false)
+    if n1 < 0 {
+        return -1
+    }
+    let n2 = lit_trie_step(trie, n1.to_u32(), b1, false, 0, 0, false)
+    if n2 < 0 {
+        return -1
+    }
+    lit_trie_step(trie, n2.to_u32(), b2, false, 0, 0, false)
 }
 
 priv fn state_top_container(st: JsonState) -> u8 {
     if st.depth == 0 {
         CONT_OBJ
     } else {
-        st.stack[(st.depth - 1).to_u64()]
+        stack_get(st.stack, st.depth - 1)
     }
 }
 
@@ -877,7 +1028,7 @@ priv fn finish_value(st: JsonState) -> JsonState {
         next.phase = .Done
         return next
     }
-    let top = next.stack[(next.depth - 1).to_u64()]
+    let top = stack_get(next.stack, next.depth - 1)
     if top == CONT_ARR {
         next.phase = .ArrCommaOrEnd
     } else {
@@ -893,7 +1044,8 @@ priv fn can_close_obj(st: JsonState, ts: CompiledToolSet) -> bool {
     }
     if top == CONT_ARGS_OBJ && st.selected_tool >= 0 {
         let sc = ts.tool_schemas[st.selected_tool.to_u64()]
-        return (st.args_seen_keys & sc.required_mask) == sc.required_mask
+        return (st.args_seen_lo & sc.required_lo) == sc.required_lo
+            && (st.args_seen_hi & sc.required_hi) == sc.required_hi
     }
     true
 }
@@ -906,7 +1058,9 @@ priv fn can_continue_obj(st: JsonState, ts: CompiledToolSet) -> bool {
     if top == CONT_ARGS_OBJ && st.selected_tool >= 0 {
         let sc = ts.tool_schemas[st.selected_tool.to_u64()]
         if sc.closed_props {
-            return (st.args_seen_keys & sc.all_props_mask) != sc.all_props_mask
+            return sc.has_extra_props
+                || (st.args_seen_lo & sc.all_lo) != sc.all_lo
+                || (st.args_seen_hi & sc.all_hi) != sc.all_hi
         }
     }
     true
@@ -918,6 +1072,7 @@ priv fn enter_obj_key(st: JsonState, ts: CompiledToolSet) -> JsonState {
     if top == CONT_ROOT_OBJ {
         next.phase = .StrLit
         next.lit_kind = LIT_ROOT_KEY
+        next.lit_esc = false
         next.lit_node = 0
         next.str_is_key = true
         return next
@@ -927,6 +1082,7 @@ priv fn enter_obj_key(st: JsonState, ts: CompiledToolSet) -> JsonState {
         if sc.closed_props {
             next.phase = .StrLit
             next.lit_kind = LIT_ARGS_KEY
+            next.lit_esc = false
             next.lit_node = 0
             next.str_is_key = true
             return next
@@ -934,12 +1090,14 @@ priv fn enter_obj_key(st: JsonState, ts: CompiledToolSet) -> JsonState {
         next.phase = .StrFree
         next.str_sub = STR_CLEAN
         next.str_is_key = true
+        next.key_u16 = 0
         next.lit_node = if sc.has_props { 0 } else { -1 }
         return next
     }
     next.phase = .StrFree
     next.str_sub = STR_CLEAN
     next.str_is_key = true
+    next.key_u16 = 0
     next.lit_node = -1
     next
 }
@@ -978,15 +1136,16 @@ priv fn start_val_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<Json
         }
         let ckind: u8 = if next.depth == 0 {
             CONT_ROOT_OBJ
-        } else if next.depth == 1 && next.stack[0] == CONT_ROOT_OBJ && next.root_cur_field == ROOT_FIELD_ARGS {
+        } else if next.depth == 1 && stack_get(next.stack, 0) == CONT_ROOT_OBJ && next.root_cur_field == ROOT_FIELD_ARGS {
             CONT_ARGS_OBJ
         } else {
             CONT_OBJ
         }
-        next.stack[next.depth.to_u64()] = ckind
+        next.stack = stack_set(next.stack, next.depth, ckind)
         next.depth += 1
         if ckind == CONT_ARGS_OBJ {
-            next.args_seen_keys = 0
+            next.args_seen_lo = 0
+            next.args_seen_hi = 0
             next.args_cur_prop = -1
         }
         next.phase = .ObjStart
@@ -996,7 +1155,7 @@ priv fn start_val_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<Json
         if (next.val_types & TY_ARRAY) == 0 || next.depth.to_u64() >= MAX_DEPTH {
             return .None
         }
-        next.stack[next.depth.to_u64()] = CONT_ARR
+        next.stack = stack_set(next.stack, next.depth, CONT_ARR)
         next.depth += 1
         next.phase = .ArrStart
         return .Some(next)
@@ -1005,9 +1164,10 @@ priv fn start_val_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<Json
         if (next.val_types & TY_STRING) == 0 {
             return .None
         }
-        if next.depth == 1 && next.stack[0] == CONT_ROOT_OBJ && next.root_cur_field == ROOT_FIELD_NAME {
+        if next.depth == 1 && stack_get(next.stack, 0) == CONT_ROOT_OBJ && next.root_cur_field == ROOT_FIELD_NAME {
             next.phase = .StrLit
             next.lit_kind = LIT_TOOL_NAME
+            next.lit_esc = false
             next.lit_node = 0
             next.str_is_key = false
             return .Some(next)
@@ -1184,7 +1344,11 @@ priv fn step_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<JsonState
                             let sc = ts.tool_schemas[next.selected_tool.to_u64()]
                             let eid = sc.key_trie.nodes[next.lit_node.to_u64()].exact_id
                             if eid >= 0 {
-                                next.args_seen_keys = next.args_seen_keys | (1u64 << eid.to_u64())
+                                if eid < 64 {
+                                    next.args_seen_lo = next.args_seen_lo | (1u64 << eid.to_u64())
+                                } else if eid < 128 {
+                                    next.args_seen_hi = next.args_seen_hi | (1u64 << (eid - 64).to_u64())
+                                }
                                 next.args_cur_prop = eid
                             } else {
                                 next.args_cur_prop = -1
@@ -1195,15 +1359,46 @@ priv fn step_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<JsonState
                     }
                     next.phase = .ObjColon
                     next.lit_node = -1
+                    next.key_u16 = 0
                     return .Some(next)
                 }
                 return .Some(finish_value(next))
             }
             let next = st
+            let prev_sub = st.str_sub
             next.str_sub = ns.to_u8()
             if next.str_is_key && next.lit_node >= 0 && state_top_container(next) == CONT_ARGS_OBJ && next.selected_tool >= 0 {
                 let sc = ts.tool_schemas[next.selected_tool.to_u64()]
-                next.lit_node = lit_trie_step(sc.key_trie, next.lit_node.to_u32(), b, false, 0)
+                if prev_sub == STR_CLEAN {
+                    if b != 92 {
+                        next.lit_node = lit_trie_step(sc.key_trie, next.lit_node.to_u32(), b, false, 0, 0, false)
+                    }
+                } else if prev_sub == STR_ESC {
+                    if b == 117 {
+                        next.key_u16 = 0
+                    } else {
+                        let decoded: u8 = match b {
+                            34 => 34
+                            92 => 92
+                            47 => 47
+                            98 => 8
+                            102 => 12
+                            110 => 10
+                            114 => 13
+                            116 => 9
+                            _ => b
+                        }
+                        next.lit_node = lit_trie_step(sc.key_trie, next.lit_node.to_u32(), decoded, false, 0, 0, false)
+                    }
+                } else if prev_sub == STR_U0 || prev_sub == STR_U1 || prev_sub == STR_U2 {
+                    next.key_u16 = (next.key_u16 << 4) | hex_val(b)
+                } else if prev_sub == STR_U3 {
+                    let cp = (next.key_u16 << 4) | hex_val(b)
+                    next.key_u16 = 0
+                    next.lit_node = step_open_key_trie_cp(sc.key_trie, next.lit_node, cp)
+                } else {
+                    next.lit_node = lit_trie_step(sc.key_trie, next.lit_node.to_u32(), b, false, 0, 0, false)
+                }
             }
             .Some(next)
         }
@@ -1211,7 +1406,7 @@ priv fn step_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<JsonState
             if st.lit_node < 0 {
                 return .None
             }
-            if b == 34 {
+            if b == 34 && !st.lit_esc {
                 let next = st
                 if next.lit_kind == LIT_ROOT_KEY {
                     let eid = ts.root_key_trie.nodes[next.lit_node.to_u64()].exact_id
@@ -1222,7 +1417,7 @@ priv fn step_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<JsonState
                         next.lit_node = -1
                         return .Some(next)
                     }
-                    if eid == 1 && !next.root_seen_args {
+                    if eid == 1 && next.root_seen_name && !next.root_seen_args {
                         next.root_seen_args = true
                         next.root_cur_field = ROOT_FIELD_ARGS
                         next.phase = .ObjColon
@@ -1248,28 +1443,43 @@ priv fn step_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<JsonState
                 if eid < 0 {
                     return .None
                 }
-                let bit = 1u64 << eid.to_u64()
-                if (next.args_seen_keys & bit) != 0 {
-                    return .None
+                if eid < 64 {
+                    let bit = 1u64 << eid.to_u64()
+                    if (next.args_seen_lo & bit) != 0 {
+                        return .None
+                    }
+                    next.args_seen_lo = next.args_seen_lo | bit
+                } else if eid < 128 {
+                    let bit = 1u64 << (eid - 64).to_u64()
+                    if (next.args_seen_hi & bit) != 0 {
+                        return .None
+                    }
+                    next.args_seen_hi = next.args_seen_hi | bit
                 }
-                next.args_seen_keys = next.args_seen_keys | bit
                 next.args_cur_prop = eid
                 next.phase = .ObjColon
                 next.lit_node = -1
                 return .Some(next)
             }
             let next_node: i32 = if st.lit_kind == LIT_ROOT_KEY {
-                let allowed: u64 = (if !st.root_seen_name { 1u64 } else { 0u64 }) | (if !st.root_seen_args { 2u64 } else { 0u64 })
-                lit_trie_step(ts.root_key_trie, st.lit_node.to_u32(), b, true, allowed)
+                let allowed_lo: u64 = if !st.root_seen_name {
+                    1u64
+                } else if !st.root_seen_args {
+                    2u64
+                } else {
+                    0u64
+                }
+                lit_trie_step(ts.root_key_trie, st.lit_node.to_u32(), b, true, allowed_lo, 0, false)
             } else if st.lit_kind == LIT_TOOL_NAME {
-                lit_trie_step(ts.tool_name_trie, st.lit_node.to_u32(), b, false, 0)
+                lit_trie_step(ts.tool_name_trie, st.lit_node.to_u32(), b, false, 0, 0, false)
             } else {
                 if st.selected_tool < 0 {
                     -1
                 } else {
                     let sc = ts.tool_schemas[st.selected_tool.to_u64()]
-                    let allowed = sc.all_props_mask & (st.args_seen_keys ^ 0xFFFF_FFFF_FFFF_FFFF)
-                    lit_trie_step(sc.key_trie, st.lit_node.to_u32(), b, true, allowed)
+                    let allowed_lo = sc.all_lo & (st.args_seen_lo ^ 0xFFFF_FFFF_FFFF_FFFF)
+                    let allowed_hi = sc.all_hi & (st.args_seen_hi ^ 0xFFFF_FFFF_FFFF_FFFF)
+                    lit_trie_step(sc.key_trie, st.lit_node.to_u32(), b, true, allowed_lo, allowed_hi, sc.has_extra_props)
                 }
             }
             if next_node < 0 {
@@ -1277,6 +1487,7 @@ priv fn step_byte(st: JsonState, ts: CompiledToolSet, b: u8) -> Option<JsonState
             }
             let next = st
             next.lit_node = next_node
+            next.lit_esc = if st.lit_esc { false } else { b == 92 }
             .Some(next)
         }
         .Num => {
@@ -1433,6 +1644,7 @@ priv fn step_bytes(st: JsonState, ts: CompiledToolSet, bs: [u8]) -> Option<JsonS
     .Some(cur)
 }
 
+@derive(Copy)
 priv struct DfsFrame {
     node: u32
     state: JsonState

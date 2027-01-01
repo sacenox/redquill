@@ -70,7 +70,7 @@ pub fn KvDropRange.validate(
         fail KvDropError.EndOutOfBounds { end_pos: end_idx, full_kv_len }
     }
     let last_key_pos = key_pos[(end_idx - 1).to_u64()]
-    if last_key_pos.to_u64() + sliding_window.to_u64() >= logical_pos.to_u64() {
+    if last_key_pos.to_u64() + sliding_window.to_u64() > logical_pos.to_u64() {
         fail KvDropError.OverlapsSwaWindow { end_pos: end_idx, last_key_pos, logical_pos, sliding_window }
     }
     KvDropRange { start_idx, end_idx }
@@ -110,7 +110,7 @@ pub fn classify_checkpoint_on_drop(
 ) -> KvDropCheckpointAction {
     if cp_full_len <= range.start_idx {
         .KeepUnchanged
-    } else if cp_full_len >= range.end_idx && last_dropped_key_pos.to_u64() + sliding_window.to_u64() < cp_logical_pos.to_u64() {
+    } else if cp_full_len >= range.end_idx && last_dropped_key_pos.to_u64() + sliding_window.to_u64() <= cp_logical_pos.to_u64() {
         .Compact
     } else {
         .Invalidate

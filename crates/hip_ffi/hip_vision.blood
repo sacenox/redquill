@@ -15,6 +15,14 @@ priv fn tref_ptr(base: u64, tref: redquill_core.gguf.TensorRef) -> u64 {
 }
 
 @derive(Copy, Eq)
+pub struct EncodedVisionMeta {
+    pub n_tokens: u32
+    pub proj_dim: u32
+    pub merged_w: u32
+    pub merged_h: u32
+}
+
+@derive(Copy, Eq)
 pub struct EncodedVisionDev {
     pub dev_ptr: u64
     pub n_tokens: u32
@@ -77,6 +85,34 @@ priv fn validate_vision_gpu_config(
             message: "HIP vision encoder requires spatial_merge_size == 2 (got ${cfg.spatial_merge_size})"
         }
     }
+    if cfg.patch_size % 2 != 0 || cfg.patch_size > 64 {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_validate"
+            message: "HIP vision encoder requires even patch_size <= 64 (got ${cfg.patch_size})"
+        }
+    }
+    if cfg.embedding_length % 8 != 0 {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_validate"
+            message: "HIP vision encoder requires embedding_length % 8 == 0 (got ${cfg.embedding_length})"
+        }
+    }
+    if cfg.feed_forward_length % 32 != 0 {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_validate"
+            message: "HIP vision encoder requires feed_forward_length % 32 == 0 (got ${cfg.feed_forward_length})"
+        }
+    }
+    if cfg.projection_dim % 8 != 0 {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_validate"
+            message: "HIP vision encoder requires projection_dim % 8 == 0 (got ${cfg.projection_dim})"
+        }
+    }
     if weights.mm_1_weight.dtype != .Bf16 {
         fail redquill_hip_ffi.runtime.HipError.UnsupportedDtype { name: "mm.1.weight", dtype: weights.mm_1_weight.dtype }
     }
@@ -110,6 +146,7 @@ priv fn build_encoder_with_ctx(
     ctx: u64,
     owns_ctx: bool,
     mmproj: redquill_core.vision.MmprojModel,
+    vision_hsaco: redquill_hip_ffi.runtime.HsacoImage,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
 ) -> HipVisionEncoder needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     let cfg = mmproj.parsed.config.clone()
@@ -122,7 +159,7 @@ priv fn build_encoder_with_ctx(
             fail err
         }
     }
-    redquill_hip_ffi.runtime.init_vision_module(ctx) catch {
+    redquill_hip_ffi.runtime.init_vision_module(ctx, vision_hsaco) catch {
         err => {
             if owns_ctx {
                 redquill_hip_ffi.runtime.HipRtRaw.ctx_destroy(ctx)
@@ -155,18 +192,19 @@ priv fn build_encoder_with_ctx(
 pub fn HipVisionEncoder.new_on_ctx(
     ctx: u64,
     mmproj: redquill_core.vision.MmprojModel,
+    vision_hsaco: redquill_hip_ffi.runtime.HsacoImage,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
 ) -> HipVisionEncoder needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
-    build_encoder_with_ctx(ctx, false, mmproj, weight_mode)?
+    build_encoder_with_ctx(ctx, false, mmproj, vision_hsaco, weight_mode)?
 }
 
 pub fn HipVisionEncoder.new_standalone(
     mmproj: redquill_core.vision.MmprojModel,
-    hsaco: redquill_hip_ffi.runtime.HsacoImage,
+    vision_hsaco: redquill_hip_ffi.runtime.HsacoImage,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
 ) -> HipVisionEncoder needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
-    let ctx = redquill_hip_ffi.runtime.create_ctx(0, hsaco)?
-    build_encoder_with_ctx(ctx, true, mmproj, weight_mode)?
+    let ctx = redquill_hip_ffi.runtime.create_vision_ctx(0)?
+    build_encoder_with_ctx(ctx, true, mmproj, vision_hsaco, weight_mode)?
 }
 
 priv fn ensure_vision_scratch(
@@ -412,11 +450,41 @@ priv fn run_encode_into(
     }
 }
 
-pub fn HipVisionEncoder.encode(
+pub fn HipVisionEncoder.encode_scratch(
     mut enc: HipVisionEncoder,
     inp: redquill_core.vision.VisionInput,
-) -> EncodedVisionDev needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
-    run_encode_into(mut enc, inp, 0)?
+) -> EncodedVisionMeta needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let ev = run_encode_into(mut enc, inp, 0)?
+    EncodedVisionMeta {
+        n_tokens: ev.n_tokens
+        proj_dim: ev.proj_dim
+        merged_w: ev.merged_w
+        merged_h: ev.merged_h
+    }
+}
+
+pub fn HipVisionEncoder.copy_scratch_to_host(
+    enc: HipVisionEncoder,
+    meta: EncodedVisionMeta,
+) -> redquill_core.vision.VisionEmbeddings needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let .Some(sc) = enc.scratch else {
+        fail redquill_hip_ffi.runtime.HipError.Runtime {
+            code: -1
+            op: "vision_copy_scratch"
+            message: "vision scratch not allocated"
+        }
+    }
+    let n = meta.n_tokens.to_u64() * meta.proj_dim.to_u64()
+    let data: Vec<f32> = Vec.filled(n, 0.0)
+    let st = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_f32(enc.ctx, sc.projected, mut data.slice_mut(0, n))
+    redquill_hip_ffi.runtime.check_status(st, "vision_memcpy_d2h")?
+    redquill_core.vision.VisionEmbeddings {
+        n_tokens: meta.n_tokens
+        proj_dim: meta.proj_dim
+        merged_w: meta.merged_w
+        merged_h: meta.merged_h
+        data
+    }
 }
 
 pub fn HipVisionEncoder.encode_owned(
@@ -433,6 +501,7 @@ pub fn HipVisionEncoder.encode_owned(
     match move res {
         .Ok(ev) => ev
         .Err(err) => {
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(enc.ctx)
             let _ = redquill_hip_ffi.runtime.HipRtRaw.free(dst)
             fail err
         }
@@ -442,6 +511,10 @@ pub fn HipVisionEncoder.encode_owned(
 pub fn HipVisionEncoder.sync(enc: HipVisionEncoder) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     let st = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(enc.ctx)
     redquill_hip_ffi.runtime.check_status(st, "vision_stream_sync")?
+}
+
+pub fn HipVisionEncoder.sync_quiet(enc: HipVisionEncoder) needs { redquill_hip_ffi.runtime.HipRtRaw } {
+    let _ = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(enc.ctx)
 }
 
 pub fn HipVisionEncoder.copy_to_host(

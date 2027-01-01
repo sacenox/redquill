@@ -9,6 +9,7 @@ Package {
             "rq_hip_probe_count"
             "rq_hip_probe_device"
             "rq_hip_ctx_create"
+            "rq_hip_ctx_create_vision"
             "rq_hip_ctx_destroy"
             "rq_hip_mem_info"
             "rq_hip_err_str"

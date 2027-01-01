@@ -63,6 +63,13 @@ pub extern service HipRtRaw {
         mut err_buf: [u8],
         mut out_err_len: u32,
     ) -> i32 = "rq_hip_ctx_create"
+    fn ctx_create_vision(
+        device_idx: i32,
+        mut out_ctx: u64,
+        mut out_status: i32,
+        mut err_buf: [u8],
+        mut out_err_len: u32,
+    ) -> i32 = "rq_hip_ctx_create_vision"
     fn ctx_destroy(ctx_handle: u64) = "rq_hip_ctx_destroy"
     fn mem_info(mut out_free: u64, mut out_total: u64) -> i32 = "rq_hip_mem_info"
     fn err_str(status: i32, mut err_buf: [u8]) -> u32 = "rq_hip_err_str"
@@ -708,6 +715,7 @@ pub extern service HipRtRaw {
         k_cache: u64,
         v_cache: u64,
         pos0: u32,
+        full_pos0: u32,
         m_tokens: u32,
         is_swa: u32,
         swa_cap: u32,
@@ -737,6 +745,7 @@ pub extern service HipRtRaw {
         k_cache: u64,
         v_cache: u64,
         pos0: u32,
+        full_pos0: u32,
         m_blk: u32,
         is_swa: u32,
         sliding_window: u32,
@@ -811,6 +820,7 @@ pub extern service HipRtRaw {
     ) -> i32 = "rq_hip_launch_dspark_markov_sample_top64_q8_0"
     fn vision_init(
         ctx_handle: u64,
+        hsaco: [u8],
         mut out_status: i32,
         mut err_buf: [u8],
         mut out_err_len: u32,
@@ -921,11 +931,15 @@ pub fn alloc_dev(size: u64, op: str) -> u64 needs { HipRtRaw } fails { HipError 
     ptr
 }
 
-pub fn init_vision_module(ctx: u64) needs { HipRtRaw } fails { HipError } {
+pub fn init_vision_module(ctx: u64, hsaco: HsacoImage) needs { HipRtRaw } fails { HipError } {
     let status: i32 = 0
     let err_buf: [u8; 512] = [0; 512]
     let err_len: u32 = 0
-    let rc = HipRtRaw.vision_init(ctx, mut status, mut err_buf, mut err_len)
+    let empty: Vec<u8> = []
+    let rc = match hsaco {
+        .Embedded => HipRtRaw.vision_init(ctx, empty.view_of(), mut status, mut err_buf, mut err_len)
+        .External { bytes } => HipRtRaw.vision_init(ctx, bytes.view_of(), mut status, mut err_buf, mut err_len)
+    }
     if rc == RT_UNAVAILABLE {
         fail HipError.Unavailable { reason: decode_err_buf(err_buf, err_len) }
     }
@@ -936,6 +950,25 @@ pub fn init_vision_module(ctx: u64) needs { HipRtRaw } fails { HipError } {
             message: decode_err_buf(err_buf, err_len)
         }
     }
+}
+
+pub fn create_vision_ctx(device_idx: i32) -> u64 needs { HipRtRaw } fails { HipError } {
+    let handle: u64 = 0
+    let status: i32 = 0
+    let err_buf: [u8; 512] = [0; 512]
+    let err_len: u32 = 0
+    let rc = HipRtRaw.ctx_create_vision(device_idx, mut handle, mut status, mut err_buf, mut err_len)
+    if rc == RT_UNAVAILABLE {
+        fail HipError.Unavailable { reason: decode_err_buf(err_buf, err_len) }
+    }
+    if rc != RT_OK {
+        fail HipError.Runtime {
+            code: status
+            op: "ctx_create_vision"
+            message: decode_err_buf(err_buf, err_len)
+        }
+    }
+    handle
 }
 
 pub fn create_ctx(device_idx: i32, hsaco: HsacoImage) -> u64 needs { HipRtRaw } fails { HipError } {

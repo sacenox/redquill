@@ -469,6 +469,13 @@ priv fn canonicalize_tool_args(name: str, raw_args: str) -> str fails { ChatErro
     if !(kind is .Object) {
         fail ChatError.InvalidToolArguments { name: name.clone(), detail: "arguments must be a JSON object" }
     }
+    let check_end = c
+    check_end.skip_value() catch {
+        err => fail ChatError.InvalidToolArguments { name: name.clone(), detail: err.format() }
+    }
+    if !check_end.at_end() {
+        fail ChatError.InvalidToolArguments { name: name.clone(), detail: "trailing garbage after JSON object" }
+    }
     let entries: Vec<CanonicalEntry> = []
     let iter = c
     while true {
@@ -675,18 +682,89 @@ priv fn find_earliest_stop(haystack: [u8], stops: [str]) -> Option<u64> {
     best
 }
 
+priv fn is_utf8_cont(b: u8) -> bool {
+    b >= 0x80 && b <= 0xBF
+}
+
+priv fn is_incomplete_utf8_prefix(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 || n >= 4 {
+        return false
+    }
+    let b0 = bs[0]
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        return n == 1
+    }
+    if b0 == 0xE0 {
+        if n == 1 {
+            return true
+        }
+        return n == 2 && bs[1] >= 0xA0 && bs[1] <= 0xBF
+    }
+    if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+        if n == 1 {
+            return true
+        }
+        return n == 2 && is_utf8_cont(bs[1])
+    }
+    if b0 == 0xED {
+        if n == 1 {
+            return true
+        }
+        return n == 2 && bs[1] >= 0x80 && bs[1] <= 0x9F
+    }
+    if b0 == 0xF0 {
+        if n == 1 {
+            return true
+        }
+        if !(bs[1] >= 0x90 && bs[1] <= 0xBF) {
+            return false
+        }
+        return n == 2 || (n == 3 && is_utf8_cont(bs[2]))
+    }
+    if b0 >= 0xF1 && b0 <= 0xF3 {
+        if n == 1 {
+            return true
+        }
+        if !is_utf8_cont(bs[1]) {
+            return false
+        }
+        return n == 2 || (n == 3 && is_utf8_cont(bs[2]))
+    }
+    if b0 == 0xF4 {
+        if n == 1 {
+            return true
+        }
+        if !(bs[1] >= 0x80 && bs[1] <= 0x8F) {
+            return false
+        }
+        return n == 2 || (n == 3 && is_utf8_cont(bs[2]))
+    }
+    false
+}
+
 priv fn drain_utf8_prefix(mut utf8_buf: std.bytes.Bytes) -> str {
     if utf8_buf.is_empty() {
         return ""
     }
-    let safe = std.bytes.utf8_safe_prefix_len(utf8_buf.view_of(), utf8_buf.len())
-    if safe == 0 {
+    let out = std.bytes.Bytes.new()
+    while !utf8_buf.is_empty() {
+        let safe = std.bytes.utf8_safe_prefix_len(utf8_buf.view_of(), utf8_buf.len())
+        if safe > 0 {
+            out.push_bytes(utf8_buf.view_range(0, safe))
+            utf8_buf.consume(safe)
+            continue
+        }
+        if is_incomplete_utf8_prefix(utf8_buf.view_of()) {
+            break
+        }
+        out.push_bytes([0xEF, 0xBF, 0xBD])
+        utf8_buf.consume(1)
+    }
+    if out.is_empty() {
         return ""
     }
-    let chunk = std.bytes.Bytes.with_capacity(safe)
-    chunk.push_bytes(utf8_buf.view_range(0, safe))
-    utf8_buf.consume(safe)
-    chunk.into_str_lossy()
+    out.into_str_lossy()
 }
 
 priv fn drain_utf8_all(mut utf8_buf: std.bytes.Bytes) -> str {
@@ -853,8 +931,15 @@ priv fn parse_tool_payload(fallback_name: str, payload: [u8], call_index: u32) -
     if !(kind is .Object) {
         return .None
     }
+    let check_end = c
+    check_end.skip_value() catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !check_end.at_end() {
+        return .None
+    }
     let name_opt = c.opt_str("name") catch {
-        std.json.Bad { .. } => .None
+        std.json.Bad { .. } => return .None
     }
     let name = match name_opt {
         .Some(n) if !n.is_empty() => n
@@ -864,15 +949,24 @@ priv fn parse_tool_payload(fallback_name: str, payload: [u8], call_index: u32) -
         return .None
     }
     let args_field = c.get_field("args") catch {
-        std.json.Bad { .. } => .None
+        std.json.Bad { .. } => return .None
     }
     let args_json = match args_field {
         .Some(ac) => {
-            let vb = std.bytes.Bytes.new()
-            let ok = try canonicalize_cursor(ac, false, mut vb)
-            match move ok {
-                .Ok(_) => vb.into_str_lossy()
-                .Err(_) => "{}"
+            let ak = ac.kind() catch {
+                std.json.Bad { .. } => return .None
+            }
+            match ak {
+                .Null => "{}"
+                .Object => {
+                    let vb = std.bytes.Bytes.new()
+                    let ok = try canonicalize_cursor(ac, false, mut vb)
+                    match move ok {
+                        .Ok(_) => vb.into_str_lossy()
+                        .Err(_) => return .None
+                    }
+                }
+                _ => return .None
             }
         }
         .None => "{}"
@@ -1196,7 +1290,10 @@ pub fn SoftThinkingController.allow_speculative(
         return c.max_thinking_tokens - thinking_tokens >= max_step_tokens
     }
     if !c.thinking_capped && max_step_tokens > 1 {
-        return c.max_thinking_tokens >= max_step_tokens - 1
+        if thinking_tokens >= c.max_thinking_tokens {
+            return false
+        }
+        return c.max_thinking_tokens - thinking_tokens >= max_step_tokens - 1
     }
     true
 }

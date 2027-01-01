@@ -111,18 +111,24 @@ test "validates zero-RoPE Full-KV drop ranges against SWA window" {
     assert ok.end_idx == 300
     assert ok.dropped() == 200
 
-    let edge_ok = KvDropRange.validate(1, 376, key_pos.view_of(), 1400, 1024)?
-    assert edge_ok.dropped() == 375
+    let edge_ok = KvDropRange.validate(1, 377, key_pos.view_of(), 1400, 1024)?
+    assert edge_ok.dropped() == 376
 
     assert (try KvDropRange.validate(0, 100, key_pos.view_of(), 1400, 1024)) == .Err(.ZeroStart)
     assert (try KvDropRange.validate(200, 200, key_pos.view_of(), 1400, 1024)) == .Err(.EmptyOrInvertedRange { start_pos: 200, end_pos: 200 })
     assert (try KvDropRange.validate(300, 100, key_pos.view_of(), 1400, 1024)) == .Err(.EmptyOrInvertedRange { start_pos: 300, end_pos: 100 })
     assert (try KvDropRange.validate(100, 1401, key_pos.view_of(), 1400, 1024)) == .Err(.EndOutOfBounds { end_pos: 1401, full_kv_len: 1400 })
-    assert (try KvDropRange.validate(100, 377, key_pos.view_of(), 1400, 1024)) == .Err(.OverlapsSwaWindow {
+    assert (try KvDropRange.validate(100, 378, key_pos.view_of(), 1400, 1024)) == .Err(.OverlapsSwaWindow {
+        end_pos: 378
+        last_key_pos: 377
+        logical_pos: 1400
+        sliding_window: 1024
+    })
+    assert (try KvDropRange.validate(100, 377, key_pos.view_of(), 1400, 1025)) == .Err(.OverlapsSwaWindow {
         end_pos: 377
         last_key_pos: 376
         logical_pos: 1400
-        sliding_window: 1024
+        sliding_window: 1025
     })
 
     compact_u32_vec(mut key_pos, ok)
@@ -131,11 +137,11 @@ test "validates zero-RoPE Full-KV drop ranges against SWA window" {
     assert key_pos[100] == 300
     assert key_pos[1199] == 1399
 
-    let chained = KvDropRange.validate(100, 176, key_pos.view_of(), 1400, 1024)?
-    assert chained.dropped() == 76
-    assert (try KvDropRange.validate(100, 177, key_pos.view_of(), 1400, 1024)) == .Err(.OverlapsSwaWindow {
-        end_pos: 177
-        last_key_pos: 376
+    let chained = KvDropRange.validate(100, 177, key_pos.view_of(), 1400, 1024)?
+    assert chained.dropped() == 77
+    assert (try KvDropRange.validate(100, 178, key_pos.view_of(), 1400, 1024)) == .Err(.OverlapsSwaWindow {
+        end_pos: 178
+        last_key_pos: 377
         logical_pos: 1400
         sliding_window: 1024
     })
@@ -179,7 +185,9 @@ test "classifies prefix checkpoints across Full-KV drop" {
     assert classify_checkpoint_on_drop(50, 50, range, 299, 1024) == .KeepUnchanged
     assert classify_checkpoint_on_drop(100, 100, range, 299, 1024) == .KeepUnchanged
     assert classify_checkpoint_on_drop(200, 200, range, 299, 1024) == .Invalidate
-    assert classify_checkpoint_on_drop(1323, 1323, range, 299, 1024) == .Invalidate
-    assert classify_checkpoint_on_drop(1324, 1324, range, 299, 1024) == .Compact
+    assert classify_checkpoint_on_drop(1322, 1322, range, 299, 1024) == .Invalidate
+    assert classify_checkpoint_on_drop(1323, 1323, range, 299, 1024) == .Compact
+    assert classify_checkpoint_on_drop(1323, 1323, range, 299, 1025) == .Invalidate
+    assert classify_checkpoint_on_drop(1324, 1324, range, 299, 1025) == .Compact
     assert classify_checkpoint_on_drop(1400, 1400, range, 299, 1024) == .Compact
 }

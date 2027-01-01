@@ -4,6 +4,9 @@ const GGUF_MAGIC: [u8; 4] = b"GGUF"
 const GGUF_VERSION_3: u32 = 3
 const DEFAULT_ALIGNMENT: u64 = 32
 const MAX_TENSOR_DIMS: u32 = 4
+const MAX_KV_ARRAY_DEPTH: u32 = 16
+const MIN_KV_ENTRY_BYTES: u64 = 12
+const MIN_TENSOR_INFO_BYTES: u64 = 32
 
 const KV_UINT8: u32 = 0
 const KV_INT8: u32 = 1
@@ -222,7 +225,7 @@ priv fn scalar_fixed_width(vtype: u32) -> Option<u64> {
     }
 }
 
-priv fn skip_value(mut r: std.bytes.Reader, vtype: u32) fails { redquill_core.gguf.GgufError } {
+priv fn skip_value(mut r: std.bytes.Reader, vtype: u32, depth: u32) fails { redquill_core.gguf.GgufError } {
     if scalar_fixed_width(vtype) is .Some(w) {
         let at = r.pos()
         let .Some(_) = r.skip(w) else { fail redquill_core.gguf.GgufError.UnexpectedEof { at, need: w } }
@@ -237,13 +240,16 @@ priv fn skip_value(mut r: std.bytes.Reader, vtype: u32) fails { redquill_core.gg
     if vtype == KV_ARRAY {
         let elem_type = read_u32(mut r)?
         let len = read_u64(mut r)?
-        skip_array_elements(mut r, elem_type, len)?
+        skip_array_elements(mut r, elem_type, len, depth + 1)?
         return
     }
     fail redquill_core.gguf.GgufError.UnknownValueType { at: r.pos(), raw: vtype }
 }
 
-priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64) fails { redquill_core.gguf.GgufError } {
+priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64, depth: u32) fails { redquill_core.gguf.GgufError } {
+    if depth > MAX_KV_ARRAY_DEPTH {
+        fail redquill_core.gguf.GgufError.InvalidConfig { reason: "GGUF KV array nesting exceeds limit ($MAX_KV_ARRAY_DEPTH)" }
+    }
     if scalar_fixed_width(elem_type) is .Some(w) {
         let at = r.pos()
         if w > 0 && len > std.u64.MAX / w {
@@ -263,7 +269,7 @@ priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64) f
     }
     if elem_type == KV_ARRAY {
         for _ in 0..len {
-            skip_value(mut r, KV_ARRAY)?
+            skip_value(mut r, KV_ARRAY, depth)?
         }
         return
     }
@@ -287,7 +293,7 @@ priv fn read_kv_value(mut r: std.bytes.Reader) -> KvValue fails { redquill_core.
             let elem_type = read_u32(mut r)?
             let len = read_u64(mut r)?
             let data_offset = r.pos()
-            skip_array_elements(mut r, elem_type, len)?
+            skip_array_elements(mut r, elem_type, len, 1)?
             let data_end = r.pos()
             .Array { elem_type, len, data_offset, data_end }
         }
@@ -689,6 +695,9 @@ pub fn parse_dspark_bytes(bytes: [u8]) -> ParsedDsparkGguf fails { redquill_core
     }
     let tensor_count = read_u64(mut r)?
     let kv_count = read_u64(mut r)?
+    if kv_count > r.remaining() / MIN_KV_ENTRY_BYTES {
+        fail redquill_core.gguf.GgufError.UnexpectedEof { at: r.pos(), need: std.u64.MAX }
+    }
 
     let kvs: Map<str, KvValue> = Map.new()
     for _ in 0..kv_count {
@@ -702,6 +711,9 @@ pub fn parse_dspark_bytes(bytes: [u8]) -> ParsedDsparkGguf fails { redquill_core
         fail redquill_core.gguf.GgufError.InvalidAlignment { alignment }
     }
 
+    if tensor_count > r.remaining() / MIN_TENSOR_INFO_BYTES {
+        fail redquill_core.gguf.GgufError.UnexpectedEof { at: r.pos(), need: std.u64.MAX }
+    }
     let tensors: Vec<redquill_core.gguf.TensorInfo> = Vec.with_capacity(tensor_count)
     let tensor_index: Map<str, u64> = Map.new()
     let counts = redquill_core.gguf.DtypeCounts { f32: 0, q8_0: 0, bf16: 0, nvfp4: 0 }

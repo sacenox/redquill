@@ -263,7 +263,7 @@ test "apply_bitmask_to_logits masks disallowed indices and preserves allowed one
     assert logits[69] == std.f32.NEG_INFINITY
 }
 
-test "tool grammar supports open args schemas, nested json values, unicode escapes, and args-first order" {
+test "tool grammar supports open args schemas, nested json values, unicode escapes, and rejects args-first" {
     let tok = make_byte_tokenizer()?
     let vocab = ToolVocabIndex.from_tokenizer(tok, TEST_ID_TRIGGER, TEST_ID_END)?
     let tools: Vec<redquill_core.chat.ToolDef> = [
@@ -289,12 +289,123 @@ test "tool grammar supports open args schemas, nested json values, unicode escap
     assert g.on_emitted_token(vocab, TEST_ID_TRIGGER)
     let args_first = "{\"args\":{\"query\":\"ok\"},\"name\":\"search\"}"
     let af_ids = tok.encode(args_first, false)
+    let af_ok = true
     for i in 0..af_ids.len() {
-        assert g.is_token_allowed(vocab, af_ids[i])
-        assert g.on_emitted_token(vocab, af_ids[i])
+        if !g.is_token_allowed(vocab, af_ids[i]) || !g.on_emitted_token(vocab, af_ids[i]) {
+            af_ok = false
+            break
+        }
     }
-    assert g.is_token_allowed(vocab, TEST_ID_END)
-    assert g.on_emitted_token(vocab, TEST_ID_END)
-    assert !g.is_active()
+    assert !af_ok
+}
+
+test "tool grammar enforces closed empty schema, >64 props, escaped quotes, and unicode escaped keys" {
+    let tok = make_byte_tokenizer()?
+    let vocab = ToolVocabIndex.from_tokenizer(tok, TEST_ID_TRIGGER, TEST_ID_END)?
+
+    let closed_empty: Vec<redquill_core.chat.ToolDef> = [
+        redquill_core.chat.ToolDef {
+            kind: "function"
+            name: "ping"
+            description: "No args"
+            parameters_json: "{\"type\":\"object\",\"additionalProperties\":false}"
+        },
+    ]
+    let g0 = ToolCallGrammar.new(vocab, closed_empty.view_of())?
+    assert g0.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let ok0 = tok.encode("{\"name\":\"ping\",\"args\":{}}", false)
+    for i in 0..ok0.len() {
+        assert g0.on_emitted_token(vocab, ok0[i])
+    }
+    assert g0.on_emitted_token(vocab, TEST_ID_END)
+
+    assert g0.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let bad0 = tok.encode("{\"name\":\"ping\",\"args\":{\"x\":1}}", false)
+    let bad0_ok = true
+    for i in 0..bad0.len() {
+        if !g0.on_emitted_token(vocab, bad0[i]) {
+            bad0_ok = false
+            break
+        }
+    }
+    assert !bad0_ok
+
+    let pbuf = std.bytes.Bytes.new()
+    pbuf.push_str("{\"type\":\"object\",\"properties\":{")
+    for k in 0..70u64 {
+        if k > 0 { pbuf.push_byte(',') }
+        pbuf.push_str("\"p$k\":{\"type\":\"integer\"}")
+    }
+    pbuf.push_str("},\"required\":[\"p69\"],\"additionalProperties\":false}")
+    let many_tools: Vec<redquill_core.chat.ToolDef> = [
+        redquill_core.chat.ToolDef {
+            kind: "function"
+            name: "many"
+            description: "70 props"
+            parameters_json: pbuf.into_str_lossy()
+        },
+    ]
+    let g1 = ToolCallGrammar.new(vocab, many_tools.view_of())?
+    assert g1.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let ok1 = tok.encode("{\"name\":\"many\",\"args\":{\"p69\":7}}", false)
+    for i in 0..ok1.len() {
+        assert g1.on_emitted_token(vocab, ok1[i])
+    }
+    assert g1.on_emitted_token(vocab, TEST_ID_END)
+
+    assert g1.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let bad1 = tok.encode("{\"name\":\"many\",\"args\":{\"p69\":\"not_int\"}}", false)
+    let bad1_ok = true
+    for i in 0..bad1.len() {
+        if !g1.on_emitted_token(vocab, bad1[i]) {
+            bad1_ok = false
+            break
+        }
+    }
+    assert !bad1_ok
+
+    let quote_tools: Vec<redquill_core.chat.ToolDef> = [
+        redquill_core.chat.ToolDef {
+            kind: "function"
+            name: "a\"b"
+            description: "Quoted name"
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"x\\\"y\":{\"type\":\"integer\"}},\"required\":[\"x\\\"y\"],\"additionalProperties\":false}"
+        },
+    ]
+    let g2 = ToolCallGrammar.new(vocab, quote_tools.view_of())?
+    assert g2.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let ok2 = tok.encode("{\"name\":\"a\\\"b\",\"args\":{\"x\\\"y\":5}}", false)
+    for i in 0..ok2.len() {
+        assert g2.on_emitted_token(vocab, ok2[i])
+    }
+    assert g2.on_emitted_token(vocab, TEST_ID_END)
+
+    let esc_open: Vec<redquill_core.chat.ToolDef> = [
+        redquill_core.chat.ToolDef {
+            kind: "function"
+            name: "open_fn"
+            description: "Open schema"
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"e\":{\"type\":\"integer\"}},\"required\":[\"e\"]}"
+        },
+    ]
+    let g3 = ToolCallGrammar.new(vocab, esc_open.view_of())?
+    assert g3.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let bad_u = tok.encode("{\"name\":\"open_fn\",\"args\":{\"\\u0065\":\"str\"}}", false)
+    let bad_u_ok = true
+    for i in 0..bad_u.len() {
+        if !g3.on_emitted_token(vocab, bad_u[i]) {
+            bad_u_ok = false
+            break
+        }
+    }
+    assert !bad_u_ok
+
+    let g4 = ToolCallGrammar.new(vocab, esc_open.view_of())?
+    assert g4.on_emitted_token(vocab, TEST_ID_TRIGGER)
+    let ok_u = tok.encode("{\"name\":\"open_fn\",\"args\":{\"\\u0065\":42}}", false)
+    for i in 0..ok_u.len() {
+        assert g4.on_emitted_token(vocab, ok_u[i])
+    }
+    assert g4.on_emitted_token(vocab, TEST_ID_END)
 }
 

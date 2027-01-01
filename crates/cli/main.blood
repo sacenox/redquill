@@ -859,6 +859,7 @@ priv fn run_eval_ids_hip(
             let ctrl = redquill_core.dspark.AdaptiveKController.new(draft_mode)
             let spec_logits: Vec<f32> = []
             while generated.len() < cfg_args.steps.to_u64() {
+                let rem = (cfg_args.steps.to_u64() - generated.len()).to_u32()
                 let step_res = try engine.step_speculative(
                     cur_tok,
                     greedy_cfg,
@@ -868,6 +869,8 @@ priv fn run_eval_ids_hip(
                     mut spec_stats,
                     mut spec_logits,
                     .None,
+                    .None,
+                    rem,
                 )
                 match move step_res {
                     .Ok(emitted) => {
@@ -972,6 +975,7 @@ priv enum RunBackend {
     Hip {
         weight_mode: redquill_hip_ffi.runtime.WeightMode
         hsaco_path: Option<str>
+        vision_hsaco_path: Option<str>
         draft_path: Option<str>
         draft_mode: redquill_core.dspark.DraftMode
     }
@@ -1002,6 +1006,7 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
     let has_weight_mode = false
     let hsaco_path: Option<str> = .None
+    let vision_hsaco_path: Option<str> = .None
     let draft_path: Option<str> = .None
     let draft_mode_opt: Option<redquill_core.dspark.DraftMode> = .None
     let steps: u32 = DEFAULT_RUN_STEPS
@@ -1039,6 +1044,10 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
         } else if flag == "--hsaco" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
             hsaco_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--vision-hsaco" {
+            if i + 1 >= args.len() { fail CliArgError.Usage }
+            vision_hsaco_path = .Some(args[i + 1].clone())
             i += 2
         } else if flag == "--mmproj" {
             if i + 1 >= args.len() { fail CliArgError.Usage }
@@ -1151,13 +1160,16 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
     }
 
     let backend: RunBackend = if use_hip {
-        .Hip { weight_mode, hsaco_path, draft_path, draft_mode }
+        .Hip { weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode }
     } else {
         if has_weight_mode {
             fail CliArgError.Message { text: "--weight-mode requires --backend hip" }
         }
         if hsaco_path is .Some(_) {
             fail CliArgError.Message { text: "--hsaco requires --backend hip" }
+        }
+        if vision_hsaco_path is .Some(_) {
+            fail CliArgError.Message { text: "--vision-hsaco requires --backend hip" }
         }
         if draft_path is .Some(_) {
             fail CliArgError.Message { text: "--draft requires --backend hip" }
@@ -1167,6 +1179,9 @@ priv fn parse_run_args(args: [str]) -> RunArgs fails { CliArgError } {
 
     if !image_paths.is_empty() && mmproj_path is .None {
         fail CliArgError.Message { text: "--image requires --mmproj <mmproj.gguf>" }
+    }
+    if image_paths.is_empty() && mmproj_path is .Some(_) {
+        fail CliArgError.Message { text: "--mmproj requires at least one --image <path>" }
     }
 
     let sampler = redquill_core.sampler.SamplerConfig.new(temp, top_k, top_p, min_p, seed) catch {
@@ -1300,10 +1315,12 @@ priv fn run_generate_hip(
     cfg_args: RunArgs,
     weight_mode: redquill_hip_ffi.runtime.WeightMode,
     hsaco_path: Option<str>,
+    vision_hsaco_path: Option<str>,
     draft_path: Option<str>,
     draft_mode: redquill_core.dspark.DraftMode,
 ) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, redquill_hip_ffi.runtime.HipRtRaw } {
     let .Some(hsaco) = load_hsaco_image(hsaco_path) else { return 1 }
+    let .Some(vision_hsaco) = load_hsaco_image(vision_hsaco_path) else { return 1 }
 
     let load_timer = std.time.Timer.start()
     let map = std.os.mmap_ro(cfg_args.model_path) catch {
@@ -1433,7 +1450,7 @@ priv fn run_generate_hip(
                 return 1
             }
         }
-        let venc_res = try redquill_hip_ffi.vision.HipVisionEncoder.new_on_ctx(engine.ctx_handle(), mmproj, weight_mode)
+        let venc_res = try redquill_hip_ffi.vision.HipVisionEncoder.new_on_ctx(engine.ctx_handle(), mmproj, vision_hsaco, weight_mode)
         let venc = match move venc_res {
             .Ok(v) => v
             .Err(err) => {
@@ -1566,6 +1583,7 @@ priv fn run_generate_hip(
                 .Ok(id) => id
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                    engine.sync_quiet()
                     free_owned_vision_list(owned_imgs.view_of())
                     engine.close()
                     let _ = close_draft_gguf(move draft_gguf, draft_path)
@@ -1583,6 +1601,7 @@ priv fn run_generate_hip(
                 .Ok(_) => redquill_core.sampler.sample_next_token(logits.view_of(), cfg_args.sampler, mut rng)
                 .Err(err) => {
                     std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                    engine.sync_quiet()
                     free_owned_vision_list(owned_imgs.view_of())
                     engine.close()
                     let _ = close_draft_gguf(move draft_gguf, draft_path)
@@ -1611,6 +1630,7 @@ priv fn run_generate_hip(
                 generated += 1
                 let max_gen = cfg_args.steps.to_u64()
                 while generated < max_gen && !stopped_eos {
+                    let rem = (max_gen - generated).to_u32()
                     let step_res = try engine.step_speculative(
                         cur_tok,
                         cfg_args.sampler,
@@ -1620,6 +1640,8 @@ priv fn run_generate_hip(
                         mut spec_stats,
                         mut logits,
                         .None,
+                        .Some(eos_id),
+                        rem,
                     )
                     match move step_res {
                         .Ok(emitted) => {
@@ -1668,6 +1690,7 @@ priv fn run_generate_hip(
             .Ok(id) => id
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                engine.sync_quiet()
                 free_owned_vision_list(owned_imgs.view_of())
                 engine.close()
                 let _ = close_draft_gguf(move draft_gguf, draft_path)
@@ -1742,6 +1765,7 @@ priv fn run_generate_hip(
             .Ok(_) => {}
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP prefill failed: ${err.describe()}")
+                engine.sync_quiet()
                 free_owned_vision_list(owned_imgs.view_of())
                 engine.close()
                 let _ = close_draft_gguf(move draft_gguf, draft_path)
@@ -2083,7 +2107,7 @@ priv fn run_generate(cfg_args: RunArgs) -> u8 needs {
     redquill_hip_ffi.runtime.HipRtRaw,
 } {
     match cfg_args.backend {
-        .Hip { weight_mode, hsaco_path, draft_path, draft_mode } => run_generate_hip(cfg_args, weight_mode, hsaco_path, draft_path, draft_mode)
+        .Hip { weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode } => run_generate_hip(cfg_args, weight_mode, hsaco_path, vision_hsaco_path, draft_path, draft_mode)
         .Cpu => run_generate_cpu(cfg_args)
     }
 }
@@ -2188,7 +2212,7 @@ priv fn parse_bench_args(args: [str]) -> BenchArgs fails { CliArgError } {
     if pp > max_ctx {
         fail CliArgError.Message { text: "--pp ($pp) exceeds --max-ctx ($max_ctx)" }
     }
-    if tg > 0 && tg + 1 > max_ctx {
+    if tg > 0 && tg.to_u64() + 1 > max_ctx.to_u64() {
         fail CliArgError.Message { text: "--tg ($tg) + 1 exceeds --max-ctx ($max_ctx)" }
     }
 
@@ -2452,6 +2476,7 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
                 let draft_rng = redquill_core.sampler.SamplerRng.from_seed(DEFAULT_SEED ^ 0x9E3779B97F4A7C15)
                 let ctrl = redquill_core.dspark.AdaptiveKController.new(cfg_args.draft_mode)
                 while produced < tg_n {
+                    let rem = (tg_n - produced).to_u32()
                     let step_res = try engine.step_speculative(
                         cur_tok,
                         greedy_cfg,
@@ -2461,6 +2486,8 @@ priv fn run_bench(cfg_args: BenchArgs) -> u8 needs {
                         mut spec_stats,
                         mut spec_logits,
                         .None,
+                        .None,
+                        rem,
                     )
                     match move step_res {
                         .Ok(emitted) => {
@@ -2568,6 +2595,7 @@ priv fn parse_vision_check_args(args: [str]) -> VisionCheckArgs fails { CliArgEr
     let max_pixels: u32 = redquill_core.vision.DEFAULT_MAX_PIXELS
     let use_hip = true
     let weight_mode: redquill_hip_ffi.runtime.WeightMode = .Auto
+    let has_weight_mode = false
     let hsaco_path: Option<str> = .None
     let i: u64 = 3
     while i < args.len() {
@@ -2608,6 +2636,7 @@ priv fn parse_vision_check_args(args: [str]) -> VisionCheckArgs fails { CliArgEr
                 fail CliArgError.Message { text: "invalid --weight-mode '${args[i + 1]}' (expected 'auto', 'copy', or 'mapped')" }
             }
             weight_mode = wm
+            has_weight_mode = true
             i += 2
         } else if a == "--hsaco" {
             if i + 1 >= args.len() {
@@ -2617,6 +2646,14 @@ priv fn parse_vision_check_args(args: [str]) -> VisionCheckArgs fails { CliArgEr
             i += 2
         } else {
             fail CliArgError.Message { text: "unknown vision-check flag '$a'" }
+        }
+    }
+    if !use_hip {
+        if has_weight_mode {
+            fail CliArgError.Message { text: "--weight-mode requires --backend hip" }
+        }
+        if hsaco_path is .Some(_) {
+            fail CliArgError.Message { text: "--hsaco requires --backend hip" }
         }
     }
     VisionCheckArgs { mmproj_path, image_path, oracle_path, max_pixels, use_hip, weight_mode, hsaco_path }
@@ -2723,7 +2760,7 @@ priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, s
             }
         }
         let t0 = std.perf.now_ns()
-        let ev0_res = try enc.encode(inp)
+        let ev0_res = try enc.encode_scratch(inp)
         match ev0_res {
             .Ok(_) => {}
             .Err(err) => {
@@ -2746,8 +2783,8 @@ priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, s
         cold_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
 
         let t1 = std.perf.now_ns()
-        let ev1_res = try enc.encode(inp)
-        let ev = match ev1_res {
+        let ev1_res = try enc.encode_scratch(inp)
+        let meta = match ev1_res {
             .Ok(v) => v
             .Err(err) => {
                 std.sys.Stdio.eprintln("error: HIP vision warm encode failed: ${err.describe()}")
@@ -2768,7 +2805,7 @@ priv fn run_vision_check(cfg_args: VisionCheckArgs) -> u8 needs { std.os.Libc, s
         }
         warm_ms = (std.perf.now_ns() - t1).to_f64() / 1_000_000.0
 
-        let host_res = try enc.copy_to_host(ev)
+        let host_res = try enc.copy_scratch_to_host(meta)
         let host_emb = match move host_res {
             .Ok(v) => v
             .Err(err) => {
@@ -2917,10 +2954,10 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  inspect      <model.gguf>")
     std.sys.Stdio.eprintln("  probe")
     std.sys.Stdio.eprintln("  tokenize     <model.gguf> <text> [--no-parse-special]")
-    std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--image PATH]... [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  run          <model.gguf> <prompt> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--image PATH]... [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--chat] [--effort NUM] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--seed N] [--hsaco PATH] [--vision-hsaco PATH]")
     std.sys.Stdio.eprintln("  eval-ids     <model.gguf> <id1,id2,...> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--steps N] [--max-ctx N] [--dump-logits PATH] [--checkpoints] [--seq-prefill] [--hsaco PATH]")
     std.sys.Stdio.eprintln("  bench        <model.gguf> [--pp N] [--tg N] [--runs N] [--weight-mode auto|copy|mapped] [--draft PATH] [--draft-k auto|0..7] [--max-ctx N] [--hsaco PATH]")
-    std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--hsaco PATH]")
+    std.sys.Stdio.eprintln("  serve        <model.gguf> [--host 127.0.0.1] [--port 8080] [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--mmproj PATH] [--draft PATH] [--draft-k auto|0..7] [--max-ctx 8192] [--cors-origin ORIGIN] [--hsaco PATH] [--vision-hsaco PATH]")
     std.sys.Stdio.eprintln("  vision-check <mmproj.gguf> <image> [--backend hip|cpu] [--weight-mode auto|copy|mapped] [--oracle <embd.f32>] [--max-pixels N] [--hsaco PATH]")
     2
 }

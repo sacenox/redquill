@@ -261,6 +261,8 @@ static int rq_rt_load_api(uint8_t *err_buf, size_t err_cap, uint32_t *out_err_le
         g_api.module_unload == NULL || g_api.module_get_fn == NULL ||
         g_api.module_launch == NULL || g_api.get_error_string == NULL
     ) {
+        dlclose(h);
+        memset(&g_api, 0, sizeof(g_api));
         *out_err_len = rq_rt_copy_cstr(err_buf, err_cap, "missing required HIP runtime symbols in libamdhip64.so");
         return RQ_RT_UNAVAILABLE;
     }
@@ -437,6 +439,44 @@ int32_t rq_hip_ctx_create(
         return RQ_RT_ERROR;
     }
 
+    *out_ctx = (uint64_t)(uintptr_t)ctx;
+    return RQ_RT_OK;
+}
+
+int32_t rq_hip_ctx_create_vision(
+    int32_t device_idx,
+    uint64_t *out_ctx,
+    int32_t *out_status,
+    uint8_t *err_buf,
+    size_t err_cap,
+    uint32_t *out_err_len
+) {
+    *out_ctx = 0;
+    *out_status = 0;
+    *out_err_len = 0;
+
+    int rc = rq_rt_load_api(err_buf, err_cap, out_err_len);
+    if (rc != RQ_RT_OK) {
+        return rc;
+    }
+    int32_t st = g_api.set_device(device_idx);
+    if (st != 0) {
+        *out_status = st;
+        rq_rt_set_hip_err(st, err_buf, err_cap, out_err_len);
+        return RQ_RT_ERROR;
+    }
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)calloc(1, sizeof(rq_hip_ctx_t));
+    if (ctx == NULL) {
+        *out_err_len = rq_rt_copy_cstr(err_buf, err_cap, "out of host memory allocating HIP context");
+        return RQ_RT_ERROR;
+    }
+    st = g_api.stream_create(&ctx->stream);
+    if (st != 0) {
+        free(ctx);
+        *out_status = st;
+        rq_rt_set_hip_err(st, err_buf, err_cap, out_err_len);
+        return RQ_RT_ERROR;
+    }
     *out_ctx = (uint64_t)(uintptr_t)ctx;
     return RQ_RT_OK;
 }
@@ -674,8 +714,17 @@ int32_t rq_hip_graph_begin_capture(uint64_t ctx_handle) {
 }
 
 int32_t rq_hip_graph_end_capture(uint64_t ctx_handle, uint64_t *out_exec) {
-    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
     *out_exec = 0;
+    if (
+        !g_api_loaded ||
+        ctx_handle == 0 ||
+        g_api.stream_end_capture == NULL ||
+        g_api.graph_instantiate == NULL ||
+        g_api.graph_destroy == NULL
+    ) {
+        return -1;
+    }
+    rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
     rq_hip_graph_t graph = NULL;
     int32_t st = g_api.stream_end_capture(ctx->stream, &graph);
     if (st != 0) {
@@ -692,6 +741,9 @@ int32_t rq_hip_graph_end_capture(uint64_t ctx_handle, uint64_t *out_exec) {
 }
 
 int32_t rq_hip_graph_launch(uint64_t ctx_handle, uint64_t graph_exec) {
+    if (!g_api_loaded || ctx_handle == 0 || graph_exec == 0 || g_api.graph_launch == NULL) {
+        return -1;
+    }
     rq_hip_ctx_t *ctx = (rq_hip_ctx_t *)(uintptr_t)ctx_handle;
     return g_api.graph_launch((rq_hip_graph_exec_t)(uintptr_t)graph_exec, ctx->stream);
 }
@@ -2111,6 +2163,7 @@ int32_t rq_hip_launch_dspark_qk_norm_rope_kv_store(
     uint64_t k_cache,
     uint64_t v_cache,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t swa_cap,
@@ -2131,7 +2184,7 @@ int32_t rq_hip_launch_dspark_qk_norm_rope_kv_store(
     void *p_vc = (void *)(uintptr_t)v_cache;
     void *args[] = {
         &p_q, &p_k, &p_v, &p_qn, &p_kn, &p_kc, &p_vc,
-        &pos0, &m_tokens, &is_swa, &swa_cap, &n_head, &n_head_kv, &head_dim,
+        &pos0, &full_pos0, &m_tokens, &is_swa, &swa_cap, &n_head, &n_head_kv, &head_dim,
         &eps, &freq_base, &store_to_kv
     };
     uint32_t gx = ((q_cur != 0ull) ? n_head : 0u) + n_head_kv;
@@ -2166,6 +2219,7 @@ int32_t rq_hip_launch_dspark_block_attn(
     uint64_t k_cache,
     uint64_t v_cache,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_blk,
     uint32_t is_swa,
     uint32_t sliding_window,
@@ -2184,7 +2238,7 @@ int32_t rq_hip_launch_dspark_block_attn(
     void *p_o = (void *)(uintptr_t)attn_o;
     void *args[] = {
         &p_q, &p_k, &p_v, &p_kc, &p_vc,
-        &pos0, &m_blk, &is_swa, &sliding_window, &swa_cap,
+        &pos0, &full_pos0, &m_blk, &is_swa, &sliding_window, &swa_cap,
         &n_head, &n_head_kv, &head_dim, &p_o
     };
     uint32_t gx = (n_head == 3u * n_head_kv) ? n_head_kv : n_head;
@@ -2336,6 +2390,8 @@ int32_t rq_hip_launch_dspark_markov_sample_top64_q8_0(
 
 int32_t rq_hip_vision_init(
     uint64_t ctx_handle,
+    const uint8_t *hsaco,
+    size_t hsaco_len,
     int32_t *out_status,
     uint8_t *err_buf,
     size_t err_cap,
@@ -2351,12 +2407,18 @@ int32_t rq_hip_vision_init(
     if (ctx->vision_module != NULL) {
         return RQ_RT_OK;
     }
-    if (g_embedded_vision_hsaco_len == 0) {
+    const uint8_t *code_ptr = hsaco;
+    size_t code_len = hsaco_len;
+    if (code_len == 0) {
+        code_ptr = g_embedded_vision_hsaco;
+        code_len = g_embedded_vision_hsaco_len;
+    }
+    if (code_ptr == NULL || code_len == 0) {
         *out_err_len = rq_rt_copy_cstr(err_buf, err_cap, "no embedded vision HSACO available; run ./scripts/build_kernels.sh");
         return RQ_RT_ERROR;
     }
     rq_hip_module_t vmod = NULL;
-    int32_t st = g_api.module_load_data(&vmod, g_embedded_vision_hsaco);
+    int32_t st = g_api.module_load_data(&vmod, code_ptr);
     if (st != 0) {
         *out_status = st;
         rq_rt_set_hip_err(st, err_buf, err_cap, out_err_len);

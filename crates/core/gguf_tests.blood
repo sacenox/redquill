@@ -269,3 +269,70 @@ test "looks up tensors by name and validates shape and dtype" {
     assert opt_missing_ok
     assert opt_present_ok
 }
+
+test "rejects huge tensor/kv counts, deep KV_ARRAY nesting, shortconv != 4, and bad floats" {
+    let huge_tc = std.bytes.Bytes.new()
+    huge_tc.push_bytes(b"GGUF")
+    huge_tc.push_u32_le(3)
+    huge_tc.push_u64_le(1_000_000_000_000)
+    huge_tc.push_u64_le(0)
+    assert (try parse_bytes(huge_tc)).is_err()
+
+    let huge_kv = std.bytes.Bytes.new()
+    huge_kv.push_bytes(b"GGUF")
+    huge_kv.push_u32_le(3)
+    huge_kv.push_u64_le(0)
+    huge_kv.push_u64_le(1_000_000_000_000)
+    assert (try parse_bytes(huge_kv)).is_err()
+
+    let nested = std.bytes.Bytes.new()
+    nested.push_bytes(b"GGUF")
+    nested.push_u32_le(3)
+    nested.push_u64_le(0)
+    nested.push_u64_le(1)
+    push_gguf_str(mut nested, "deep")
+    for _ in 0..20 {
+        nested.push_u32_le(9)
+        nested.push_u32_le(9)
+        nested.push_u64_le(1)
+    }
+    nested.push_u32_le(4)
+    nested.push_u64_le(0)
+    assert (try parse_bytes(nested)).is_err()
+
+    let bad_sc = build_synthetic_gguf("inkling2_loop", 0, 40, false)
+    let bad_sc_vec = bad_sc.view_of().to_vec()
+    let sc_key = std.bytes.of_str("inkling2_loop.shortconv.l_cache")
+    let found_sc: Option<u64> = .None
+    for i in 0..(bad_sc_vec.len() - sc_key.len() - 8) {
+        let matched = for j in 0..sc_key.len() {
+            if bad_sc_vec[i + j] != sc_key[j] { break false }
+        } else { true }
+        if matched {
+            found_sc = .Some(i + sc_key.len() + 4)
+            break
+        }
+    }
+    let .Some(sc_off) = found_sc else { assert false; return }
+    bad_sc_vec[sc_off] = 3
+    assert (try parse_bytes(bad_sc_vec.view_of())).is_err()
+
+    let zero_floor = build_synthetic_gguf("inkling2_loop", 0, 40, false).view_of().to_vec()
+    let fl_key = std.bytes.of_str("inkling2_loop.attention.log_scale_floor")
+    let found_fl: Option<u64> = .None
+    for i in 0..(zero_floor.len() - fl_key.len() - 8) {
+        let matched = for j in 0..fl_key.len() {
+            if zero_floor[i + j] != fl_key[j] { break false }
+        } else { true }
+        if matched {
+            found_fl = .Some(i + fl_key.len() + 4)
+            break
+        }
+    }
+    let .Some(fl_off) = found_fl else { assert false; return }
+    zero_floor[fl_off] = 0
+    zero_floor[fl_off + 1] = 0
+    zero_floor[fl_off + 2] = 0
+    zero_floor[fl_off + 3] = 0
+    assert (try parse_bytes(zero_floor.view_of())).is_err()
+}

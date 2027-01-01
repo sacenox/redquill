@@ -6706,6 +6706,7 @@ extern "C" __global__ void dspark_qk_norm_rope_kv_store(
     __half *k_cache,
     __half *v_cache,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_tokens,
     uint32_t is_swa,
     uint32_t swa_cap,
@@ -6771,7 +6772,7 @@ extern "C" __global__ void dspark_qk_norm_rope_kv_store(
             float y0 = x0 * cs - x1 * sn;
             float y1 = x0 * sn + x1 * cs;
             if (store_to_kv != 0u) {
-                uint32_t slot = (is_swa != 0u) ? (pos % swa_cap) : pos;
+                uint32_t slot = (is_swa != 0u) ? (pos % swa_cap) : (full_pos0 + t);
                 uint64_t dst = ((uint64_t)slot * n_head_kv + bid) * head_dim;
                 k_cache[dst + tid] = __float2half(y0);
                 k_cache[dst + tid + half_dim] = __float2half(y1);
@@ -6838,6 +6839,7 @@ extern "C" __global__ void dspark_block_attn(
     const __half *k_cache,
     const __half *v_cache,
     uint32_t pos0,
+    uint32_t full_pos0,
     uint32_t m_blk,
     uint32_t is_swa,
     uint32_t sliding_window,
@@ -6884,7 +6886,7 @@ extern "C" __global__ void dspark_block_attn(
     }
 
     uint32_t start_pos = (is_swa != 0u && pos0 >= sliding_window - 1u) ? (pos0 - (sliding_window - 1u)) : 0u;
-    uint32_t n_cached = (pos0 > start_pos) ? (pos0 - start_pos) : 0u;
+    uint32_t n_cached = (is_swa != 0u) ? ((pos0 > start_pos) ? (pos0 - start_pos) : 0u) : full_pos0;
     uint32_t n_total = n_cached + m_blk;
 
     float m0 = -INFINITY, l0 = 0.0f, o00 = 0.0f, o01 = 0.0f, o02 = 0.0f, o03 = 0.0f;
@@ -6896,8 +6898,7 @@ extern "C" __global__ void dspark_block_attn(
     for (uint32_t idx = wid; idx < n_total; idx += 16u) {
         float4 kf, vf;
         if (idx < n_cached) {
-            uint32_t p = start_pos + idx;
-            uint32_t slot = (is_swa != 0u) ? (p % swa_cap) : p;
+            uint32_t slot = (is_swa != 0u) ? ((start_pos + idx) % swa_cap) : idx;
             uint64_t kv_base = (uint64_t)slot * kv_stride + (uint64_t)kv_h * head_dim + (uint64_t)lane * 4u;
             uint2 kpack = *(const uint2 *)(k_cache + kv_base);
             __half2 kh0, kh1;

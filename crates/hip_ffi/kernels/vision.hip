@@ -89,7 +89,9 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float *smem) {
         }
     }
     lds_barrier();
-    return smem[0];
+    float res = smem[0];
+    lds_barrier();
+    return res;
 }
 
 extern "C" __global__ void vision_patch_conv2d_pos_cls(

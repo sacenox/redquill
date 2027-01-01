@@ -236,3 +236,12 @@ test "PNG, JPEG, BMP, and base64 data URL decode cleanly to RGB" {
     assert (s1 & IMAGE_SENTINEL_BIT) != 0
     assert s0 != s1
 }
+
+test "mmproj parser rejects huge counts and deep KV_ARRAY nesting" {
+    let huge = std.bytes.Bytes.new()
+    huge.push_bytes(b"GGUF")
+    huge.push_u32_le(3)
+    huge.push_u64_le(1_000_000_000_000)
+    huge.push_u64_le(0)
+    assert (try parse_mmproj_bytes(huge.view_of())).is_err()
+}

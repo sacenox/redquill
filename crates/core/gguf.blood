@@ -4,6 +4,9 @@ const GGUF_MAGIC: [u8; 4] = b"GGUF"
 const GGUF_VERSION_3: u32 = 3
 const DEFAULT_ALIGNMENT: u64 = 32
 const MAX_TENSOR_DIMS: u32 = 4
+const MAX_KV_ARRAY_DEPTH: u32 = 16
+const MIN_KV_ENTRY_BYTES: u64 = 12
+const MIN_TENSOR_INFO_BYTES: u64 = 32
 
 const KV_UINT8: u32 = 0
 const KV_INT8: u32 = 1
@@ -356,7 +359,7 @@ priv fn scalar_fixed_width(vtype: u32) -> Option<u64> {
     }
 }
 
-priv fn skip_value(mut r: std.bytes.Reader, vtype: u32) fails { GgufError } {
+priv fn skip_value(mut r: std.bytes.Reader, vtype: u32, depth: u32) fails { GgufError } {
     if scalar_fixed_width(vtype) is .Some(w) {
         let at = r.pos()
         let .Some(_) = r.skip(w) else { fail GgufError.UnexpectedEof { at, need: w } }
@@ -371,13 +374,16 @@ priv fn skip_value(mut r: std.bytes.Reader, vtype: u32) fails { GgufError } {
     if vtype == KV_ARRAY {
         let elem_type = read_u32(mut r)?
         let len = read_u64(mut r)?
-        skip_array_elements(mut r, elem_type, len)?
+        skip_array_elements(mut r, elem_type, len, depth + 1)?
         return
     }
     fail GgufError.UnknownValueType { at: r.pos(), raw: vtype }
 }
 
-priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64) fails { GgufError } {
+priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64, depth: u32) fails { GgufError } {
+    if depth > MAX_KV_ARRAY_DEPTH {
+        fail GgufError.InvalidConfig { reason: "GGUF KV array nesting exceeds limit ($MAX_KV_ARRAY_DEPTH)" }
+    }
     if scalar_fixed_width(elem_type) is .Some(w) {
         let at = r.pos()
         if w > 0 && len > std.u64.MAX / w {
@@ -397,7 +403,7 @@ priv fn skip_array_elements(mut r: std.bytes.Reader, elem_type: u32, len: u64) f
     }
     if elem_type == KV_ARRAY {
         for _ in 0..len {
-            skip_value(mut r, KV_ARRAY)?
+            skip_value(mut r, KV_ARRAY, depth)?
         }
         return
     }
@@ -421,7 +427,7 @@ priv fn read_kv_value(mut r: std.bytes.Reader) -> KvValue fails { GgufError } {
             let elem_type = read_u32(mut r)?
             let len = read_u64(mut r)?
             let data_offset = r.pos()
-            skip_array_elements(mut r, elem_type, len)?
+            skip_array_elements(mut r, elem_type, len, 1)?
             let data_end = r.pos()
             .Array { elem_type, len, data_offset, data_end }
         }
@@ -600,8 +606,11 @@ priv fn validate_inkling2_config(kvs: Map<str, KvValue>, bytes: [u8]) -> Inkling
     let log_scale_floor = kv_u32(kvs, "inkling2_loop.attention.log_scale_floor")?
     let log_scale_alpha = kv_f32(kvs, "inkling2_loop.attention.log_scale_alpha")?
 
-    if block_count == 0 || embedding_length == 0 || context_length == 0 {
+    if block_count == 0 || embedding_length == 0 || context_length == 0 || feed_forward_length == 0 || expert_feed_forward_length == 0 {
         fail GgufError.InvalidConfig { reason: "core dimensions must be positive" }
+    }
+    if key_length == 0 || value_length == 0 || key_length_swa == 0 || value_length_swa == 0 || sliding_window == 0 {
+        fail GgufError.InvalidConfig { reason: "attention key/value lengths and sliding_window must be positive" }
     }
     if vocab_size_unpadded == 0 || vocab_size_unpadded > vocab_size {
         fail GgufError.InvalidConfig { reason: "vocab_size_unpadded ($vocab_size_unpadded) must lie in 1..=$vocab_size" }
@@ -621,11 +630,22 @@ priv fn validate_inkling2_config(kvs: Map<str, KvValue>, bytes: [u8]) -> Inkling
     if expert_count == 0 || expert_used_count == 0 || expert_used_count > expert_count {
         fail GgufError.InvalidConfig { reason: "invalid MoE counts ($expert_used_count/$expert_count)" }
     }
-    if attn_res_block_size == 0 || shortconv_l_cache < 2 {
-        fail GgufError.InvalidConfig { reason: "invalid attn_res_block_size ($attn_res_block_size) or shortconv_l_cache ($shortconv_l_cache)" }
+    if attn_res_block_size == 0 || shortconv_l_cache != 4 {
+        fail GgufError.InvalidConfig { reason: "invalid attn_res_block_size ($attn_res_block_size) or shortconv_l_cache ($shortconv_l_cache, expected 4)" }
     }
-    if !(rms_norm_eps > 0.0) || !(situ_beta > 0.0) || !(situ_linear_beta > 0.0) || !(final_logit_softcapping > 0.0) {
-        fail GgufError.InvalidConfig { reason: "eps, SiTU betas, and softcap must be positive finite floats" }
+    if log_scale_floor == 0 {
+        fail GgufError.InvalidConfig { reason: "log_scale_floor must be positive" }
+    }
+    if !std.f32.is_finite(rms_norm_eps) || !(rms_norm_eps > 0.0)
+        || !std.f32.is_finite(situ_beta) || !(situ_beta > 0.0)
+        || !std.f32.is_finite(situ_linear_beta) || !(situ_linear_beta > 0.0)
+        || !std.f32.is_finite(final_logit_softcapping) || !(final_logit_softcapping > 0.0)
+        || !std.f32.is_finite(expert_weights_scale) || !(expert_weights_scale > 0.0)
+        || !std.f32.is_finite(qk_clip) || !(qk_clip > 0.0)
+        || !std.f32.is_finite(relative_clip) || !(relative_clip > 0.0)
+        || !std.f32.is_finite(log_scale_alpha) || log_scale_alpha < 0.0
+    {
+        fail GgufError.InvalidConfig { reason: "floating-point config parameters must be finite and within valid bounds" }
     }
 
     let swa_layer_count: u32 = 0
@@ -713,6 +733,9 @@ pub fn parse_bytes(bytes: [u8]) -> ParsedGguf fails { GgufError } {
     }
     let tensor_count = read_u64(mut r)?
     let kv_count = read_u64(mut r)?
+    if kv_count > r.remaining() / MIN_KV_ENTRY_BYTES {
+        fail GgufError.UnexpectedEof { at: r.pos(), need: std.u64.MAX }
+    }
 
     let kvs: Map<str, KvValue> = Map.new()
     for _ in 0..kv_count {
@@ -727,6 +750,9 @@ pub fn parse_bytes(bytes: [u8]) -> ParsedGguf fails { GgufError } {
     }
     let config = validate_inkling2_config(kvs, bytes)?
 
+    if tensor_count > r.remaining() / MIN_TENSOR_INFO_BYTES {
+        fail GgufError.UnexpectedEof { at: r.pos(), need: std.u64.MAX }
+    }
     let tensors: Vec<TensorInfo> = Vec.with_capacity(tensor_count)
     let tensor_index: Map<str, u64> = Map.new()
     let counts = DtypeCounts { f32: 0, q8_0: 0, bf16: 0, nvfp4: 0 }

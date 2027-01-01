@@ -167,6 +167,9 @@ pub linear struct HipEngine {
     priv decode_graph_taps_logits: u64
     priv decode_graph_taps_nohead: u64
     priv graph_failed: bool
+    priv last_spec_pos0: u32
+    priv last_spec_full_pos0: u32
+    priv last_spec_committed: u32
     priv drafter: Option<redquill_hip_ffi.dspark.DsparkDrafter>
     pub config: redquill_core.gguf.Inkling2Config
     pub weights: redquill_core.model.Inkling2Weights
@@ -504,6 +507,9 @@ pub fn HipEngine.new(
         decode_graph_taps_logits: 0
         decode_graph_taps_nohead: 0
         graph_failed: false
+        last_spec_pos0: 0
+        last_spec_full_pos0: 0
+        last_spec_committed: 0
         drafter: .None
         config: cfg
         weights
@@ -623,6 +629,7 @@ pub fn HipEngine.reset(mut e: HipEngine) needs { redquill_hip_ffi.runtime.HipRtR
     e.full_kv_len = 0
     e.key_pos_host.clear()
     e.has_dropped = false
+    e.last_spec_committed = 0
     for i in 0..e.checkpoints.len() {
         e.free_conv_bufs.push(e.checkpoints[i].conv_buf)
         if e.checkpoints[i].swa_buf != 0 {
@@ -668,6 +675,20 @@ pub fn HipEngine.attach_drafter(
         PREFILL_MAX_BATCH,
         weight_mode,
     )?
+    let _ = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(e.ctx)
+    if e.decode_graph_taps_argmax != 0 {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(e.decode_graph_taps_argmax)
+        e.decode_graph_taps_argmax = 0
+    }
+    if e.decode_graph_taps_logits != 0 {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(e.decode_graph_taps_logits)
+        e.decode_graph_taps_logits = 0
+    }
+    if e.decode_graph_taps_nohead != 0 {
+        let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(e.decode_graph_taps_nohead)
+        e.decode_graph_taps_nohead = 0
+    }
+    e.last_spec_committed = 0
     let prev = std.mem.replace(mut e.drafter, .Some(d))
     match move prev {
         .Some(old) => old.close()
@@ -695,28 +716,42 @@ pub fn HipEngine.kv_drop(
     start_idx: u32,
     end_idx: u32,
 ) -> redquill_core.state.KvDropRange needs { redquill_hip_ffi.runtime.HipRtRaw } fails { HipKvDropError } {
+    let eff_swa_window: u32 = match e.drafter {
+        .Some(d) => if d.config.sliding_window > e.config.sliding_window {
+            d.config.sliding_window
+        } else {
+            e.config.sliding_window
+        }
+        .None => e.config.sliding_window
+    }
     let range = redquill_core.state.KvDropRange.validate(
         start_idx,
         end_idx,
         e.key_pos_host.view_of(),
         e.pos,
-        e.config.sliding_window,
+        eff_swa_window,
     ) catch {
         err => fail HipKvDropError.InvalidRange { err }
     }
     let last_dropped_key_pos = e.key_pos_host[(end_idx - 1).to_u64()]
+    let tail_len = e.full_kv_len - end_idx
 
     if e.drafter is .Some(_) {
         let d_opt = std.mem.replace(mut e.drafter, .None)
         match move d_opt {
             .Some(d) => {
-                let fl_res = try d.flush_pending_ring()
+                let d_res: Result<(), redquill_hip_ffi.runtime.HipError> = try {
+                    d.flush_pending_ring()?
+                    if tail_len > 0 {
+                        d.compact_full_kv_drop(start_idx, end_idx, tail_len)?
+                    }
+                }
                 let prev = std.mem.replace(mut e.drafter, .Some(d))
                 match move prev {
                     .Some(d2) => d2.close()
                     .None => {}
                 }
-                match fl_res {
+                match d_res {
                     .Ok(_) => {}
                     .Err(err) => fail HipKvDropError.Hip { err }
                 }
@@ -725,7 +760,6 @@ pub fn HipEngine.kv_drop(
         }
     }
 
-    let tail_len = e.full_kv_len - end_idx
     if tail_len > 0 && e.full_kv_buf_count > 0 {
         let kv_dim = e.config.head_count_kv * e.config.key_length
         let st = redquill_hip_ffi.runtime.HipRtRaw.launch_compact_full_kv_drop(
@@ -751,6 +785,7 @@ pub fn HipEngine.kv_drop(
     redquill_core.state.compact_u32_vec(mut e.key_pos_host, range)
     e.full_kv_len -= range.dropped()
     e.has_dropped = true
+    e.last_spec_committed = 0
 
     let kept: Vec<PrefixCheckpoint> = Vec.with_capacity(e.checkpoints.len())
     for i in 0..e.checkpoints.len() {
@@ -759,7 +794,7 @@ pub fn HipEngine.kv_drop(
             e.checkpoints[i].pos,
             range,
             last_dropped_key_pos,
-            e.config.sliding_window,
+            eff_swa_window,
         )
         match action {
             .KeepUnchanged => {
@@ -1138,6 +1173,7 @@ pub fn HipEngine.restore_longest_prefix(
     e.pos = best_logical_pos
     e.full_kv_len = best_full_len
     e.key_pos_host = best_key_pos
+    e.last_spec_committed = 0
 
     let kept: Vec<PrefixCheckpoint> = Vec.with_capacity(e.checkpoints.len())
     for i in 0..e.checkpoints.len() {
@@ -1782,7 +1818,8 @@ priv fn enqueue_forward(
     let full_idx = e.full_kv_len
     let tap_ring: u64 = 0
     let tap_slot: u32 = 0
-    let has_d = e.drafter is .Some(_) && pos < e.max_ctx
+    let has_d = e.drafter is .Some(_) && full_idx < e.max_ctx
+    e.last_spec_committed = 0
     if has_d {
         let d_opt = std.mem.replace(mut e.drafter, .None)
         match move d_opt {
@@ -1794,6 +1831,7 @@ priv fn enqueue_forward(
                     tap_ring = d.tap_ring
                     if d.pending_ring_count == 0 {
                         d.pending_ring_pos = pos
+                        d.pending_ring_full_pos = full_idx
                         d.pending_ring_start = 0
                         tap_slot = 0
                     } else {
@@ -1841,9 +1879,19 @@ priv fn enqueue_forward(
     if !e.graph_failed {
         let st_bc = redquill_hip_ffi.runtime.HipRtRaw.graph_begin_capture(e.ctx)
         if st_bc == 0 {
-            enqueue_forward_body(e, head_mode, tap_ring, redquill_hip_ffi.dspark.TAP_RING_CAP)?
+            let cap_res = try enqueue_forward_body(e, head_mode, tap_ring, redquill_hip_ffi.dspark.TAP_RING_CAP)
             let exec: u64 = 0
             let st_ec = redquill_hip_ffi.runtime.HipRtRaw.graph_end_capture(e.ctx, mut exec)
+            match move cap_res {
+                .Err(err) => {
+                    if exec != 0 {
+                        let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(exec)
+                    }
+                    e.graph_failed = true
+                    fail err
+                }
+                .Ok(_) => {}
+            }
             if st_ec == 0 && exec != 0 {
                 if has_d {
                     match head_mode {
@@ -1906,6 +1954,10 @@ pub fn HipEngine.step_logits(
 pub fn HipEngine.sync(e: HipEngine) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     let st = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(e.ctx)
     redquill_hip_ffi.runtime.check_status(st, "stream_sync")?
+}
+
+pub fn HipEngine.sync_quiet(e: HipEngine) needs { redquill_hip_ffi.runtime.HipRtRaw } {
+    let _ = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(e.ctx)
 }
 
 const PREFILL_MAX_BATCH: u32 = 512
@@ -2468,6 +2520,23 @@ priv fn enqueue_cur_batch_impl(
     let eps = cfg.rms_norm_eps
     let pos0 = e.pos
     let full_pos0 = e.full_kv_len
+    e.last_spec_committed = 0
+
+    if capture_taps && e.drafter is .Some(_) {
+        let d_opt = std.mem.replace(mut e.drafter, .None)
+        match move d_opt {
+            .Some(d) => {
+                let fl_res = try d.flush_pending_ring()
+                let prev = std.mem.replace(mut e.drafter, .Some(d))
+                match move prev {
+                    .Some(d2) => d2.close()
+                    .None => {}
+                }
+                fl_res?
+            }
+            .None => {}
+        }
+    }
 
     let st_kp = redquill_hip_ffi.runtime.HipRtRaw.launch_set_key_pos_batch(ctx, s.key_pos, full_pos0, pos0, m_tokens)
     redquill_hip_ffi.runtime.check_status(st_kp, "set_key_pos_batch")?
@@ -2480,7 +2549,7 @@ priv fn enqueue_cur_batch_impl(
     let v_arg_out: u64 = 0
     let v_logits: u64 = 0
     if e.drafter is .Some(d) {
-        if capture_taps && pos0 + m_tokens <= e.max_ctx {
+        if capture_taps && full_pos0 + m_tokens <= e.max_ctx {
             taps_buf = d.taps_buf
         }
         if capture_snaps {
@@ -2611,7 +2680,7 @@ priv fn enqueue_cur_batch_impl(
 
     if auto_inject && taps_buf != 0 {
         if e.drafter is .Some(d) {
-            d.inject_from_taps(taps_buf, PREFILL_MAX_BATCH, 0, 0, pos0, m_tokens)?
+            d.inject_from_taps(taps_buf, PREFILL_MAX_BATCH, 0, 0, pos0, full_pos0, m_tokens)?
         }
     }
 
@@ -2954,6 +3023,26 @@ pub fn HipEngine.prefill_batch_logits(
     out_id
 }
 
+pub fn HipEngine.rewind_last_speculative(
+    mut e: HipEngine,
+    keep_committed: u32,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    if e.last_spec_committed == 0 || keep_committed == 0 || keep_committed >= e.last_spec_committed {
+        return
+    }
+    if e.drafter is .Some(d) {
+        let src_snap = d.conv_snaps + (keep_committed - 1).to_u64() * d.conv_snap_stride_bytes
+        let st_rw = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2d(e.ctx, e.conv_base, src_snap, e.conv_bytes)
+        redquill_hip_ffi.runtime.check_status(st_rw, "spec_stop_conv_rewind")?
+        let st_sy = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(e.ctx)
+        redquill_hip_ffi.runtime.check_status(st_sy, "spec_stop_rewind_sync")?
+    }
+    e.pos = e.last_spec_pos0 + keep_committed
+    e.full_kv_len = e.last_spec_full_pos0 + keep_committed
+    e.key_pos_host.truncate(e.full_kv_len.to_u64())
+    e.last_spec_committed = keep_committed
+}
+
 pub fn HipEngine.step_speculative(
     mut e: HipEngine,
     anchor_id: u32,
@@ -2964,14 +3053,20 @@ pub fn HipEngine.step_speculative(
     mut stats: redquill_core.dspark.SpecStats,
     mut logits_scratch: Vec<f32>,
     stop_before_token: Option<u32>,
+    eos_token_id: Option<u32>,
+    max_emit: u32,
 ) -> Vec<u32> needs { redquill_hip_ffi.runtime.HipRtRaw, std.sys.Clock } fails { redquill_hip_ffi.runtime.HipError } {
     let want_k = ctrl.next_k()
+    if max_emit == 1 {
+        want_k = 0
+    } else if max_emit > 1 && want_k >= max_emit {
+        want_k = max_emit - 1
+    }
     let swa_cap = engine_swa_cap(e)
     let can_draft = e.drafter is .Some(_)
         && want_k > 0
         && e.pos > 0
         && e.full_kv_len > 0
-        && e.pos + want_k + 1 <= e.max_ctx
         && e.full_kv_len + want_k + 1 <= e.max_ctx
         && redquill_core.dspark.swa_rewind_safe(e.pos, 0, want_k, e.config.sliding_window, swa_cap)
 
@@ -3022,11 +3117,11 @@ pub fn HipEngine.step_speculative(
     let proposals: Vec<redquill_core.dspark.DraftProposal> = []
     if greedy {
         if e.drafter is .Some(d) {
-            d.draft_greedy(anchor_id, pos0, k, mut draft_toks)?
+            d.draft_greedy(anchor_id, pos0, full_pos0, k, mut draft_toks)?
         }
     } else {
         if e.drafter is .Some(d) {
-            proposals = d.draft_stochastic(anchor_id, pos0, k, sampler.temperature, mut draft_rng)?
+            proposals = d.draft_stochastic(anchor_id, pos0, full_pos0, k, sampler.temperature, mut draft_rng)?
             for i in 0..proposals.len() {
                 draft_toks.push(proposals[i].token_id)
             }
@@ -3112,6 +3207,16 @@ pub fn HipEngine.step_speculative(
     bump_checkpoints_hwm(mut e.checkpoints, pos0 + b)
 
     let accepted = outcome.accepted
+    let emitted = outcome.emitted
+    if eos_token_id is .Some(eos) {
+        for j in 0..accepted.to_u64() {
+            if emitted[j] == eos {
+                accepted = j.to_u32()
+                emitted.truncate(j + 1)
+                break
+            }
+        }
+    }
     if accepted < k {
         let src_snap = conv_snaps + accepted.to_u64() * conv_snap_stride
         let st_rw = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2d(e.ctx, e.conv_base, src_snap, e.conv_bytes)
@@ -3120,11 +3225,14 @@ pub fn HipEngine.step_speculative(
     e.pos = pos0 + accepted + 1
     e.full_kv_len = full_pos0 + accepted + 1
     e.key_pos_host.truncate(e.full_kv_len.to_u64())
+    e.last_spec_pos0 = pos0
+    e.last_spec_full_pos0 = full_pos0
+    e.last_spec_committed = accepted + 1
     stats.verify_ns += t_vf.elapsed_ns()
 
     let t_inj = std.time.Timer.start()
     if e.drafter is .Some(d) {
-        d.inject_from_taps(taps_buf, PREFILL_MAX_BATCH, 0, 0, pos0, accepted + 1)?
+        d.inject_from_taps(taps_buf, PREFILL_MAX_BATCH, 0, 0, pos0, full_pos0, accepted + 1)?
     }
     let st_sy = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(e.ctx)
     redquill_hip_ffi.runtime.check_status(st_sy, "dspark_inject_sync")?
@@ -3133,7 +3241,7 @@ pub fn HipEngine.step_speculative(
     stats.draft_steps += 1
     stats.draft_total += k.to_u64()
     stats.draft_accepted += accepted.to_u64()
-    stats.tokens_emitted += outcome.emitted.len()
+    stats.tokens_emitted += emitted.len()
     ctrl.record_verify(k, accepted)
-    outcome.emitted
+    emitted
 }
