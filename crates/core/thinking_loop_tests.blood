@@ -1,0 +1,311 @@
+namespace redquill_core.thinking_loop
+
+priv fn feed_text_as_tokens(mut d: ThinkingLoopDetector, text: str, bytes_per_tok: u64) -> bool {
+    let raw = std.bytes.of_str(text)
+    let bs = raw.view_of()
+    let i: u64 = 0
+    while i < bs.len() {
+        let end = if i + bytes_per_tok < bs.len() { i + bytes_per_tok } else { bs.len() }
+        let chunk: Vec<u8> = Vec.with_capacity(end - i)
+        for k in i..end {
+            chunk.push(bs[k])
+        }
+        if d.push_thinking_token(chunk.view_of()) {
+            return true
+        }
+        i = end
+    }
+    d.is_looping()
+}
+
+priv fn make_warmup_preamble(n_tokens: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(n_tokens.to_u64() * 8)
+    for i in 0..n_tokens {
+        out.push_str("step_")
+        out.push_u64(i.to_u64())
+        out.push_str(" analyzes module_")
+        out.push_u64((i % 37).to_u64())
+        out.push_str("/file_")
+        out.push_u64(i.to_u64())
+        out.push_str(".rs line ")
+        out.push_u64((i + 10).to_u64())
+        out.push_str(". ")
+    }
+    out.into_str_lossy()
+}
+
+test "disabled detector and pre-warmup tokens never trigger" {
+    let disabled = ThinkingLoopDetector.new(false)
+    let rep = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..80 {
+        rep.push_str("Wait, let me recheck the same offset calculation again! ")
+    }
+    let rep_str = rep.into_str_lossy()
+    assert !feed_text_as_tokens(mut disabled, rep_str, 4)
+    assert !disabled.is_looping()
+    assert disabled.reason() is .None
+    assert disabled.thinking_tokens == 0
+
+    let early = ThinkingLoopDetector.new(true)
+    for _ in 0..240 {
+        assert !early.push_thinking_token(b"repeat_exact_phrase_block_28_")
+    }
+    assert !early.is_looping()
+    assert early.thinking_tokens == 240
+}
+
+test "exact repeating suffix cycle detects 3x cycle and ignores decorative borders" {
+    let d = ThinkingLoopDetector.new(true)
+    let pre = make_warmup_preamble(120)
+    assert !feed_text_as_tokens(mut d, pre, 4)
+    assert d.thinking_tokens >= WARMUP_TOKENS
+
+    let border = std.bytes.Bytes.with_capacity(320)
+    for _ in 0..240 {
+        border.push_byte('-')
+    }
+    border.push_byte('\n')
+    assert !feed_text_as_tokens(mut d, border.into_str_lossy(), 4)
+    assert !d.is_looping()
+
+    let cycle = std.bytes.Bytes.with_capacity(512)
+    for _ in 0..5 {
+        cycle.push_str("Wait, let me check the ring buffer wrap index carefully. ")
+    }
+    assert feed_text_as_tokens(mut d, cycle.into_str_lossy(), 4)
+    assert d.is_looping()
+    assert d.reason() == .Some(.Cycle)
+}
+
+test "normalized sentence repeat detects 4x punctuation-varied lines and ignores short labels" {
+    let d = ThinkingLoopDetector.new(true)
+    let pre = make_warmup_preamble(120)
+    assert !feed_text_as_tokens(mut d, pre, 4)
+
+    let labels = std.bytes.Bytes.with_capacity(512)
+    for i in 0..10 {
+        labels.push_str("OK.\nNext: inspect handler_")
+        labels.push_u64(i)
+        labels.push_str(" in src/net_")
+        labels.push_u64(i)
+        labels.push_str(".rs line ")
+        labels.push_u64(100 + i)
+        labels.push_str(".\n")
+    }
+    assert !feed_text_as_tokens(mut d, labels.into_str_lossy(), 4)
+    assert !d.is_looping()
+
+    let varied = std.bytes.Bytes.with_capacity(512)
+    varied.push_str("Wait, I need to verify the flush barrier ordering again.\n")
+    varied.push_str("  WAIT - I need to verify the flush barrier ordering again!\n")
+    varied.push_str("Wait: I need to verify the flush barrier ordering again?\n")
+    varied.push_str("Wait... I need to verify the flush barrier ordering again.\n")
+    varied.push_str("Filler padding tokens to cross next check cadence boundary cleanly.")
+    assert feed_text_as_tokens(mut d, varied.into_str_lossy(), 4)
+    assert d.is_looping()
+    assert d.reason() == .Some(.Cycle)
+}
+
+test "word-trigram Jaccard detects paraphrased circular loops across both window scales" {
+    let d_small = ThinkingLoopDetector.new(true)
+    let pre = make_warmup_preamble(120)
+    assert !feed_text_as_tokens(mut d_small, pre, 4)
+
+    let para = std.bytes.Bytes.with_capacity(4096)
+    let variants: [str; 4] = [
+        "Wait, let me check the write ahead log sequence offset against the checkpoint header before flushing dirty pages to disk. ",
+        "Actually wait, let me check the write ahead log sequence offset against the checkpoint header before flushing dirty pages to disk now. ",
+        "Hmm, let me check the write ahead log sequence offset against the checkpoint header before flushing dirty pages to disk again. ",
+        "Hold on, let me check the write ahead log sequence offset against the checkpoint header before flushing dirty pages to disk once more. ",
+    ]
+    for i in 0..24 {
+        para.push_str(variants[i % 4])
+    }
+    assert feed_text_as_tokens(mut d_small, para.into_str_lossy(), 4)
+    assert d_small.is_looping()
+    assert d_small.reason() == .Some(.Trigram)
+
+    let d_big = ThinkingLoopDetector.new(true)
+    assert !feed_text_as_tokens(mut d_big, pre, 4)
+    let big_block = std.bytes.Bytes.with_capacity(4096)
+    let sents: [str; 10] = [
+        "First we inspect the ring queue producer cursor when the worker wakes up from idle sleep. ",
+        "Second we compare the published watermark against the durable manifest persisted on disk. ",
+        "Third we check whether any pending frame spans across two contiguous segment boundaries cleanly. ",
+        "Fourth we verify that the reader lock never blocks the background compaction sweep thread. ",
+        "Fifth we confirm the checksum table aligns with the little endian header magic bytes. ",
+        "Sixth we examine how the retry backoff timer resets after a transient socket disconnect. ",
+        "Seventh we trace the memory reclamation queue when stale snapshots finish draining completely. ",
+        "Eighth we check whether duplicate acknowledgements trigger an unnecessary state rollback path. ",
+        "Ninth we review the priority scheduler weights assigned to interactive foreground queries. ",
+        "Tenth we double check the shutdown hook order so buffered metrics flush before process exit. ",
+    ]
+    for pass in 0..4 {
+        for j in 0..10 {
+            let idx = (j + pass) % 10
+            big_block.push_str(sents[idx])
+        }
+    }
+    assert feed_text_as_tokens(mut d_big, big_block.into_str_lossy(), 4)
+    assert d_big.is_looping()
+    assert d_big.reason() == .Some(.Trigram)
+}
+
+test "lexicon stall detects high-density hesitation with zero new code anchors after 1200 tokens" {
+    let d = ThinkingLoopDetector.new(true)
+    let pre = make_warmup_preamble(160)
+    assert !feed_text_as_tokens(mut d, pre, 4)
+
+    let stall = std.bytes.Bytes.with_capacity(8192)
+    let templates: [str; 12] = [
+        "Wait, maybe that earlier assumption about the general behavior was off by something subtle here. ",
+        "Actually, let me think through whether the broader idea still holds when we look from another angle. ",
+        "Let me double check if the old approach really makes sense under every weird hypothetical scenario. ",
+        "Hmm, perhaps the alternative perspective deserves another look before making any final choice today. ",
+        "Hold on, could there be a simpler explanation that explains why the previous thought felt uncertain. ",
+        "On second thought, reconsidering the whole picture might reveal something I overlooked moments ago. ",
+        "Wait, I am not completely sure whether the intuitive answer matches what we expect overall. ",
+        "Actually, maybe stepping back and thinking slowly will clarify the confusion around this puzzle. ",
+        "Let me double-check the high level reasoning so nothing slips past without careful reflection. ",
+        "Hmmm, something still feels slightly uneasy about concluding without pausing to rethink it. ",
+        "Hold on, let us pause and reflect on whether the earlier guess had any hidden flaw at all. ",
+        "On second thought, perhaps going over the broad logic once more is safer than rushing ahead. ",
+    ]
+    for rep in 0..6 {
+        for j in 0..12 {
+            stall.push_str(templates[j])
+            stall.push_str("Round ")
+            stall.push_u64(rep * 12 + j)
+            stall.push_str(" still feels unclear. ")
+        }
+    }
+    assert feed_text_as_tokens(mut d, stall.into_str_lossy(), 4)
+    assert d.is_looping()
+    assert d.reason() == .Some(.Stall)
+}
+
+test "lexicon stall does not trigger when new code anchors keep arriving or on substrings like await" {
+    let d = ThinkingLoopDetector.new(true)
+    let text = std.bytes.Bytes.with_capacity(12000)
+    for i in 0..80 {
+        text.push_str("Wait, actually let me double check function handle_stage_")
+        text.push_u64(i)
+        text.push_str(" in crates/engine/stage_")
+        text.push_u64(i)
+        text.push_str(".blood at line ")
+        text.push_u64(200 + i * 7)
+        text.push_str(" while awaiting IO completion and factually verifying syncBarrier")
+        text.push_u64(i)
+        text.push_str(".\n")
+    }
+    assert !feed_text_as_tokens(mut d, text.into_str_lossy(), 4)
+    assert d.thinking_tokens >= STALL_MIN_TOKENS
+    assert !d.is_looping()
+}
+
+test "long 20000+ char technical architecture reasoning produces zero false positives" {
+    let d = ThinkingLoopDetector.new(true)
+    let doc = std.bytes.Bytes.with_capacity(28000)
+
+    let subsystems: [str; 12] = [
+        "wal_segment_writer",
+        "group_commit_coordinator",
+        "crc32c_frame_validator",
+        "lsn_recovery_scanner",
+        "checkpoint_manifest_store",
+        "lockfree_ring_queue",
+        "bundler_module_graph",
+        "esm_cjs_interop_linker",
+        "ast_treeshake_analyzer",
+        "chunk_split_scheduler",
+        "sourcemap_vlq_encoder",
+        "incremental_hashing_cache",
+    ]
+    let files: [str; 12] = [
+        "src/storage/wal_writer.rs",
+        "src/storage/group_commit.rs",
+        "src/storage/checksum.rs",
+        "src/storage/recovery.rs",
+        "src/storage/checkpoint.rs",
+        "src/runtime/ring_buffer.rs",
+        "packages/bundler/graph.ts",
+        "packages/bundler/interop.ts",
+        "packages/bundler/treeshake.ts",
+        "packages/bundler/chunker.ts",
+        "packages/bundler/sourcemap.ts",
+        "packages/bundler/cache.ts",
+    ]
+    let notes: [str; 12] = [
+        "ensures atomic append ordering across concurrent producer threads using monotonic sequence numbers",
+        "batches fsync syscalls by coalescing pending writers onto a single leader while followers wait on a condvar",
+        "validates record headers and payloads before exposing bytes to replay consumers after an unclean shutdown",
+        "truncates torn tail frames cleanly whenever checksum verification fails on the final active segment",
+        "persists durable watermark metadata via temp file write followed by directory fsync and atomic rename",
+        "avoids false sharing by aligning head and tail cursors onto distinct 64-byte cache lines",
+        "topologically orders static imports while breaking cycles deterministically by entry discovery index",
+        "synthesizes lazy __commonJS wrappers only when an ESM consumer references a dynamic require target",
+        "propagates side-effect annotations across barrel re-exports to prune dead helper declarations safely",
+        "assigns shared dependencies to common chunks when referenced by two or more dynamic import boundaries",
+        "emits base64 VLQ segment deltas incrementally without materializing intermediate string arrays",
+        "keys content digests on normalized source bytes plus compiler flags so unchanged modules skip parsing",
+    ]
+
+    for phase in 0..12 {
+        let sub = subsystems[phase]
+        let file = files[phase]
+        let note = notes[phase]
+        doc.push_str("## Phase ")
+        doc.push_u64(phase + 1)
+        doc.push_str(": Designing ")
+        doc.push_str(sub)
+        doc.push_str(" (")
+        doc.push_str(file)
+        doc.push_str(")\n")
+        doc.push_str("+--------------------------------------------------------------------------+\n")
+        doc.push_str("Overview: The component ")
+        doc.push_str(sub)
+        doc.push_str(" ")
+        doc.push_str(note)
+        doc.push_str(".\n")
+        for sub_case in 0..8 {
+            let line_no = 40 + phase * 53 + sub_case * 19
+            doc.push_str("Case ")
+            doc.push_u64(phase * 8 + sub_case + 1)
+            doc.push_str(" at ")
+            doc.push_str(file)
+            doc.push_str(":")
+            doc.push_u64(line_no)
+            doc.push_str(": inspecting symbol ")
+            doc.push_str(sub)
+            doc.push_str("_case_")
+            doc.push_u64(sub_case)
+            doc.push_str(" and helper runStage")
+            doc.push_u64(phase * 10 + sub_case)
+            doc.push_str(". ")
+            if sub_case == 2 {
+                doc.push_str("Wait, check boundary when buffer capacity reaches ")
+                doc.push_u64(4096 * (phase + 1) + sub_case * 128)
+                doc.push_str(" bytes before flushing. ")
+            } else if sub_case == 4 {
+                doc.push_str("Actually, verifying error path err_code_")
+                doc.push_u64(phase * 100 + sub_case)
+                doc.push_str(" guarantees callers observe clean rollback state. ")
+            } else {
+                doc.push_str("OK. Verified invariant inv_")
+                doc.push_u64(phase * 17 + sub_case)
+                doc.push_str(" holds under concurrent stress with budget ")
+                doc.push_u64(line_no * 3)
+                doc.push_str(". ")
+            }
+            doc.push_byte('\n')
+        }
+        doc.push_byte('\n')
+    }
+
+    let full_text = doc.into_str_lossy()
+    assert full_text.len() >= 20000
+    assert !feed_text_as_tokens(mut d, full_text, 4)
+    assert d.thinking_tokens >= 5000
+    assert !d.is_looping()
+    assert d.reason() is .None
+}

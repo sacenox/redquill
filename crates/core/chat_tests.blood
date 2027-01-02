@@ -627,6 +627,44 @@ test "SoftThinkingController and apply_soft_thinking_mask enforce TMLv0 soft clo
     assert !budget.allow_speculative(false, 64, 4)
 }
 
+test "SoftThinkingController trigger_soft_close enforces TMLv0 soft close with max_thinking_tokens 0" {
+    let uncapped_no_tools = SoftThinkingController.new(0, false)
+    assert uncapped_no_tools.next_mask(true, 500) == .None
+    assert uncapped_no_tools.allow_speculative(true, 500, 6)
+
+    uncapped_no_tools.trigger_soft_close()
+    assert !uncapped_no_tools.allow_speculative(true, 500, 6)
+    let m1 = uncapped_no_tools.next_mask(true, 500)
+    assert m1 == .AllowOnly { token_id: ID_END_MESSAGE }
+    uncapped_no_tools.on_masked_token(m1, ID_END_MESSAGE)
+    assert uncapped_no_tools.thinking_capped
+    assert !uncapped_no_tools.allow_speculative(false, 500, 6)
+
+    let m2 = uncapped_no_tools.next_mask(false, 500)
+    assert m2 == .AllowOnly { token_id: ID_MESSAGE_MODEL }
+    uncapped_no_tools.on_masked_token(m2, ID_MESSAGE_MODEL)
+
+    let m3 = uncapped_no_tools.next_mask(false, 500)
+    assert m3 == .AllowOnly { token_id: ID_CONTENT_TEXT }
+    uncapped_no_tools.on_masked_token(m3, ID_CONTENT_TEXT)
+    assert uncapped_no_tools.next_mask(false, 500) == .None
+    assert uncapped_no_tools.allow_speculative(false, 500, 6)
+
+    let uncapped_with_tools = SoftThinkingController.new(0, true)
+    uncapped_with_tools.trigger_soft_close()
+    let tm1 = uncapped_with_tools.next_mask(true, 300)
+    assert tm1 == .AllowOnly { token_id: ID_END_MESSAGE }
+    uncapped_with_tools.on_masked_token(tm1, ID_END_MESSAGE)
+    let tm2 = uncapped_with_tools.next_mask(false, 300)
+    assert tm2 == .AllowOnly { token_id: ID_MESSAGE_MODEL }
+    uncapped_with_tools.on_masked_token(tm2, ID_MESSAGE_MODEL)
+    let tm3 = uncapped_with_tools.next_mask(false, 300)
+    assert tm3 == .ForbidThinkingAfterModel
+    uncapped_with_tools.on_masked_token(tm3, ID_CONTENT_INVOKE_TOOL_JSON)
+    assert uncapped_with_tools.next_mask(false, 300) == .None
+    assert uncapped_with_tools.allow_speculative(false, 300, 6)
+}
+
 test "tool JSON rejects trailing garbage/non-object args and invalid UTF-8 does not stall streaming" {
     assert (try canonicalize_tool_args("bash", "{\"cmd\":\"ls\"} trailing")).is_err()
     assert parse_tool_payload("bash", std.bytes.of_str("{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}} trailing").view_of(), 0).is_none()

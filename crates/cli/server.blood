@@ -1775,6 +1775,8 @@ priv struct ThinkingTimings {
     enabled: bool
     tokens: u32
     capped: bool
+    loop_closed: bool
+    loop_reason: Option<redquill_core.thinking_loop.ThinkingLoopReason>
 }
 
 priv fn no_thinking_timings() -> ThinkingTimings {
@@ -1782,6 +1784,8 @@ priv fn no_thinking_timings() -> ThinkingTimings {
         enabled: false
         tokens: 0
         capped: false
+        loop_closed: false
+        loop_reason: .None
     }
 }
 
@@ -1850,11 +1854,20 @@ priv fn push_usage_and_timings(
         out.push_str(",\"grammar_mask_us_per_tok\":")
         push_f64_2(mut out, grammar_mask_us_per_tok)
     }
-    if thinking.enabled || thinking.tokens > 0 || thinking.capped {
+    if thinking.enabled || thinking.tokens > 0 || thinking.capped || thinking.loop_closed {
         out.push_str(",\"thinking_tokens\":")
         out.push_u64(thinking.tokens.to_u64())
         out.push_str(",\"thinking_capped\":")
         out.push_str(if thinking.capped { "true" } else { "false" })
+        out.push_str(",\"thinking_loop_closed\":")
+        out.push_str(if thinking.loop_closed { "true" } else { "false" })
+        match thinking.loop_reason {
+            .Some(reason) => {
+                out.push_str(",\"thinking_loop_reason\":")
+                std.json.push_str(mut out, reason.as_str())
+            }
+            .None => {}
+        }
     }
     out.push_byte('}')
 }
@@ -2415,6 +2428,7 @@ priv struct ChatRequest {
     reasoning_effort: Option<redquill_core.chat.ReasoningEffort>
     max_tokens: u32
     max_thinking_tokens: u32
+    thinking_loop_detect: bool
     sampler: redquill_core.sampler.SamplerConfig
     stops: Vec<str>
     stream: bool
@@ -2454,6 +2468,7 @@ priv fn parse_chat_request(
         .None => max_tok ?? DEFAULT_CHAT_MAX_TOKENS
     }
     let max_thinking_tokens = cursor_opt_u32(root, "max_thinking_tokens")? ?? 0
+    let thinking_loop_detect = cursor_opt_bool(root, "thinking_loop_detect", true)?
     let sampler = parse_sampler_config(root, fallback_seed)?
     let stops = parse_stop_field(root)?
     let stream = cursor_opt_bool(root, "stream", false)?
@@ -2468,6 +2483,7 @@ priv fn parse_chat_request(
         reasoning_effort: prompt.reasoning_effort
         max_tokens
         max_thinking_tokens
+        thinking_loop_detect
         sampler
         stops
         stream
@@ -2851,6 +2867,7 @@ priv struct LastRequestStats {
     draft_attempted: u64
     accept_rate: f64
     thinking_capped: bool
+    thinking_loop_closed: bool
     vision_images_encoded: u64
     duration_ms: u64
 }
@@ -2877,6 +2894,7 @@ priv struct ServeStats {
     kv_drops_count: u64
     kv_tokens_dropped: u64
     thinking_capped_count: u64
+    thinking_loop_closes: u64
     vision_images_encoded: u64
     errors_count: u64
     last_request: Option<LastRequestStats>
@@ -2905,6 +2923,7 @@ priv fn new_serve_stats(started_at: u64, kv_type: str) -> ServeStats {
         kv_drops_count: 0
         kv_tokens_dropped: 0
         thinking_capped_count: 0
+        thinking_loop_closes: 0
         vision_images_encoded: 0
         errors_count: 0
         last_request: .None
@@ -2934,6 +2953,7 @@ priv fn stats_record_inference(
     draft_accepted: u64,
     draft_attempted: u64,
     thinking_capped: bool,
+    thinking_loop_closed: bool,
     vision_images_encoded: u64,
     duration_ms: u64,
 ) -> str {
@@ -2983,6 +3003,9 @@ priv fn stats_record_inference(
     if thinking_capped {
         s.thinking_capped_count += 1
     }
+    if thinking_loop_closed {
+        s.thinking_loop_closes += 1
+    }
     s.vision_images_encoded += vision_images_encoded
     s.last_request = .Some(LastRequestStats {
         id: req_id.clone()
@@ -2998,11 +3021,12 @@ priv fn stats_record_inference(
         draft_attempted
         accept_rate: acc_rate
         thinking_capped
+        thinking_loop_closed
         vision_images_encoded
         duration_ms
     })
 
-    let line = std.bytes.Bytes.with_capacity(160)
+    let line = std.bytes.Bytes.with_capacity(176)
     line.push_str("req=$req_id status=$status prompt=$prompt_tokens cached=$cached_tokens eval=$eval_tokens pp_tps=")
     push_f64_1(mut line, pp_tps)
     line.push_str(" comp=$completion_tokens tg_tps=")
@@ -3011,6 +3035,8 @@ priv fn stats_record_inference(
     push_f64_1(mut line, acc_rate)
     line.push_str("% soft_close=")
     line.push_str(if thinking_capped { "1" } else { "0" })
+    line.push_str(" loop_close=")
+    line.push_str(if thinking_loop_closed { "1" } else { "0" })
     line.push_str(" ms=$duration_ms")
     line.into_str_lossy()
 }
@@ -3088,6 +3114,8 @@ priv fn format_stats_json(s: ServeStats, now_s: u64) -> std.bytes.Bytes {
     out.push_u64(s.kv_tokens_dropped)
     out.push_str(",\"thinking_capped_count\":")
     out.push_u64(s.thinking_capped_count)
+    out.push_str(",\"thinking_loop_closes\":")
+    out.push_u64(s.thinking_loop_closes)
     out.push_str(",\"vision_images_encoded\":")
     out.push_u64(s.vision_images_encoded)
     out.push_str(",\"errors_count\":")
@@ -3122,6 +3150,8 @@ priv fn format_stats_json(s: ServeStats, now_s: u64) -> std.bytes.Bytes {
             push_f64_2(mut out, lr.accept_rate)
             out.push_str(",\"thinking_capped\":")
             out.push_str(if lr.thinking_capped { "true" } else { "false" })
+            out.push_str(",\"thinking_loop_closed\":")
+            out.push_str(if lr.thinking_loop_closed { "true" } else { "false" })
             out.push_str(",\"vision_images_encoded\":")
             out.push_u64(lr.vision_images_encoded)
             out.push_str(",\"duration_ms\":")
@@ -3160,7 +3190,7 @@ priv fn handle_chat_completions(
     let req = parse_chat_request(body, default_model, fallback_seed) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3169,7 +3199,7 @@ priv fn handle_chat_completions(
     validate_vision_enabled(req.image_urls.view_of(), rt.has_vision()) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3183,7 +3213,7 @@ priv fn handle_chat_completions(
     ) catch {
         err => {
             send_error(fd, 400, "invalid_request_error", err.describe(), cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3197,7 +3227,7 @@ priv fn handle_chat_completions(
     ) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3207,13 +3237,13 @@ priv fn handle_chat_completions(
     let max_ctx = rt.max_ctx().to_u64()
     if n_prompt == 0 {
         send_error(fd, 400, "invalid_request_error", "rendered prompt encoded to 0 tokens", cors)
-        let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+        let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
         log_request_line(log)
         return
     }
     if n_prompt >= max_ctx {
         send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx", cors)
-        let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, n_prompt, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+        let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 400, n_prompt, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
         log_request_line(log)
         return
     }
@@ -3232,13 +3262,13 @@ priv fn handle_chat_completions(
     ) catch {
         InferError.Engine { detail } => {
             send_error(fd, 500, "server_error", "prefill failed: $detail", cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
         InferError.Tokenizer { detail } => {
             send_error(fd, 500, "server_error", "tokenizer failed: $detail", cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3250,12 +3280,12 @@ priv fn handle_chat_completions(
 
     if req.stream {
         if !send_sse_headers(fd, cors) {
-            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, images_encoded, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, false, images_encoded, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
         if !send_chat_role_chunk(fd, req_id, created, req.model) {
-            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, images_encoded, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, false, images_encoded, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3266,6 +3296,14 @@ priv fn handle_chat_completions(
         req.max_thinking_tokens,
         !req.tools.is_empty(),
     )
+    let chat_thinking_enabled = match req.reasoning_effort {
+        .Some(e) => e.as_f64() > 0.0
+        .None => true
+    }
+    let loop_detector = redquill_core.thinking_loop.ThinkingLoopDetector.new(
+        req.thinking_loop_detect && chat_thinking_enabled,
+    )
+    let loop_triggered_close = false
     let tok_buf = std.bytes.Bytes.with_capacity(32)
     let step_deltas: Vec<redquill_core.chat.OutputDelta> = []
     let acc_reasoning = std.bytes.Bytes.new()
@@ -3296,7 +3334,7 @@ priv fn handle_chat_completions(
                 } else {
                     send_sse_error(fd, "server_error", "tool grammar init failed: $msg")
                 }
-                let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, images_encoded, req_timer.elapsed_ms())
+                let log = stats_record_inference(mut stats, req_id, "/v1/chat/completions", true, 500, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, false, images_encoded, req_timer.elapsed_ms())
                 log_request_line(log)
                 return
             }
@@ -3342,7 +3380,14 @@ priv fn handle_chat_completions(
             }
             completion_tokens += 1
             step_deltas.clear()
+            let prev_think0 = parser.thinking_token_count()
             let stop0 = parser.push_token(cur_tok, tok_buf.view_of(), is_special0, mut step_deltas)
+            if parser.thinking_token_count() > prev_think0 {
+                if loop_detector.push_thinking_token(tok_buf.view_of()) && !soft_thinking.thinking_capped {
+                    loop_triggered_close = true
+                    soft_thinking.trigger_soft_close()
+                }
+            }
             if req.stream {
                 for di in 0..step_deltas.len() {
                     if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
@@ -3474,7 +3519,19 @@ priv fn handle_chat_completions(
                 }
                 completion_tokens += 1
                 step_deltas.clear()
+                let prev_think = parser.thinking_token_count()
                 let should_stop = parser.push_token(tid, tok_buf.view_of(), is_special, mut step_deltas)
+                let loop_just_fired = false
+                if parser.thinking_token_count() > prev_think {
+                    if loop_detector.push_thinking_token(tok_buf.view_of())
+                        && !soft_thinking.thinking_capped
+                        && !loop_triggered_close
+                    {
+                        loop_triggered_close = true
+                        loop_just_fired = true
+                        soft_thinking.trigger_soft_close()
+                    }
+                }
                 if req.stream {
                     for di in 0..step_deltas.len() {
                         if !send_chat_chunk_delta(fd, req_id, created, req.model, step_deltas[di]) {
@@ -3500,6 +3557,9 @@ priv fn handle_chat_completions(
                     stopped = true
                     break
                 }
+                if loop_just_fired && parser.in_thinking() {
+                    break
+                }
             }
             if consumed > 0 {
                 if used_spec && consumed < emitted.len().to_u32() {
@@ -3515,11 +3575,12 @@ priv fn handle_chat_completions(
     }
 
     let decode_ns = decode_timer.elapsed_ns()
+    let loop_closed = loop_triggered_close && soft_thinking.thinking_capped
     if stream_errored {
         let log = stats_record_inference(mut stats, 
             req_id, "/v1/chat/completions", true, 500,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-            spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, images_encoded, req_timer.elapsed_ms(),
+            spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, loop_closed, images_encoded, req_timer.elapsed_ms(),
         )
         log_request_line(log)
         return
@@ -3536,10 +3597,17 @@ priv fn handle_chat_completions(
 
     step_deltas.clear()
     parser.finish(mut step_deltas)
+    let loop_reason: Option<redquill_core.thinking_loop.ThinkingLoopReason> = if loop_closed {
+        loop_detector.reason()
+    } else {
+        .None
+    }
     let thinking_timings = ThinkingTimings {
         enabled: req.max_thinking_tokens > 0
         tokens: parser.thinking_token_count()
         capped: soft_thinking.thinking_capped
+        loop_closed
+        loop_reason
     }
 
     if decode_forwards > 0 {
@@ -3569,7 +3637,7 @@ priv fn handle_chat_completions(
         let log = stats_record_inference(mut stats, 
             req_id, "/v1/chat/completions", true, 200,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-            spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, images_encoded, req_timer.elapsed_ms(),
+            spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, loop_closed, images_encoded, req_timer.elapsed_ms(),
         )
         log_request_line(log)
         return
@@ -3630,7 +3698,7 @@ priv fn handle_chat_completions(
     let log = stats_record_inference(mut stats, 
         req_id, "/v1/chat/completions", true, 200,
         n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-        spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, images_encoded, req_timer.elapsed_ms(),
+        spec_stats.draft_accepted, spec_stats.draft_total, soft_thinking.thinking_capped, loop_closed, images_encoded, req_timer.elapsed_ms(),
     )
     log_request_line(log)
 }
@@ -3693,7 +3761,7 @@ priv fn handle_completions(
     let req = parse_completion_request(body, default_model, fallback_seed) catch {
         ReqParseError.Bad { message } => {
             send_error(fd, 400, "invalid_request_error", message, cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3704,13 +3772,13 @@ priv fn handle_completions(
     let max_ctx = rt.max_ctx().to_u64()
     if n_prompt == 0 {
         send_error(fd, 400, "invalid_request_error", "prompt encoded to 0 tokens", cors)
-        let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+        let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, 0, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
         log_request_line(log)
         return
     }
     if n_prompt >= max_ctx {
         send_error(fd, 400, "invalid_request_error", "prompt length $n_prompt reaches or exceeds server max_ctx $max_ctx", cors)
-        let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, n_prompt, 0, 0, 0, 0, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+        let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 400, n_prompt, 0, 0, 0, 0, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
         log_request_line(log)
         return
     }
@@ -3725,13 +3793,13 @@ priv fn handle_completions(
     let prefill_out = rt.prefill_with_cache(prompt_ids.view_of(), req.sampler, mut rng) catch {
         InferError.Engine { detail } => {
             send_error(fd, 500, "server_error", "prefill failed: $detail", cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
         InferError.Tokenizer { detail } => {
             send_error(fd, 500, "server_error", "tokenizer failed: $detail", cors)
-            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 500, n_prompt, 0, 0, 0, prefill_timer.elapsed_ns(), 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3742,7 +3810,7 @@ priv fn handle_completions(
 
     if req.stream {
         if !send_sse_headers(fd, cors) {
-            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, 0, req_timer.elapsed_ms())
+            let log = stats_record_inference(mut stats, req_id, "/v1/completions", false, 200, n_prompt, cached_tokens, 0, 0, prefill_ns, 0, 0, 0, false, false, 0, req_timer.elapsed_ms())
             log_request_line(log)
             return
         }
@@ -3976,7 +4044,7 @@ priv fn handle_completions(
         let log = stats_record_inference(mut stats, 
             req_id, "/v1/completions", false, 500,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-            spec_stats.draft_accepted, spec_stats.draft_total, false, 0, req_timer.elapsed_ms(),
+            spec_stats.draft_accepted, spec_stats.draft_total, false, false, 0, req_timer.elapsed_ms(),
         )
         log_request_line(log)
         return
@@ -4013,7 +4081,7 @@ priv fn handle_completions(
         let log = stats_record_inference(mut stats, 
             req_id, "/v1/completions", false, 200,
             n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-            spec_stats.draft_accepted, spec_stats.draft_total, false, 0, req_timer.elapsed_ms(),
+            spec_stats.draft_accepted, spec_stats.draft_total, false, false, 0, req_timer.elapsed_ms(),
         )
         log_request_line(log)
         return
@@ -4046,7 +4114,7 @@ priv fn handle_completions(
     let log = stats_record_inference(mut stats, 
         req_id, "/v1/completions", false, 200,
         n_prompt, cached_tokens, completion_tokens, decode_forwards, prefill_ns, decode_ns,
-        spec_stats.draft_accepted, spec_stats.draft_total, false, 0, req_timer.elapsed_ms(),
+        spec_stats.draft_accepted, spec_stats.draft_total, false, false, 0, req_timer.elapsed_ms(),
     )
     log_request_line(log)
 }

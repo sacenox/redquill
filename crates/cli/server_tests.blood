@@ -16,17 +16,30 @@ test "parse_chat_request supports reasoning alias and native tool errors" {
     assert (try parse_chat_request(std.bytes.of_str(bad_part).view_of(), "inkling2", 42)).is_err()
 }
 
-test "parse_chat_request parses tool_grammar opt-out flag" {
-    let raw_off = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_grammar\":false}"
+test "parse_chat_request parses tool_grammar and thinking_loop_detect flags" {
+    let raw_off = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_grammar\":false,\"thinking_loop_detect\":false}"
     let req_off = parse_chat_request(std.bytes.of_str(raw_off).view_of(), "inkling2", 7)?
     assert !req_off.tool_grammar
+    assert !req_off.thinking_loop_detect
 
-    let raw_on = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_grammar\":true}"
+    let raw_on = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_grammar\":true,\"thinking_loop_detect\":true}"
     let req_on = parse_chat_request(std.bytes.of_str(raw_on).view_of(), "inkling2", 7)?
     assert req_on.tool_grammar
+    assert req_on.thinking_loop_detect
+
+    let raw_default = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let req_default = parse_chat_request(std.bytes.of_str(raw_default).view_of(), "inkling2", 7)?
+    assert req_default.thinking_loop_detect
+
+    let raw_null = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_loop_detect\":null}"
+    let req_null = parse_chat_request(std.bytes.of_str(raw_null).view_of(), "inkling2", 7)?
+    assert req_null.thinking_loop_detect
 
     let raw_bad = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_grammar\":\"yes\"}"
     assert (try parse_chat_request(std.bytes.of_str(raw_bad).view_of(), "inkling2", 7)).is_err()
+
+    let raw_bad_loop = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking_loop_detect\":\"yes\"}"
+    assert (try parse_chat_request(std.bytes.of_str(raw_bad_loop).view_of(), "inkling2", 7)).is_err()
 }
 
 priv fn build_server_test_tokenizer() -> redquill_core.tokenizer.Tokenizer fails { redquill_core.tokenizer.TokenizerError } {
@@ -370,7 +383,7 @@ test "parse_chat_request validates max_thinking_tokens" {
     assert (try parse_chat_request(std.bytes.of_str(bad_overflow).view_of(), "inkling2", 1)).is_err()
 }
 
-test "push_usage_and_timings records thinking_tokens and thinking_capped when enabled" {
+test "push_usage_and_timings records thinking_tokens, thinking_capped, and thinking_loop fields" {
     let spec = redquill_core.dspark.SpecStats.zero()
 
     let out_none = std.bytes.Bytes.new()
@@ -378,18 +391,36 @@ test "push_usage_and_timings records thinking_tokens and thinking_capped when en
     let s_none = out_none.into_str_lossy()
     assert !s_none.contains("thinking_tokens")
     assert !s_none.contains("thinking_capped")
+    assert !s_none.contains("thinking_loop_closed")
 
     let out_capped = std.bytes.Bytes.new()
-    let capped = ThinkingTimings { enabled: true, tokens: 64, capped: true }
+    let capped = ThinkingTimings { enabled: true, tokens: 64, capped: true, loop_closed: false, loop_reason: .None }
     push_usage_and_timings(mut out_capped, 10, 0, 80, 79, 1_000_000, 2_000_000, false, spec, 0, 0.0, capped)
     let s_capped = out_capped.into_str_lossy()
-    assert s_capped.contains("\"thinking_tokens\":64,\"thinking_capped\":true")
+    assert s_capped.contains("\"thinking_tokens\":64,\"thinking_capped\":true,\"thinking_loop_closed\":false")
+    assert !s_capped.contains("thinking_loop_reason")
 
     let out_uncapped = std.bytes.Bytes.new()
-    let uncapped = ThinkingTimings { enabled: true, tokens: 12, capped: false }
+    let uncapped = ThinkingTimings { enabled: false, tokens: 12, capped: false, loop_closed: false, loop_reason: .None }
     push_usage_and_timings(mut out_uncapped, 10, 0, 20, 19, 1_000_000, 2_000_000, false, spec, 0, 0.0, uncapped)
     let s_uncapped = out_uncapped.into_str_lossy()
-    assert s_uncapped.contains("\"thinking_tokens\":12,\"thinking_capped\":false")
+    assert s_uncapped.contains("\"thinking_tokens\":12,\"thinking_capped\":false,\"thinking_loop_closed\":false")
+
+    let out_cycle = std.bytes.Bytes.new()
+    let loop_cycle = ThinkingTimings { enabled: false, tokens: 320, capped: true, loop_closed: true, loop_reason: .Some(.Cycle) }
+    push_usage_and_timings(mut out_cycle, 10, 0, 350, 349, 1_000_000, 2_000_000, false, spec, 0, 0.0, loop_cycle)
+    let s_cycle = out_cycle.into_str_lossy()
+    assert s_cycle.contains("\"thinking_tokens\":320,\"thinking_capped\":true,\"thinking_loop_closed\":true,\"thinking_loop_reason\":\"cycle\"")
+
+    let out_tri = std.bytes.Bytes.new()
+    let loop_tri = ThinkingTimings { enabled: false, tokens: 400, capped: true, loop_closed: true, loop_reason: .Some(.Trigram) }
+    push_usage_and_timings(mut out_tri, 10, 0, 420, 419, 1_000_000, 2_000_000, false, spec, 0, 0.0, loop_tri)
+    assert out_tri.into_str_lossy().contains("\"thinking_loop_reason\":\"trigram\"")
+
+    let out_stall = std.bytes.Bytes.new()
+    let loop_stall = ThinkingTimings { enabled: false, tokens: 1300, capped: true, loop_closed: true, loop_reason: .Some(.Stall) }
+    push_usage_and_timings(mut out_stall, 10, 0, 1340, 1339, 1_000_000, 2_000_000, false, spec, 0, 0.0, loop_stall)
+    assert out_stall.into_str_lossy().contains("\"thinking_loop_reason\":\"stall\"")
 }
 
 test "chunked decoding rejects u64::MAX overflow, bad CRLF, and incomplete trailers" {
@@ -456,6 +487,7 @@ test "ServeStats tracks rolling telemetry, formats /v1/stats JSON, and emits 1-l
     assert init_json.contains("\"kv_type\":\"q8_0\"")
     assert init_json.contains("\"uptime_seconds\":10")
     assert init_json.contains("\"total_requests\":0")
+    assert init_json.contains("\"thinking_loop_closes\":0")
     assert init_json.contains("\"last_request\":null")
 
     let line1 = stats_record_inference(
@@ -463,21 +495,22 @@ test "ServeStats tracks rolling telemetry, formats /v1/stats JSON, and emits 1-l
         "chatcmpl-1", "/v1/chat/completions", true, 200,
         4096, 3920, 210, 200,
         287_394_000, 9_174_311_926,
-        95, 148, false, 1, 9840,
+        95, 148, false, false, 1, 9840,
     )
     assert line1.contains("req=chatcmpl-1 status=200 prompt=4096 cached=3920 eval=176")
     assert line1.contains("comp=210")
     assert line1.contains("acc=64.2%")
-    assert line1.contains("soft_close=0 ms=9840")
+    assert line1.contains("soft_close=0 loop_close=0 ms=9840")
 
     let line2 = stats_record_kv_drop(mut stats, 200, 256, 1200, 1456, 1.25)
     assert line2 == "req=kv_drop status=200 dropped=256 full_kv_len=1200 logical_pos=1456 ms=1.25"
 
-    let _ = stats_record_inference(
+    let line3 = stats_record_inference(
         mut stats,
         "chatcmpl-2", "/v1/chat/completions", true, 500,
-        100, 0, 0, 0, 0, 0, 0, 0, true, 0, 5,
+        100, 0, 0, 0, 0, 0, 0, 0, true, true, 0, 5,
     )
+    assert line3.contains("soft_close=1 loop_close=1 ms=5")
     let j = format_stats_json(stats, 1060).into_str_lossy()
     assert j.contains("\"uptime_seconds\":60")
     assert j.contains("\"total_requests\":3")
@@ -490,9 +523,11 @@ test "ServeStats tracks rolling telemetry, formats /v1/stats JSON, and emits 1-l
     assert j.contains("\"kv_drops_count\":1")
     assert j.contains("\"kv_tokens_dropped\":256")
     assert j.contains("\"thinking_capped_count\":1")
+    assert j.contains("\"thinking_loop_closes\":1")
     assert j.contains("\"vision_images_encoded\":1")
     assert j.contains("\"errors_count\":1")
     assert j.contains("\"id\":\"chatcmpl-2\"")
+    assert j.contains("\"thinking_loop_closed\":true")
 }
 
 test "parse_serve_args parses --kv-type q8_0|f16 and rejects invalid or cpu combos" {

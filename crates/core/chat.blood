@@ -1203,6 +1203,7 @@ pub struct SoftThinkingController {
     pub max_thinking_tokens: u32
     pub has_tools: bool
     pub thinking_capped: bool
+    priv force_close: bool
     priv phase: SoftThinkingPhase
 }
 
@@ -1211,8 +1212,13 @@ pub fn SoftThinkingController.new(max_thinking_tokens: u32, has_tools: bool) -> 
         max_thinking_tokens
         has_tools
         thinking_capped: false
+        force_close: false
         phase: .Watch
     }
+}
+
+pub fn SoftThinkingController.trigger_soft_close(mut c: SoftThinkingController) {
+    c.force_close = true
 }
 
 pub fn SoftThinkingController.next_mask(
@@ -1220,12 +1226,10 @@ pub fn SoftThinkingController.next_mask(
     in_thinking: bool,
     thinking_tokens: u32,
 ) -> SoftThinkingMask {
-    if c.max_thinking_tokens == 0 {
-        return .None
-    }
     match c.phase {
         .Watch => {
-            if in_thinking && thinking_tokens >= c.max_thinking_tokens {
+            let hit_budget = c.max_thinking_tokens > 0 && thinking_tokens >= c.max_thinking_tokens
+            if in_thinking && (c.force_close || hit_budget) {
                 .AllowOnly { token_id: ID_END_MESSAGE }
             } else {
                 .None
@@ -1277,11 +1281,14 @@ pub fn SoftThinkingController.allow_speculative(
     thinking_tokens: u32,
     max_step_tokens: u32,
 ) -> bool {
-    if c.max_thinking_tokens == 0 {
-        return true
-    }
     if !(c.phase is .Watch) {
         return false
+    }
+    if in_thinking && c.force_close {
+        return false
+    }
+    if c.max_thinking_tokens == 0 {
+        return true
     }
     if in_thinking {
         if thinking_tokens >= c.max_thinking_tokens {

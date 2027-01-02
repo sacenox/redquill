@@ -1,0 +1,731 @@
+namespace redquill_core.thinking_loop
+
+@derive(Copy, Eq)
+pub enum ThinkingLoopReason {
+    Cycle
+    Trigram
+    Stall
+}
+
+pub fn ThinkingLoopReason.as_str(r: ThinkingLoopReason) -> str {
+    match r {
+        .Cycle => "cycle"
+        .Trigram => "trigram"
+        .Stall => "stall"
+    }
+}
+
+pub const WARMUP_TOKENS: u32 = 256
+pub const CHECK_INTERVAL_TOKENS: u32 = 16
+
+priv const BUF_KEEP_BYTES: u64 = 9600
+priv const BUF_COMPACT_THRESHOLD: u64 = 12288
+
+priv const SUFFIX_MIN_LEN: u64 = 24
+priv const SUFFIX_MAX_LEN: u64 = 400
+priv const SUFFIX_REPEATS: u64 = 3
+priv const SUFFIX_MIN_ALNUM: u64 = 6
+
+priv const NORM_LINE_WINDOW: u64 = 2048
+priv const NORM_LINE_MIN_LEN: u64 = 20
+priv const NORM_LINE_REPEATS: u32 = 4
+
+priv const TRIGRAM_BIG_WIN: u64 = 1536
+priv const TRIGRAM_BIG_MIN_RAW: u64 = 40
+priv const TRIGRAM_SMALL_WIN: u64 = 512
+priv const TRIGRAM_SMALL_MIN_RAW: u64 = 20
+priv const TRIGRAM_MIN_UNIQ: u64 = 6
+
+priv const STALL_MIN_TOKENS: u32 = 1200
+priv const STALL_WINDOW_BYTES: u64 = 4800
+priv const STALL_MIN_TOTAL_BYTES: u64 = 2400
+priv const STALL_MIN_HEDGE_HITS: u32 = 12
+priv const STALL_MAX_NEW_ANCHORS: u32 = 1
+
+priv const FNV_OFFSET: u64 = 14695981039346656037
+priv const FNV_PRIME: u64 = 1099511628211
+
+pub struct ThinkingLoopDetector {
+    pub enabled: bool
+    pub thinking_tokens: u32
+    priv reason: Option<ThinkingLoopReason>
+    priv buf: Vec<u8>
+    priv scratch_a: Vec<u64>
+    priv scratch_b: Vec<u64>
+    priv scratch_c: Vec<u64>
+}
+
+pub fn ThinkingLoopDetector.new(enabled: bool) -> ThinkingLoopDetector {
+    if enabled {
+        ThinkingLoopDetector {
+            enabled: true
+            thinking_tokens: 0
+            reason: .None
+            buf: Vec.with_capacity(BUF_COMPACT_THRESHOLD)
+            scratch_a: Vec.with_capacity(384)
+            scratch_b: Vec.with_capacity(384)
+            scratch_c: Vec.with_capacity(256)
+        }
+    } else {
+        ThinkingLoopDetector {
+            enabled: false
+            thinking_tokens: 0
+            reason: .None
+            buf: []
+            scratch_a: []
+            scratch_b: []
+            scratch_c: []
+        }
+    }
+}
+
+pub fn ThinkingLoopDetector.is_looping(d: ThinkingLoopDetector) -> bool {
+    d.reason is .Some(_)
+}
+
+pub fn ThinkingLoopDetector.reason(d: ThinkingLoopDetector) -> Option<ThinkingLoopReason> {
+    d.reason
+}
+
+pub fn ThinkingLoopDetector.push_thinking_token(mut d: ThinkingLoopDetector, token_bytes: [u8]) -> bool {
+    if !d.enabled {
+        return false
+    }
+    if d.reason is .Some(_) {
+        return true
+    }
+    append_sliding_bytes(mut d.buf, token_bytes)
+    d.thinking_tokens += 1
+    if d.thinking_tokens < WARMUP_TOKENS {
+        return false
+    }
+    if (d.thinking_tokens - WARMUP_TOKENS) % CHECK_INTERVAL_TOKENS != 0 {
+        return false
+    }
+    d.reason = evaluate_shapes(
+        d.buf.view_of(),
+        d.thinking_tokens,
+        mut d.scratch_a,
+        mut d.scratch_b,
+        mut d.scratch_c,
+    )
+    d.reason is .Some(_)
+}
+
+priv fn append_sliding_bytes(mut buf: Vec<u8>, bytes: [u8]) {
+    let blen = bytes.len()
+    if blen == 0 {
+        return
+    }
+    if blen >= BUF_KEEP_BYTES {
+        let drop_n = blen - BUF_KEEP_BYTES
+        buf.clear()
+        for i in drop_n..blen {
+            buf.push(bytes[i])
+        }
+        return
+    }
+    for i in 0..blen {
+        buf.push(bytes[i])
+    }
+    if buf.len() > BUF_COMPACT_THRESHOLD {
+        let drop_n = buf.len() - BUF_KEEP_BYTES
+        for i in 0..BUF_KEEP_BYTES {
+            buf[i] = buf[drop_n + i]
+        }
+        buf.truncate(BUF_KEEP_BYTES)
+    }
+}
+
+priv fn evaluate_shapes(
+    data: [u8],
+    thinking_tokens: u32,
+    mut sa: Vec<u64>,
+    mut sb: Vec<u64>,
+    mut sc: Vec<u64>,
+) -> Option<ThinkingLoopReason> {
+    if detect_exact_suffix_cycle(data) {
+        return .Some(.Cycle)
+    }
+    if detect_normalized_sentence_repeat(data, mut sa) {
+        return .Some(.Cycle)
+    }
+    if detect_trigram_loop(data, mut sa, mut sb, mut sc) {
+        return .Some(.Trigram)
+    }
+    if detect_lexicon_stall(data, thinking_tokens, mut sa, mut sb) {
+        return .Some(.Stall)
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn fnv_slice_lower(data: [u8], start: u64, end: u64) -> u64 {
+    let h = FNV_OFFSET
+    for i in start..end {
+        h = (h ^ ascii_lower(data[i]).to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn fnv_slice_exact(data: [u8], start: u64, end: u64) -> u64 {
+    let h = FNV_OFFSET
+    for i in start..end {
+        h = (h ^ data[i].to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let y = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let z = (y ^ (y >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn combine_trigram(w0: u64, w1: u64, w2: u64) -> u64 {
+    mix64(w0 ^ mix64(w1 ^ mix64(w2 + 0x9E37_79B9_7F4A_7C15)))
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95 || b >= 128
+}
+
+priv fn is_sentence_tail(b: u8) -> bool {
+    is_ascii_space(b) || b == 34 || b == 39 || b == 41 || b == 93
+}
+
+priv fn sort_and_dedup_u64(mut xs: Vec<u64>) {
+    if xs.len() <= 1 {
+        return
+    }
+    xs.sort_unstable_by(|a, b|
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    )
+    let w: u64 = 1
+    for r in 1..xs.len() {
+        if xs[r] != xs[w - 1] {
+            xs[w] = xs[r]
+            w += 1
+        }
+    }
+    xs.truncate(w)
+}
+
+priv fn detect_exact_suffix_cycle(data: [u8]) -> bool {
+    let n = data.len()
+    if n < SUFFIX_MIN_LEN * SUFFIX_REPEATS {
+        return false
+    }
+    let max_by_len = n / SUFFIX_REPEATS
+    let max_len = if max_by_len < SUFFIX_MAX_LEN { max_by_len } else { SUFFIX_MAX_LEN }
+    let last = data[n - 1]
+
+    for len in SUFFIX_MIN_LEN..(max_len + 1) {
+        if data[n - 1 - len] != last || data[n - 1 - 2 * len] != last {
+            continue
+        }
+        let s2 = n - len
+        let s1 = s2 - len
+        let s0 = s1 - len
+        if data[s1] != data[s2] || data[s0] != data[s2] {
+            continue
+        }
+        let matched = true
+        let alnum: u64 = 0
+        for k in 0..len {
+            let b = data[s2 + k]
+            if data[s1 + k] != b || data[s0 + k] != b {
+                matched = false
+                break
+            }
+            if is_ascii_alnum(b) || b >= 128 {
+                alnum += 1
+            }
+        }
+        if matched && alnum >= SUFFIX_MIN_ALNUM {
+            return true
+        }
+    }
+    false
+}
+
+priv fn detect_normalized_sentence_repeat(data: [u8], mut hashes: Vec<u64>) -> bool {
+    let n = data.len()
+    if n < NORM_LINE_MIN_LEN * NORM_LINE_REPEATS.to_u64() {
+        return false
+    }
+    let start = if n > NORM_LINE_WINDOW { n - NORM_LINE_WINDOW } else { 0 }
+    hashes.clear()
+
+    let h = FNV_OFFSET
+    let norm_len: u64 = 0
+    for i in start..n {
+        let b = data[i]
+        let is_ellipsis = b == 46
+            && ((i > start && data[i - 1] == 46) || (i + 1 < n && data[i + 1] == 46))
+        let is_break = b == 10 || (
+            !is_ellipsis
+            && (b == 46 || b == 63 || b == 33)
+            && (i + 1 == n || is_sentence_tail(data[i + 1]))
+        )
+        if is_break {
+            if norm_len >= NORM_LINE_MIN_LEN {
+                hashes.push(h)
+            }
+            h = FNV_OFFSET
+            norm_len = 0
+        } else if is_ascii_alnum(b) {
+            h = fnv_step(h, ascii_lower(b))
+            norm_len += 1
+        } else if b >= 128 {
+            h = fnv_step(h, b)
+            norm_len += 1
+        }
+    }
+    if norm_len >= NORM_LINE_MIN_LEN {
+        hashes.push(h)
+    }
+
+    if hashes.len() < NORM_LINE_REPEATS.to_u64() {
+        return false
+    }
+    hashes.sort_unstable_by(|a, b|
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    )
+    let run: u32 = 1
+    for i in 1..hashes.len() {
+        if hashes[i] == hashes[i - 1] {
+            run += 1
+            if run >= NORM_LINE_REPEATS {
+                return true
+            }
+        } else {
+            run = 1
+        }
+    }
+    false
+}
+
+priv fn extract_trigrams(data: [u8], start: u64, end: u64, mut out: Vec<u64>) -> u64 {
+    out.clear()
+    let i = start
+    let words: u64 = 0
+    let w0: u64 = 0
+    let w1: u64 = 0
+
+    while i < end {
+        while i < end && !is_word_byte(data[i]) {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        let ws = i
+        while i < end && is_word_byte(data[i]) {
+            i += 1
+        }
+        let w = fnv_slice_lower(data, ws, i)
+        if words >= 2 {
+            out.push(combine_trigram(w0, w1, w))
+        }
+        w0 = w1
+        w1 = w
+        words += 1
+    }
+
+    let raw_count = out.len()
+    sort_and_dedup_u64(mut out)
+    raw_count
+}
+
+priv fn jaccard_ge_80(a: [u64], b: [u64]) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    if na == 0 || nb == 0 {
+        return false
+    }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let inter: u64 = 0
+    while ia < na && ib < nb {
+        let va = a[ia]
+        let vb = b[ib]
+        if va == vb {
+            inter += 1
+            ia += 1
+            ib += 1
+        } else if va < vb {
+            ia += 1
+        } else {
+            ib += 1
+        }
+    }
+    let union_sz = na + nb - inter
+    union_sz > 0 && inter * 5 >= union_sz * 4
+}
+
+priv fn detect_trigram_loop(
+    data: [u8],
+    mut sa: Vec<u64>,
+    mut sb: Vec<u64>,
+    mut sc: Vec<u64>,
+) -> bool {
+    let n = data.len()
+    if n >= TRIGRAM_SMALL_WIN * 3 {
+        let p0 = n - TRIGRAM_SMALL_WIN * 3
+        let p1 = n - TRIGRAM_SMALL_WIN * 2
+        let p2 = n - TRIGRAM_SMALL_WIN
+        let r0 = extract_trigrams(data, p0, p1, mut sa)
+        let r1 = extract_trigrams(data, p1, p2, mut sb)
+        let r2 = extract_trigrams(data, p2, n, mut sc)
+        if r0 >= TRIGRAM_SMALL_MIN_RAW
+            && r1 >= TRIGRAM_SMALL_MIN_RAW
+            && r2 >= TRIGRAM_SMALL_MIN_RAW
+            && sa.len() >= TRIGRAM_MIN_UNIQ
+            && sb.len() >= TRIGRAM_MIN_UNIQ
+            && sc.len() >= TRIGRAM_MIN_UNIQ
+        {
+            if jaccard_ge_80(sa.view_of(), sb.view_of())
+                && jaccard_ge_80(sb.view_of(), sc.view_of())
+            {
+                return true
+            }
+        }
+    }
+    if n >= TRIGRAM_BIG_WIN * 2 {
+        let p0 = n - TRIGRAM_BIG_WIN * 2
+        let p1 = n - TRIGRAM_BIG_WIN
+        let ra = extract_trigrams(data, p0, p1, mut sa)
+        let rb = extract_trigrams(data, p1, n, mut sb)
+        if ra >= TRIGRAM_BIG_MIN_RAW
+            && rb >= TRIGRAM_BIG_MIN_RAW
+            && sa.len() >= TRIGRAM_MIN_UNIQ
+            && sb.len() >= TRIGRAM_MIN_UNIQ
+        {
+            if jaccard_ge_80(sa.view_of(), sb.view_of()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn word_eq_lower(data: [u8], start: u64, end: u64, target: [u8]) -> bool {
+    if end - start != target.len() {
+        return false
+    }
+    for k in 0..target.len() {
+        if ascii_lower(data[start + k]) != target[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_hmm_word(data: [u8], start: u64, end: u64) -> bool {
+    let len = end - start
+    if len < 3 {
+        return false
+    }
+    if ascii_lower(data[start]) != 104 {
+        return false
+    }
+    for i in (start + 1)..end {
+        if ascii_lower(data[i]) != 109 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn count_hedge_hits(data: [u8], start: u64, end: u64) -> u32 {
+    let hits: u32 = 0
+    let w3: u8 = 0
+    let w2: u8 = 0
+    let w1: u8 = 0
+    let i = start
+
+    while i < end {
+        let saw_break = false
+        while i < end && !is_ascii_alpha(data[i]) {
+            let b = data[i]
+            if b != 32 && b != 9 && b != 45 {
+                saw_break = true
+            }
+            i += 1
+        }
+        if saw_break {
+            w3 = 0
+            w2 = 0
+            w1 = 0
+        }
+        if i >= end {
+            break
+        }
+        let ws = i
+        while i < end && (is_ascii_alnum(data[i]) || data[i] == 95) {
+            i += 1
+        }
+        let we = i
+
+        let tag: u8 = 0
+        if word_eq_lower(data, ws, we, b"wait") {
+            hits += 1
+        } else if word_eq_lower(data, ws, we, b"actually") {
+            hits += 1
+        } else if is_hmm_word(data, ws, we) {
+            hits += 1
+        } else if word_eq_lower(data, ws, we, b"hold") {
+            tag = 1
+        } else if word_eq_lower(data, ws, we, b"on") {
+            if w1 == 1 {
+                hits += 1
+            } else {
+                tag = 2
+            }
+        } else if word_eq_lower(data, ws, we, b"second") {
+            tag = 3
+        } else if word_eq_lower(data, ws, we, b"thought") {
+            if w2 == 2 && w1 == 3 {
+                hits += 1
+            }
+        } else if word_eq_lower(data, ws, we, b"let") {
+            tag = 4
+        } else if word_eq_lower(data, ws, we, b"me") {
+            tag = 5
+        } else if word_eq_lower(data, ws, we, b"double") {
+            tag = 6
+        } else if word_eq_lower(data, ws, we, b"check") {
+            if w3 == 4 && w2 == 5 && w1 == 6 {
+                hits += 1
+            }
+        }
+
+        w3 = w2
+        w2 = w1
+        w1 = tag
+    }
+    hits
+}
+
+priv fn is_anchor_raw_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95 || b == 46 || b == 47 || b == 58 || b == 45 || b == 35
+}
+
+priv fn is_anchor_trim_byte(b: u8) -> bool {
+    b == 46 || b == 58 || b == 45
+}
+
+priv fn is_code_anchor_token(data: [u8], start: u64, end: u64) -> bool {
+    let len = end - start
+    if len < 2 {
+        return false
+    }
+
+    let has_alpha = false
+    let has_underscore = false
+    let has_camel = false
+    let has_path_sep = false
+    let has_colon_line = false
+
+    for i in start..end {
+        let b = data[i]
+        if is_ascii_alpha(b) {
+            has_alpha = true
+        }
+        if b == 95 {
+            has_underscore = true
+        }
+        if i + 1 < end {
+            let nb = data[i + 1]
+            if is_ascii_lower(b) && is_ascii_upper(nb) {
+                has_camel = true
+            }
+            if b == 58 && is_ascii_digit(nb) {
+                has_colon_line = true
+            }
+            if (b == 47 || b == 46) && i > start {
+                let pb = data[i - 1]
+                let prev_ok = is_ascii_alnum(pb) || pb == 95
+                let next_ok = is_ascii_alnum(nb) || nb == 95
+                if prev_ok && next_ok {
+                    if b == 47 || len >= 4 {
+                        has_path_sep = true
+                    }
+                }
+            }
+        }
+    }
+
+    if has_underscore && has_alpha && len >= 3 {
+        return true
+    }
+    if has_path_sep && has_alpha {
+        return true
+    }
+    if has_colon_line {
+        return true
+    }
+    if has_camel {
+        return true
+    }
+
+    let l_pos = start
+    if data[l_pos] == 35 && l_pos + 1 < end {
+        l_pos += 1
+    }
+    if data[l_pos] == 76 && l_pos + 1 < end {
+        let all_digits = for k in (l_pos + 1)..end {
+            if !is_ascii_digit(data[k]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_digits {
+            return true
+        }
+    }
+
+    false
+}
+
+priv fn extract_code_anchors(data: [u8], start: u64, end: u64, mut out: Vec<u64>) {
+    out.clear()
+    let i = start
+    let prev_line_kw = false
+
+    while i < end {
+        while i < end && !is_anchor_raw_byte(data[i]) {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        let ts = i
+        while i < end && is_anchor_raw_byte(data[i]) {
+            i += 1
+        }
+        let te = i
+
+        let cs = ts
+        let ce = te
+        while cs < ce && is_anchor_trim_byte(data[cs]) {
+            cs += 1
+        }
+        while ce > cs && is_anchor_trim_byte(data[ce - 1]) {
+            ce -= 1
+        }
+        if cs >= ce {
+            prev_line_kw = false
+            continue
+        }
+
+        if prev_line_kw && is_ascii_digit(data[cs]) {
+            let h = fnv_step(FNV_OFFSET, 76)
+            for k in cs..ce {
+                h = fnv_step(h, data[k])
+            }
+            out.push(h)
+            prev_line_kw = false
+            continue
+        }
+
+        if is_code_anchor_token(data, cs, ce) {
+            out.push(fnv_slice_exact(data, cs, ce))
+        }
+
+        prev_line_kw = word_eq_lower(data, cs, ce, b"line")
+            || word_eq_lower(data, cs, ce, b"lines")
+    }
+
+    sort_and_dedup_u64(mut out)
+}
+
+priv fn count_new_anchors(cur: [u64], prev: [u64]) -> u32 {
+    let ic: u64 = 0
+    let ip: u64 = 0
+    let nc = cur.len()
+    let np = prev.len()
+    let fresh: u32 = 0
+
+    while ic < nc {
+        let vc = cur[ic]
+        while ip < np && prev[ip] < vc {
+            ip += 1
+        }
+        if ip < np && prev[ip] == vc {
+            ic += 1
+            ip += 1
+        } else {
+            fresh += 1
+            ic += 1
+        }
+    }
+    fresh
+}
+
+priv fn detect_lexicon_stall(
+    data: [u8],
+    thinking_tokens: u32,
+    mut sa: Vec<u64>,
+    mut sb: Vec<u64>,
+) -> bool {
+    if thinking_tokens < STALL_MIN_TOKENS {
+        return false
+    }
+    let n = data.len()
+    if n < STALL_MIN_TOTAL_BYTES {
+        return false
+    }
+    let hedge_start = if n > STALL_WINDOW_BYTES { n - STALL_WINDOW_BYTES } else { 0 }
+    let hits = count_hedge_hits(data, hedge_start, n)
+    if hits < STALL_MIN_HEDGE_HITS {
+        return false
+    }
+    let split = if n >= STALL_WINDOW_BYTES * 2 {
+        n - STALL_WINDOW_BYTES
+    } else {
+        n / 2
+    }
+    extract_code_anchors(data, 0, split, mut sa)
+    extract_code_anchors(data, split, n, mut sb)
+    let fresh = count_new_anchors(sb.view_of(), sa.view_of())
+    fresh <= STALL_MAX_NEW_ANCHORS
+}
