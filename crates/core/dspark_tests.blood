@@ -208,54 +208,95 @@ test "DraftMode parsing and AdaptiveKController transitions" {
     assert (try DraftMode.parse("wat")).is_err()
 
     let ctrl = AdaptiveKController.new(.Auto { max_k: 5 })
-    assert ctrl.next_k() == 3
+    assert ctrl.next_k() == 2
 
-    ctrl.record_verify(3, 3)
-    assert ctrl.next_k() == 3
-
-    ctrl.record_verify(3, 3)
-    assert ctrl.next_k() == 4
-
-    ctrl.record_verify(4, 4)
-    ctrl.record_verify(4, 4)
+    for _ in 0..10u32 {
+        ctrl.record_verify(ctrl.next_k(), ctrl.next_k(), 0.0, 0)
+    }
     assert ctrl.next_k() == 5
 
-    ctrl.record_verify(5, 2)
-    assert ctrl.next_k() == 4
-
-    ctrl.record_verify(4, 0)
-    ctrl.record_verify(4, 0)
-    ctrl.record_verify(4, 0)
+    for _ in 0..16u32 {
+        let k = ctrl.next_k()
+        if k > 0 {
+            ctrl.record_verify(k, 0, 0.0, 0)
+        }
+    }
     assert ctrl.next_k() == 0
 
     for _ in 0..15u32 {
-        ctrl.record_direct_token()
+        ctrl.record_direct_token(53.0, 0)
         assert ctrl.next_k() == 0
     }
-    ctrl.record_direct_token()
+    ctrl.record_direct_token(53.0, 0)
     assert ctrl.next_k() == 2
 
-    ctrl.record_verify(2, 0)
+    ctrl.record_verify(2, 0, 76.0, 0)
     assert ctrl.next_k() == 0
 
     for _ in 0..16u32 {
-        ctrl.record_direct_token()
+        ctrl.record_direct_token(53.0, 0)
     }
     assert ctrl.next_k() == 2
-    ctrl.record_verify(2, 2)
-    assert ctrl.next_k() == 3
+    ctrl.record_verify(2, 2, 76.0, 0)
+    assert ctrl.next_k() >= 2
 
     let capped = AdaptiveKController.new(.Auto { max_k: 4 })
-    capped.record_verify(3, 3)
-    capped.record_verify(3, 3)
-    capped.record_verify(4, 4)
-    capped.record_verify(4, 4)
+    for _ in 0..8u32 {
+        let k = capped.next_k()
+        capped.record_verify(k, k, 0.0, 0)
+    }
     assert capped.next_k() == 4
 
     let fixed = AdaptiveKController.new(.Fixed { k: 5 })
-    fixed.record_verify(5, 0)
-    fixed.record_verify(5, 0)
+    fixed.record_verify(5, 0, 108.0, 0)
+    fixed.record_verify(5, 0, 108.0, 0)
     assert fixed.next_k() == 5
+}
+
+test "AdaptiveKController Wald-ratio is unbiased at p=0.55 and selects optimal K" {
+    let ks: [u32; 3] = [2, 3, 5]
+    for ki in 0..3u64 {
+        let k = ks[ki]
+        let ctrl = AdaptiveKController.new(.Auto { max_k: 5 })
+        let rng = redquill_core.sampler.SamplerRng.from_seed(12345 + k.to_u64() * 97)
+        let p_sum: f64 = 0.0
+        let cooldowns: u64 = 0
+        let steps: u64 = 4000
+        for s in 0..steps {
+            let acc: u32 = 0
+            for _ in 0..k {
+                if rng.next_f64() < 0.55 {
+                    acc += 1
+                } else {
+                    break
+                }
+            }
+            ctrl.record_verify(k, acc, 0.0, 0)
+            if s >= 200 {
+                p_sum += ctrl.estimated_p()
+                if ctrl.next_k() == 0 {
+                    cooldowns += 1
+                    ctrl.phase = .Active { current_k: k, low_streak: 0 }
+                }
+            }
+        }
+        let mean_p = p_sum / (steps - 200).to_f64()
+        assert mean_p > 0.52 && mean_p < 0.58
+        assert cooldowns * 100 < (steps - 200) * 5
+    }
+
+    let c55 = AdaptiveKController.new(.Auto { max_k: 5 })
+    c55.ewma_tested = 10.0
+    c55.ewma_acc = 5.5
+    c55.record_verify(2, 1, 76.0, 0)
+    assert c55.next_k() == 2
+
+    let c85 = AdaptiveKController.new(.Auto { max_k: 5 })
+    c85.ewma_tested = 10.0
+    c85.ewma_acc = 8.5
+    c85.record_verify(4, 4, 98.0, 0)
+    let k85 = c85.next_k()
+    assert k85 == 4 || k85 == 5
 }
 
 test "NVFP4 4-over-6 decode-before-quantize preserves accuracy and small scales" {

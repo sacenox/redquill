@@ -23,15 +23,14 @@ const KV_INT64: u32 = 11
 const KV_FLOAT64: u32 = 12
 
 const EXP_FLOOR_SIGMA: f32 = 87.0
+const TOP_P_HEAD_SIGMA: f32 = 10.0
 
 pub const MAX_DRAFT_K: u32 = 7
 pub const DEFAULT_AUTO_MAX_K: u32 = 5
-pub const AUTO_INIT_K: u32 = 3
-pub const AUTO_EWMA_ALPHA: f64 = 0.25
-pub const AUTO_K5_THRESHOLD: f64 = 0.85
-pub const AUTO_K4_THRESHOLD: f64 = 0.76
-pub const AUTO_HIGH_THRESHOLD: f64 = 0.62
-pub const AUTO_LOW_THRESHOLD: f64 = 0.42
+pub const AUTO_INIT_K: u32 = 2
+pub const AUTO_EWMA_ALPHA: f64 = 0.15
+pub const AUTO_COST_EWMA_ALPHA: f64 = 0.20
+pub const AUTO_HYSTERESIS_MARGIN: f64 = 0.02
 pub const AUTO_COOLDOWN_TOKENS: u32 = 16
 pub const AUTO_PROBE_K: u32 = 2
 
@@ -877,21 +876,44 @@ pub fn DraftMode.max_k(m: DraftMode) -> u32 {
 
 @derive(Copy, Eq)
 pub enum AutoPhase {
-    Active { current_k: u32, steps_in_active: u32 }
+    Active { current_k: u32, low_streak: u32 }
     Cooldown { tokens_until_probe: u32 }
     Probing { probe_k: u32 }
 }
 
-@derive(Copy)
 pub struct AdaptiveKController {
     pub mode: DraftMode
     pub phase: AutoPhase
-    pub ewma_accept: f64
+    pub ewma_acc: f64
+    pub ewma_tested: f64
+    pub cost_ms: [f64; 6]
+    pub last_depth: u32
 }
 
 priv fn clamp_k(k: u32, max_k: u32) -> u32 {
     let lim = if max_k > MAX_DRAFT_K { MAX_DRAFT_K } else { max_k }
     if k > lim { lim } else { k }
+}
+
+priv fn depth_slope_ms_per_1k(k: u32) -> f64 {
+    if k == 0 { 0.55 } else { 0.65 }
+}
+
+pub fn expected_tokens_per_step(p: f64, k: u32) -> f64 {
+    if k == 0 {
+        return 1.0
+    }
+    let pc = if p < 0.0 { 0.0 } else if p > 0.999999 { 0.999999 } else { p }
+    if pc < 1.0e-9 {
+        return 1.0
+    }
+    let p_pow = 1.0
+    let sum = 1.0
+    for _ in 0..k {
+        p_pow *= pc
+        sum += p_pow
+    }
+    sum
 }
 
 pub fn AdaptiveKController.new(mode: DraftMode) -> AdaptiveKController {
@@ -903,13 +925,58 @@ pub fn AdaptiveKController.new(mode: DraftMode) -> AdaptiveKController {
     let phase: AutoPhase = if init_k == 0 {
         .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
     } else {
-        .Active { current_k: init_k, steps_in_active: 0 }
+        .Active { current_k: init_k, low_streak: 0 }
     }
+    let cost_ms: [f64; 6] = [54.5, 77.5, 90.0, 105.0, 115.0, 130.0]
     AdaptiveKController {
         mode
         phase
-        ewma_accept: 0.65
+        ewma_acc: 1.30
+        ewma_tested: 2.00
+        cost_ms
+        last_depth: 0
     }
+}
+
+pub fn AdaptiveKController.estimated_p(ctrl: AdaptiveKController) -> f64 {
+    if ctrl.ewma_tested <= 0.0 {
+        return 0.0
+    }
+    let raw = ctrl.ewma_acc / ctrl.ewma_tested
+    if raw < 0.0 { 0.0 } else if raw > 0.99 { 0.99 } else { raw }
+}
+
+priv fn adjust_costs_for_depth(mut ctrl: AdaptiveKController, ctx_depth: u32) {
+    if ctx_depth == ctrl.last_depth {
+        return
+    }
+    let delta_k = (ctx_depth.to_f64() - ctrl.last_depth.to_f64()) / 1024.0
+    for k in 0..6u32 {
+        let updated = ctrl.cost_ms[k.to_u64()] + depth_slope_ms_per_1k(k) * delta_k
+        ctrl.cost_ms[k.to_u64()] = if updated < 5.0 { 5.0 } else { updated }
+    }
+    ctrl.last_depth = ctx_depth
+}
+
+priv fn select_optimal_k(ctrl: AdaptiveKController, max_k: u32, cur_k: u32) -> u32 {
+    let lim = clamp_k(max_k, 5)
+    let p = ctrl.estimated_p()
+    let best_k: u32 = 0
+    let best_tps = expected_tokens_per_step(p, 0) / ctrl.cost_ms[0]
+    for k in 1..(lim + 1) {
+        let tps = expected_tokens_per_step(p, k) / ctrl.cost_ms[k.to_u64()]
+        if tps > best_tps {
+            best_tps = tps
+            best_k = k
+        }
+    }
+    if cur_k <= lim && best_k != cur_k {
+        let cur_tps = expected_tokens_per_step(p, cur_k) / ctrl.cost_ms[cur_k.to_u64()]
+        if best_tps <= cur_tps * (1.0 + AUTO_HYSTERESIS_MARGIN) {
+            return cur_k
+        }
+    }
+    best_k
 }
 
 pub fn AdaptiveKController.next_k(ctrl: AdaptiveKController) -> u32 {
@@ -924,10 +991,15 @@ pub fn AdaptiveKController.next_k(ctrl: AdaptiveKController) -> u32 {
     }
 }
 
-pub fn AdaptiveKController.record_direct_token(mut ctrl: AdaptiveKController) {
+pub fn AdaptiveKController.record_direct_token(mut ctrl: AdaptiveKController, step_ms: f64, ctx_depth: u32) {
     let .Auto { max_k } = ctrl.mode else { return }
     if max_k == 0 {
         return
+    }
+    adjust_costs_for_depth(mut ctrl, ctx_depth)
+    if step_ms > 0.0 && std.f64.is_finite(step_ms) {
+        let clamped_ms = if step_ms < 1.0 { 1.0 } else if step_ms > 5000.0 { 5000.0 } else { step_ms }
+        ctrl.cost_ms[0] = (1.0 - AUTO_COST_EWMA_ALPHA) * ctrl.cost_ms[0] + AUTO_COST_EWMA_ALPHA * clamped_ms
     }
     match ctrl.phase {
         .Cooldown { tokens_until_probe } => {
@@ -941,44 +1013,57 @@ pub fn AdaptiveKController.record_direct_token(mut ctrl: AdaptiveKController) {
     }
 }
 
-pub fn AdaptiveKController.record_verify(mut ctrl: AdaptiveKController, drafted: u32, accepted: u32) {
+pub fn AdaptiveKController.record_verify(
+    mut ctrl: AdaptiveKController,
+    drafted: u32,
+    accepted: u32,
+    step_ms: f64,
+    ctx_depth: u32,
+) {
     let .Auto { max_k } = ctrl.mode else { return }
     if drafted == 0 || max_k == 0 {
         return
     }
+    adjust_costs_for_depth(mut ctrl, ctx_depth)
+    if drafted <= 5 && step_ms > 0.0 && std.f64.is_finite(step_ms) {
+        let clamped_ms = if step_ms < 1.0 { 1.0 } else if step_ms > 5000.0 { 5000.0 } else { step_ms }
+        let idx = drafted.to_u64()
+        ctrl.cost_ms[idx] = (1.0 - AUTO_COST_EWMA_ALPHA) * ctrl.cost_ms[idx] + AUTO_COST_EWMA_ALPHA * clamped_ms
+    }
+
     let acc_clamped = if accepted > drafted { drafted } else { accepted }
     let tested = if acc_clamped < drafted { acc_clamped + 1 } else { drafted }
-    let rate = acc_clamped.to_f64() / tested.to_f64()
-    ctrl.ewma_accept = (1.0 - AUTO_EWMA_ALPHA) * ctrl.ewma_accept + AUTO_EWMA_ALPHA * rate
+    ctrl.ewma_acc = (1.0 - AUTO_EWMA_ALPHA) * ctrl.ewma_acc + AUTO_EWMA_ALPHA * acc_clamped.to_f64()
+    ctrl.ewma_tested = (1.0 - AUTO_EWMA_ALPHA) * ctrl.ewma_tested + AUTO_EWMA_ALPHA * tested.to_f64()
 
     match ctrl.phase {
-        .Probing { .. } => {
+        .Probing { probe_k } => {
             if acc_clamped >= 1 {
-                if rate > ctrl.ewma_accept {
-                    ctrl.ewma_accept = rate
+                let probe_p = acc_clamped.to_f64() / tested.to_f64()
+                let cur_p = ctrl.estimated_p()
+                if probe_p > cur_p {
+                    let lifted = 0.5 * cur_p + 0.5 * probe_p
+                    ctrl.ewma_tested = 2.0
+                    ctrl.ewma_acc = 2.0 * lifted
                 }
-                let next_k = if acc_clamped == drafted && max_k >= 3 {
-                    clamp_k(3, max_k)
-                } else {
-                    clamp_k(2, max_k)
-                }
-                ctrl.phase = .Active { current_k: next_k, steps_in_active: 1 }
+                let chosen = select_optimal_k(ctrl, max_k, probe_k)
+                let next_k = if chosen == 0 { clamp_k(AUTO_PROBE_K, max_k) } else { chosen }
+                ctrl.phase = .Active { current_k: next_k, low_streak: 0 }
             } else {
                 ctrl.phase = .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
             }
         }
-        .Active { steps_in_active, .. } => {
-            let next_steps = steps_in_active + 1
-            if ctrl.ewma_accept < AUTO_LOW_THRESHOLD && next_steps >= 2 {
-                ctrl.phase = .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
-            } else if ctrl.ewma_accept >= AUTO_K5_THRESHOLD {
-                ctrl.phase = .Active { current_k: clamp_k(5, max_k), steps_in_active: next_steps }
-            } else if ctrl.ewma_accept >= AUTO_K4_THRESHOLD {
-                ctrl.phase = .Active { current_k: clamp_k(4, max_k), steps_in_active: next_steps }
-            } else if ctrl.ewma_accept >= AUTO_HIGH_THRESHOLD {
-                ctrl.phase = .Active { current_k: clamp_k(3, max_k), steps_in_active: next_steps }
+        .Active { current_k, low_streak } => {
+            let chosen = select_optimal_k(ctrl, max_k, current_k)
+            if chosen == 0 {
+                let next_low = low_streak + 1
+                if next_low >= 3 {
+                    ctrl.phase = .Cooldown { tokens_until_probe: AUTO_COOLDOWN_TOKENS }
+                } else {
+                    ctrl.phase = .Active { current_k: clamp_k(1, max_k), low_streak: next_low }
+                }
             } else {
-                ctrl.phase = .Active { current_k: clamp_k(2, max_k), steps_in_active: next_steps }
+                ctrl.phase = .Active { current_k: chosen, low_streak: 0 }
             }
         }
         .Cooldown { .. } => {}
@@ -1176,6 +1261,61 @@ priv fn build_target_support(
                 entries.push(DraftProbEntry { id: top[i].id, prob: w })
             }
         }
+    } else if cfg.top_p < 1.0 {
+        let exp_floor = max_logit - EXP_FLOOR_SIGMA * temp
+        let head_floor = max_logit - TOP_P_HEAD_SIGMA * temp
+        let head_mass: f64 = 0.0
+        let full_mass: f64 = 0.0
+        for i in 0..n {
+            let v = logits[i]
+            if v >= head_floor {
+                let w = std.f32.exp((v - max_logit) * inv_temp)
+                if w > 0.0 {
+                    entries.push(DraftProbEntry { id: i.to_u32(), prob: w })
+                    let wd = w.to_f64()
+                    head_mass += wd
+                    full_mass += wd
+                }
+            } else if v >= exp_floor {
+                full_mass += std.f32.exp((v - max_logit) * inv_temp).to_f64()
+            }
+        }
+        let target_mass = cfg.top_p.to_f64() * full_mass
+        if head_mass < target_mass {
+            for i in 0..n {
+                let v = logits[i]
+                if v < head_floor && v >= exp_floor {
+                    let w = std.f32.exp((v - max_logit) * inv_temp)
+                    if w > 0.0 {
+                        entries.push(DraftProbEntry { id: i.to_u32(), prob: w })
+                    }
+                }
+            }
+        }
+        if entries.is_empty() {
+            let out: Vec<DraftProbEntry> = [DraftProbEntry { id: max_id, prob: 1.0 }]
+            return (out, 1.0, max_id)
+        }
+        entries.sort_unstable_by(|a, b| compare_prob_desc(a, b))
+        let cum: f64 = 0.0
+        let keep = entries.len()
+        for i in 0..entries.len() {
+            cum += entries[i].prob.to_f64()
+            if cum >= target_mass {
+                keep = i + 1
+                break
+            }
+        }
+        entries.truncate(keep)
+        if cum <= 0.0 {
+            let out: Vec<DraftProbEntry> = [DraftProbEntry { id: max_id, prob: 1.0 }]
+            return (out, 1.0, max_id)
+        }
+        let inv_mass = 1.0 / cum
+        for i in 0..entries.len() {
+            entries[i].prob = (entries[i].prob.to_f64() * inv_mass).to_f32()
+        }
+        return (entries, 1.0, max_id)
     } else {
         let exp_floor = max_logit - EXP_FLOOR_SIGMA * temp
         for i in 0..n {
@@ -1228,22 +1368,70 @@ priv fn build_target_support(
 }
 
 @overflow(wrap)
+priv fn draft_table_lookup(ht_ids: [u32], ht_probs: [f64], token_id: u32) -> f64 {
+    let slot = (((token_id * 2654435761) >> 24) & 255).to_u64()
+    for _ in 0..256u64 {
+        let key = ht_ids[slot]
+        if key == token_id {
+            return ht_probs[slot]
+        }
+        if key == 0xFFFFFFFF {
+            return 0.0
+        }
+        slot = (slot + 1) & 255
+    }
+    0.0
+}
+
+@overflow(wrap)
 priv fn sample_residual(
     target_dist: [DraftProbEntry],
     draft_dist: [DraftProbEntry],
     fallback_id: u32,
     mut rng: redquill_core.sampler.SamplerRng,
 ) -> u32 {
-    let res_sum: f64 = 0.0
-    for i in 0..target_dist.len() {
-        let p = target_dist[i].prob.to_f64()
-        let q = find_draft_prob(draft_dist, target_dist[i].id)
-        if p > q {
-            res_sum += p - q
+    let use_stack_ht = draft_dist.len() <= 128
+    let ht_ids: [u32; 256] = [0xFFFFFFFF; 256]
+    let ht_probs: [f64; 256] = [0.0; 256]
+    let draft_map: Map<u32, f64> = Map.new()
+
+    if use_stack_ht {
+        for i in 0..draft_dist.len() {
+            let id = draft_dist[i].id
+            let p = draft_dist[i].prob.to_f64()
+            let slot = (((id * 2654435761) >> 24) & 255).to_u64()
+            for _ in 0..256u64 {
+                if ht_ids[slot] == 0xFFFFFFFF || ht_ids[slot] == id {
+                    ht_ids[slot] = id
+                    ht_probs[slot] = p
+                    break
+                }
+                slot = (slot + 1) & 255
+            }
+        }
+    } else {
+        for i in 0..draft_dist.len() {
+            draft_map.insert(draft_dist[i].id, draft_dist[i].prob.to_f64())
         }
     }
+
+    let overlap: f64 = 0.0
+    let target_sum: f64 = 0.0
+    for i in 0..target_dist.len() {
+        let p = target_dist[i].prob.to_f64()
+        target_sum += p
+        let q = if use_stack_ht {
+            draft_table_lookup(ht_ids, ht_probs, target_dist[i].id)
+        } else {
+            draft_map.get(target_dist[i].id) ?? 0.0
+        }
+        if q > 0.0 {
+            overlap += if p < q { p } else { q }
+        }
+    }
+    let res_sum = target_sum - overlap
     if res_sum <= 0.0 {
-        let u = rng.next_f64()
+        let u = rng.next_f64() * target_sum
         let acc: f64 = 0.0
         for i in 0..target_dist.len() {
             acc += target_dist[i].prob.to_f64()
@@ -1258,7 +1446,11 @@ priv fn sample_residual(
     let last_id = fallback_id
     for i in 0..target_dist.len() {
         let p = target_dist[i].prob.to_f64()
-        let q = find_draft_prob(draft_dist, target_dist[i].id)
+        let q = if use_stack_ht {
+            draft_table_lookup(ht_ids, ht_probs, target_dist[i].id)
+        } else {
+            draft_map.get(target_dist[i].id) ?? 0.0
+        }
         if p > q {
             let diff = p - q
             last_id = target_dist[i].id

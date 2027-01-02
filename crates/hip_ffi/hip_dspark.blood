@@ -91,12 +91,30 @@ pub linear struct DsparkDrafter {
     priv blk_act: u64
     priv blk_f16: u64
     priv blk_hidden: u64
-    priv base_logits: u64
+    pub base_logits: u64
     priv markov_state: u64
     priv markov_state_next: u64
     priv markov_vec: u64
     priv prev_tok_dev: u64
-    priv draft_toks_dev: u64
+    pub draft_toks_dev: u64
+    pub draft_max: u64
+    pub draft_z: u64
+    priv draft_gumbel_m: u64
+    priv draft_gumbel_l: u64
+    priv draft_gumbel_keys: u64
+    priv draft_gumbel_ids: u64
+    priv draft_gumbel_done: u64
+    pub verify_part_m: u64
+    pub verify_part_l: u64
+    pub verify_target_max: u64
+    pub verify_target_z: u64
+    pub verify_res_keys: u64
+    pub verify_res_ids: u64
+    pub verify_fb_keys: u64
+    pub verify_fb_ids: u64
+    pub verify_sync: u64
+    pub verify_result: u64
+    pub verify_stoch_params: u64
     priv draft_argmax_vals: u64
     priv draft_argmax_ids: u64
     priv draft_logits_tmp: u64
@@ -110,6 +128,7 @@ pub linear struct DsparkDrafter {
     priv draft_params: u64
     priv draft_graphs_greedy: Vec<u64>
     priv draft_graphs_stoch: Vec<u64>
+    priv draft_graphs_gumbel: Vec<u64>
     priv graph_failed: bool
     priv target_embd_dev: u64
     priv target_output_dev: u64
@@ -252,6 +271,24 @@ pub fn DsparkDrafter.new(
     let o_markov_vec = bump(mut off, rank * 4)
     let o_prev_tok = bump(mut off, 16)
     let o_draft_toks = bump(mut off, max_k * 4)
+    let o_draft_max = bump(mut off, max_k * 4)
+    let o_draft_z = bump(mut off, max_k * 4)
+    let o_dg_m = bump(mut off, 64 * 4)
+    let o_dg_l = bump(mut off, 64 * 4)
+    let o_dg_keys = bump(mut off, 64 * 4)
+    let o_dg_ids = bump(mut off, 64 * 4)
+    let o_dg_done = bump(mut off, 256)
+    let o_vp_m = bump(mut off, mb_blk * 64 * 4)
+    let o_vp_l = bump(mut off, mb_blk * 64 * 4)
+    let o_vt_max = bump(mut off, mb_blk * 4)
+    let o_vt_z = bump(mut off, mb_blk * 4)
+    let o_vr_keys = bump(mut off, 64 * 4)
+    let o_vr_ids = bump(mut off, 64 * 4)
+    let o_vf_keys = bump(mut off, 64 * 4)
+    let o_vf_ids = bump(mut off, 64 * 4)
+    let o_v_sync = bump(mut off, 256)
+    let o_v_result = bump(mut off, 64)
+    let o_v_sparams = bump(mut off, 64)
     let o_d_arg_vals = bump(mut off, 64 * 4)
     let o_d_arg_ids = bump(mut off, 64 * 4)
     let o_d_logits_tmp = bump(mut off, vocab * 4)
@@ -370,6 +407,24 @@ pub fn DsparkDrafter.new(
         }
     }
 
+    let z_dg = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(ctx, scratch_base + o_dg_done, 256)
+    let z_vs = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(ctx, scratch_base + o_v_sync, 256)
+    let z_bad = if z_dg != 0 { z_dg } else { z_vs }
+    redquill_hip_ffi.runtime.check_status(z_bad, "dspark_zero_sync") catch {
+        err => {
+            if nvfp4_base != 0 {
+                let _ = redquill_hip_ffi.runtime.HipRtRaw.free(nvfp4_base)
+            }
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(scratch_base)
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(kv_base)
+            if w2_q8_dev != 0 {
+                let _ = redquill_hip_ffi.runtime.HipRtRaw.free(w2_q8_dev)
+            }
+            redquill_hip_ffi.runtime.release_weights(move weights_map)
+            fail err
+        }
+    }
+
     let sync_st = redquill_hip_ffi.runtime.HipRtRaw.stream_sync(ctx)
     redquill_hip_ffi.runtime.check_status(sync_st, "dspark_init_sync") catch {
         err => {
@@ -436,6 +491,24 @@ pub fn DsparkDrafter.new(
         markov_vec: scratch_base + o_markov_vec
         prev_tok_dev: scratch_base + o_prev_tok
         draft_toks_dev: scratch_base + o_draft_toks
+        draft_max: scratch_base + o_draft_max
+        draft_z: scratch_base + o_draft_z
+        draft_gumbel_m: scratch_base + o_dg_m
+        draft_gumbel_l: scratch_base + o_dg_l
+        draft_gumbel_keys: scratch_base + o_dg_keys
+        draft_gumbel_ids: scratch_base + o_dg_ids
+        draft_gumbel_done: scratch_base + o_dg_done
+        verify_part_m: scratch_base + o_vp_m
+        verify_part_l: scratch_base + o_vp_l
+        verify_target_max: scratch_base + o_vt_max
+        verify_target_z: scratch_base + o_vt_z
+        verify_res_keys: scratch_base + o_vr_keys
+        verify_res_ids: scratch_base + o_vr_ids
+        verify_fb_keys: scratch_base + o_vf_keys
+        verify_fb_ids: scratch_base + o_vf_ids
+        verify_sync: scratch_base + o_v_sync
+        verify_result: scratch_base + o_v_result
+        verify_stoch_params: scratch_base + o_v_sparams
         draft_argmax_vals: scratch_base + o_d_arg_vals
         draft_argmax_ids: scratch_base + o_d_arg_ids
         draft_logits_tmp: scratch_base + o_d_logits_tmp
@@ -449,6 +522,7 @@ pub fn DsparkDrafter.new(
         draft_params: scratch_base + o_draft_params
         draft_graphs_greedy: Vec.filled(5, 0)
         draft_graphs_stoch: Vec.filled(5, 0)
+        draft_graphs_gumbel: Vec.filled(5, 0)
         graph_failed: false
         target_embd_dev
         target_output_dev
@@ -465,7 +539,7 @@ pub fn DsparkDrafter.new(
 }
 
 pub fn DsparkDrafter.close(move d: DsparkDrafter) needs { redquill_hip_ffi.runtime.HipRtRaw } {
-    let DsparkDrafter { weights_map, w2_q8_dev, nvfp4_base, kv_base, scratch_base, draft_graphs_greedy, draft_graphs_stoch, .. } = d
+    let DsparkDrafter { weights_map, w2_q8_dev, nvfp4_base, kv_base, scratch_base, draft_graphs_greedy, draft_graphs_stoch, draft_graphs_gumbel, .. } = d
     for i in 0..draft_graphs_greedy.len() {
         if draft_graphs_greedy[i] != 0 {
             let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(draft_graphs_greedy[i])
@@ -474,6 +548,11 @@ pub fn DsparkDrafter.close(move d: DsparkDrafter) needs { redquill_hip_ffi.runti
     for i in 0..draft_graphs_stoch.len() {
         if draft_graphs_stoch[i] != 0 {
             let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(draft_graphs_stoch[i])
+        }
+    }
+    for i in 0..draft_graphs_gumbel.len() {
+        if draft_graphs_gumbel[i] != 0 {
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(draft_graphs_gumbel[i])
         }
     }
     if nvfp4_base != 0 {
@@ -1046,15 +1125,119 @@ priv fn run_draft_stoch_body(
     }
 }
 
-pub fn DsparkDrafter.draft_greedy(
+priv fn run_draft_gumbel_body(
+    d: DsparkDrafter,
+    anchor_id: u32,
+    pos0: u32,
+    full_pos0: u32,
+    k: u32,
+    inv_temp: f32,
+    seed0: u32,
+    seed1: u32,
+    draft_params: u64,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let cfg = d.config
+    let wbase = d.weights_map.dev_base
+    let d_model = cfg.embedding_length
+    let d_bytes = d_model.to_u64() * 4
+    let rank = cfg.markov_rank
+    let vocab = cfg.vocab_size
+
+    run_draft_backbone(d, anchor_id, pos0, full_pos0, k, draft_params)?
+
+    let f_rnn_ptr = if draft_params != 0 {
+        d.f_rnn_ring
+    } else {
+        let f_rnn_slot = ((pos0 - 1) % FRNN_RING_CAP).to_u64()
+        d.f_rnn_ring + f_rnn_slot * d_bytes
+    }
+    let vocab_bytes = vocab.to_u64() * 4
+
+    for step in 0..k.to_u64() {
+        let hidden_i = d.blk_hidden + (step + 1) * d_bytes
+        let st_in = if (step & 1) == 0 { d.markov_state } else { d.markov_state_next }
+        let st_out = if (step & 1) == 0 { d.markov_state_next } else { d.markov_state }
+        let st_rnn = redquill_hip_ffi.runtime.HipRtRaw.launch_dspark_markov_rnn_step(
+            d.ctx,
+            tref_ptr(wbase, d.weights.markov_w1),
+            tref_ptr(wbase, d.weights.joint_proj_weight),
+            tref_ptr(wbase, d.weights.joint_proj_bias),
+            hidden_i,
+            f_rnn_ptr,
+            draft_params,
+            d.prev_tok_dev,
+            st_in,
+            st_out,
+            d.markov_vec,
+            d_model,
+            rank,
+        )
+        redquill_hip_ffi.runtime.check_status(st_rnn, "dspark_markov_rnn")?
+
+        if d.w2_nv != 0 {
+            let st_gm = redquill_hip_ffi.runtime.HipRtRaw.launch_dspark_markov_sample_gumbel_nvfp4(
+                d.ctx,
+                d.w2_nv,
+                d.w2_sc,
+                tref_ptr(wbase, d.weights.markov_w2_bias),
+                d.base_logits + step * vocab_bytes,
+                d.markov_vec,
+                rank,
+                vocab,
+                cfg.final_logit_softcapping,
+                draft_params,
+                step.to_u32(),
+                inv_temp,
+                seed0,
+                seed1,
+                d.draft_gumbel_m,
+                d.draft_gumbel_l,
+                d.draft_gumbel_keys,
+                d.draft_gumbel_ids,
+                d.draft_gumbel_done,
+                d.draft_max + step * 4,
+                d.draft_z + step * 4,
+                d.draft_toks_dev + step * 4,
+                d.prev_tok_dev,
+            )
+            redquill_hip_ffi.runtime.check_status(st_gm, "dspark_markov_sample_gumbel_nvfp4")?
+        } else {
+            let st_gm = redquill_hip_ffi.runtime.HipRtRaw.launch_dspark_markov_sample_gumbel_q8_0(
+                d.ctx,
+                d.w2_q8_dev,
+                tref_ptr(wbase, d.weights.markov_w2_bias),
+                d.base_logits + step * vocab_bytes,
+                d.markov_vec,
+                rank,
+                vocab,
+                cfg.final_logit_softcapping,
+                draft_params,
+                step.to_u32(),
+                inv_temp,
+                seed0,
+                seed1,
+                d.draft_gumbel_m,
+                d.draft_gumbel_l,
+                d.draft_gumbel_keys,
+                d.draft_gumbel_ids,
+                d.draft_gumbel_done,
+                d.draft_max + step * 4,
+                d.draft_z + step * 4,
+                d.draft_toks_dev + step * 4,
+                d.prev_tok_dev,
+            )
+            redquill_hip_ffi.runtime.check_status(st_gm, "dspark_markov_sample_gumbel_q8_0")?
+        }
+    }
+}
+
+pub fn DsparkDrafter.draft_greedy_gpu_only(
     mut d: DsparkDrafter,
     anchor_id: u32,
     pos0: u32,
     full_pos0: u32,
     k: u32,
-    mut out_tokens: Vec<u32>,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
-    out_tokens.clear()
     if k == 0 || pos0 == 0 {
         return
     }
@@ -1121,13 +1304,106 @@ pub fn DsparkDrafter.draft_greedy(
         redquill_hip_ffi.runtime.check_status(st_p, "dspark_init_prev_tok")?
         run_draft_greedy_body(d, anchor_id, pos0, full_pos0, k, 0)?
     }
+}
 
+pub fn DsparkDrafter.draft_greedy(
+    mut d: DsparkDrafter,
+    anchor_id: u32,
+    pos0: u32,
+    full_pos0: u32,
+    k: u32,
+    mut out_tokens: Vec<u32>,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    out_tokens.clear()
+    if k == 0 || pos0 == 0 {
+        return
+    }
+    d.draft_greedy_gpu_only(anchor_id, pos0, full_pos0, k)?
     let k_u64 = k.to_u64()
     let host_toks: Vec<u32> = Vec.filled(k_u64, 0)
     let st_d2h = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_u32_slice(d.ctx, d.draft_toks_dev, mut host_toks.slice_mut(0, k_u64))
     redquill_hip_ffi.runtime.check_status(st_d2h, "dspark_d2h_draft_toks")?
     for i in 0..k_u64 {
         out_tokens.push(host_toks[i])
+    }
+}
+
+pub fn DsparkDrafter.draft_gumbel_gpu_only(
+    mut d: DsparkDrafter,
+    anchor_id: u32,
+    pos0: u32,
+    full_pos0: u32,
+    k: u32,
+    temperature: f32,
+    seed0: u32,
+    seed1: u32,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    if k == 0 || pos0 == 0 {
+        return
+    }
+    let rank = d.config.markov_rank
+    let inv_temp: f32 = if temperature > 0.0 { 1.0 / temperature } else { 1.0 }
+    let f_rnn_slot = (pos0 - 1) % FRNN_RING_CAP
+
+    if k >= 1 && k <= 5 {
+        let st_dp = redquill_hip_ffi.runtime.HipRtRaw.launch_set_draft_params(
+            d.ctx,
+            d.draft_params,
+            d.prev_tok_dev,
+            d.markov_state,
+            rank,
+            anchor_id,
+            pos0,
+            full_pos0,
+            f_rnn_slot,
+            std.f32.to_bits(inv_temp),
+            seed0, seed1, 0, 0, 0,
+        )
+        redquill_hip_ffi.runtime.check_status(st_dp, "dspark_set_draft_params")?
+
+        let gi = (k - 1).to_u64()
+        let existing = d.draft_graphs_gumbel[gi]
+        if existing != 0 {
+            let st_gl = redquill_hip_ffi.runtime.HipRtRaw.graph_launch(d.ctx, existing)
+            redquill_hip_ffi.runtime.check_status(st_gl, "dspark_graph_launch_gumbel")?
+        } else if !d.graph_failed {
+            let st_bc = redquill_hip_ffi.runtime.HipRtRaw.graph_begin_capture(d.ctx)
+            if st_bc == 0 {
+                let cap_res = try run_draft_gumbel_body(d, anchor_id, pos0, full_pos0, k, inv_temp, seed0, seed1, d.draft_params)
+                let exec: u64 = 0
+                let st_ec = redquill_hip_ffi.runtime.HipRtRaw.graph_end_capture(d.ctx, mut exec)
+                match move cap_res {
+                    .Err(err) => {
+                        if exec != 0 {
+                            let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(exec)
+                        }
+                        d.graph_failed = true
+                        fail err
+                    }
+                    .Ok(_) => {}
+                }
+                if st_ec == 0 && exec != 0 {
+                    d.draft_graphs_gumbel[gi] = exec
+                    let st_gl = redquill_hip_ffi.runtime.HipRtRaw.graph_launch(d.ctx, exec)
+                    redquill_hip_ffi.runtime.check_status(st_gl, "dspark_graph_launch_gumbel")?
+                } else {
+                    d.graph_failed = true
+                    run_draft_gumbel_body(d, anchor_id, pos0, full_pos0, k, inv_temp, seed0, seed1, d.draft_params)?
+                }
+            } else {
+                d.graph_failed = true
+                run_draft_gumbel_body(d, anchor_id, pos0, full_pos0, k, inv_temp, seed0, seed1, d.draft_params)?
+            }
+        } else {
+            run_draft_gumbel_body(d, anchor_id, pos0, full_pos0, k, inv_temp, seed0, seed1, d.draft_params)?
+        }
+    } else {
+        let st_z = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(d.ctx, d.markov_state, rank.to_u64() * 4)
+        redquill_hip_ffi.runtime.check_status(st_z, "dspark_zero_markov_state")?
+        let init_prev: [u32; 1] = [anchor_id]
+        let st_p = redquill_hip_ffi.runtime.HipRtRaw.memcpy_h2d_u32(d.ctx, d.prev_tok_dev, init_prev)
+        redquill_hip_ffi.runtime.check_status(st_p, "dspark_init_prev_tok")?
+        run_draft_gumbel_body(d, anchor_id, pos0, full_pos0, k, inv_temp, seed0, seed1, 0)?
     }
 }
 

@@ -122,6 +122,7 @@ priv struct PrefillArena {
     attn_split_l: u64
     attn_split_o: u64
     verify_params: u64
+    mb_sync: u64
 }
 
 priv const MAX_PREFIX_CHECKPOINTS: u64 = 8
@@ -2408,8 +2409,16 @@ priv fn ensure_prefill_arena(mut e: HipEngine) needs { redquill_hip_ffi.runtime.
     let o_pa_split_l = bump(mut off, 8 * n_head * 16 * 4)
     let o_pa_split_o = bump(mut off, 8 * n_head * 16 * d_h * 4)
     let o_verify_params = bump(mut off, 64)
+    let o_mb_sync = bump(mut off, 4096)
 
     let base = redquill_hip_ffi.runtime.alloc_dev(off, "prefill_arena")?
+    let st_ms = redquill_hip_ffi.runtime.HipRtRaw.memset_zero(e.ctx, base + o_mb_sync, 4096)
+    redquill_hip_ffi.runtime.check_status(st_ms, "memset_mb_sync") catch {
+        err => {
+            let _ = redquill_hip_ffi.runtime.HipRtRaw.free(base)
+            fail err
+        }
+    }
     let pa = PrefillArena {
         base
         size: off
@@ -2458,6 +2467,7 @@ priv fn ensure_prefill_arena(mut e: HipEngine) needs { redquill_hip_ffi.runtime.
         attn_split_l: base + o_pa_split_l
         attn_split_o: base + o_pa_split_o
         verify_params: base + o_verify_params
+        mb_sync: base + o_mb_sync
     }
     e.prefill = .Some(pa)
     e.stats.prefill_bytes = off
@@ -2475,12 +2485,21 @@ priv fn run_layer_batch(
     pos0: u32,
     full_pos0: u32,
     m_tokens: u32,
+    cur_in: u64,
+    cur_out: u64,
+    blocks_ptr: u64,
+    block_dup_stride_floats: u64,
+    block_dup_count: u32,
     mut n_blocks: u32,
     has_loop: bool,
     loop_idx: u64,
+    bank_blocks: u64,
+    bank_n_blocks: u32,
+    bank_cur: u64,
     conv_snaps: u64,
     snap_stride_floats: u64,
     verify_params: u64,
+    tap_dst: u64,
 ) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
     let cfg = e.config
     let ctx = e.ctx
@@ -2500,6 +2519,7 @@ priv fn run_layer_batch(
     let d_rel = cfg.relative_length
     let eps = cfg.rms_norm_eps
     let is_swa = cfg.sliding_window_pattern[ip.to_u64()]
+    let is_mb = m_tokens <= 8
 
     let inp_q = pa.inp_qkv
     let inp_k = pa.inp_qkv + chunk_bytes
@@ -2508,22 +2528,107 @@ priv fn run_layer_batch(
     let x_q_ptr = pa.x_q
     let x_k_ptr = pa.x_k
     let x_v_ptr = pa.x_v
+    let inp_sa_ptr = pa.inp_sa
 
     if layer.attn_res_query is .Some(qref) {
-        if is_swa {
+        if is_mb {
+            if has_loop {
+                let ll = e.weights.loop_layers[loop_idx]
+                let mix_nq: u32 = if is_swa { 1 } else { 3 }
+                let mix_rep3: u32 = if is_swa { 1 } else { 0 }
+                let st_pair = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_pair_mb(
+                    ctx,
+                    bank_blocks, bank_n_blocks, bank_cur, tref_ptr(wbase, ll.msg_query), 4, pa.loop_msgs,
+                    blocks_ptr, n_blocks, cur_in, tref_ptr(wbase, qref), mix_nq, pa.inp_qkv, pa.inp_sa, mix_rep3,
+                    m_tokens, d_model, eps,
+                )
+                redquill_hip_ffi.runtime.check_status(st_pair, "attn_res_mix_pair_mb")?
+                let nw0: u64 = 0
+                let nw1: u64 = 0
+                let nw2: u64 = 0
+                match layer.kind {
+                    .Swa { attn_norm } => {
+                        let nw = tref_ptr(wbase, attn_norm)
+                        nw0 = nw
+                        nw1 = nw
+                        nw2 = nw
+                    }
+                    .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
+                        nw0 = tref_ptr(wbase, attn_q_inp_norm)
+                        nw1 = tref_ptr(wbase, attn_k_inp_norm)
+                        nw2 = tref_ptr(wbase, attn_v_inp_norm)
+                    }
+                }
+                let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_batch(
+                    ctx,
+                    pa.inp_qkv,
+                    pa.loop_msgs,
+                    loop_down_ptr(e, loop_idx, 0),
+                    loop_down_ptr(e, loop_idx, 1),
+                    loop_down_ptr(e, loop_idx, 2),
+                    loop_gain_ptr(e, loop_idx, 0),
+                    loop_gain_ptr(e, loop_idx, 1),
+                    loop_gain_ptr(e, loop_idx, 2),
+                    loop_forget_ptr(e, loop_idx, 0),
+                    loop_forget_ptr(e, loop_idx, 1),
+                    loop_forget_ptr(e, loop_idx, 2),
+                    pa.loop_h,
+                    nw0, nw1, nw2,
+                    pa.x_q, pa.x_k, pa.x_v,
+                    0,
+                    pa.mb_sync + 384,
+                    3,
+                    m_tokens,
+                    d_model,
+                    cfg.loop_gate_rank,
+                    eps,
+                    loop_is_bf16_u32(e),
+                )
+                redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_mb_qkv")?
+            } else if is_swa {
+                match layer.kind {
+                    .Swa { attn_norm } => {
+                        let nw = tref_ptr(wbase, attn_norm)
+                        let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_mb(
+                            ctx, blocks_ptr, n_blocks, cur_in, tref_ptr(wbase, qref), 1, m_tokens, d_model, eps,
+                            pa.x_q, 0, 0, 0, pa.inp_sa, nw, 0, 0, 0, 0,
+                        )
+                        redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_mb_swa_norm")?
+                        x_k_ptr = pa.x_q
+                        x_v_ptr = pa.x_q
+                    }
+                    .Full { .. } => {}
+                }
+            } else {
+                match layer.kind {
+                    .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
+                        let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_mb(
+                            ctx, blocks_ptr, n_blocks, cur_in, tref_ptr(wbase, qref), 3, m_tokens, d_model, eps,
+                            pa.x_q, pa.x_k, pa.x_v, 0, pa.inp_sa,
+                            tref_ptr(wbase, attn_q_inp_norm),
+                            tref_ptr(wbase, attn_k_inp_norm),
+                            tref_ptr(wbase, attn_v_inp_norm),
+                            0, 0,
+                        )
+                        redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_mb_full_norm")?
+                    }
+                    .Swa { .. } => {}
+                }
+            }
+        } else if is_swa {
             match layer.kind {
                 .Swa { attn_norm } => {
                     let nw = tref_ptr(wbase, attn_norm)
                     if !has_loop {
                         let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-                            ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, qref), 1, m_tokens, d_model, eps, pa.x_q, pa.inp_sa, nw, 0, 0,
+                            ctx, blocks_ptr, n_blocks, cur_in, tref_ptr(wbase, qref), 1, m_tokens, d_model, eps, pa.x_q, pa.inp_sa, nw, 0, 0,
                         )
                         redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_batch_swa_norm")?
                         x_k_ptr = pa.x_q
                         x_v_ptr = pa.x_q
                     } else {
                         let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-                            ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, qref), 1, m_tokens, d_model, eps, inp_q, pa.inp_sa, 0, 1, 0,
+                            ctx, blocks_ptr, n_blocks, cur_in, tref_ptr(wbase, qref), 1, m_tokens, d_model, eps, inp_q, pa.inp_sa, 0, 1, 0,
                         )
                         redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_batch_swa_rep3")?
                         let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_batch(
@@ -2540,6 +2645,7 @@ priv fn run_layer_batch(
                             loop_forget_ptr(e, loop_idx, 1),
                             loop_forget_ptr(e, loop_idx, 2),
                             pa.loop_h,
+                            0, 0, 0, 0, 0, 0, 0, 0,
                             3,
                             m_tokens,
                             d_model,
@@ -2558,7 +2664,7 @@ priv fn run_layer_batch(
             }
         } else {
             let st = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-                ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, qref), 3, m_tokens, d_model, eps, pa.inp_qkv, pa.inp_sa, 0, 0, 0,
+                ctx, blocks_ptr, n_blocks, cur_in, tref_ptr(wbase, qref), 3, m_tokens, d_model, eps, pa.inp_qkv, pa.inp_sa, 0, 0, 0,
             )
             redquill_hip_ffi.runtime.check_status(st, "attn_res_mix_batch_full")?
             if has_loop {
@@ -2576,6 +2682,7 @@ priv fn run_layer_batch(
                     loop_forget_ptr(e, loop_idx, 1),
                     loop_forget_ptr(e, loop_idx, 2),
                     pa.loop_h,
+                    0, 0, 0, 0, 0, 0, 0, 0,
                     3,
                     m_tokens,
                     d_model,
@@ -2602,13 +2709,17 @@ priv fn run_layer_batch(
             }
         }
     } else {
-        let st_sa = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, pa.inp_sa, m_tokens * d_model)
-        redquill_hip_ffi.runtime.check_status(st_sa, "copy_inp_sa_batch")?
+        if is_mb {
+            inp_sa_ptr = cur_in
+        } else {
+            let st_sa = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, cur_in, pa.inp_sa, m_tokens * d_model)
+            redquill_hip_ffi.runtime.check_status(st_sa, "copy_inp_sa_batch")?
+        }
         match layer.kind {
             .Swa { attn_norm } => {
                 let nw = tref_ptr(wbase, attn_norm)
                 let stq = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_batch(
-                    ctx, pa.cur, pa.cur, pa.cur, nw, nw, nw, m_tokens, 1, d_model, eps, pa.x_q, pa.x_q, pa.x_q,
+                    ctx, cur_in, cur_in, cur_in, nw, nw, nw, m_tokens, 1, d_model, eps, pa.x_q, pa.x_q, pa.x_q,
                 )
                 redquill_hip_ffi.runtime.check_status(stq, "rmsnorm_batch_l0")?
                 x_k_ptr = pa.x_q
@@ -2617,7 +2728,7 @@ priv fn run_layer_batch(
             .Full { attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm, .. } => {
                 let st_n3 = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_batch(
                     ctx,
-                    pa.cur, pa.cur, pa.cur,
+                    cur_in, cur_in, cur_in,
                     tref_ptr(wbase, attn_q_inp_norm),
                     tref_ptr(wbase, attn_k_inp_norm),
                     tref_ptr(wbase, attn_v_inp_norm),
@@ -2650,7 +2761,7 @@ priv fn run_layer_batch(
         }
     }
 
-    if m_tokens <= 8 {
+    if is_mb {
         let st_qkvgr = redquill_hip_ffi.runtime.HipRtRaw.launch_gemm_q8_0_qkvgr_bf16_mb(
             ctx,
             tref_ptr(wbase, layer.wq),
@@ -2737,24 +2848,25 @@ priv fn run_layer_batch(
     redquill_hip_ffi.runtime.check_status(st_qk, "qk_conv_batch")?
 
     let rel_extent: u32 = if is_swa { cfg.sliding_window } else { cfg.relative_extent }
+    let attn_sync_ptr: u64 = if is_mb { pa.mb_sync + 64 } else { 0 }
     let st_attn = redquill_hip_ffi.runtime.HipRtRaw.launch_relbias_sink_attn_gate_batch(
         ctx,
         pa.q_cur, pa.r_cur, pa.sinks, tref_ptr(wbase, layer.rel_bias),
         kv.k_ptr, kv.v_ptr, pa.gate_vec, e.scratch.key_pos, verify_params,
         pos0, full_pos0, m_tokens, is_swa_u32, cfg.sliding_window, kv.capacity, kv_is_q8, rel_extent,
-        n_head, n_head_kv, d_h, d_rel, pa.attn_split_m, pa.attn_split_l, pa.attn_split_o, pa.attn_o,
+        n_head, n_head_kv, d_h, d_rel, pa.attn_split_m, pa.attn_split_l, pa.attn_split_o, attn_sync_ptr, pa.attn_o,
     )
     redquill_hip_ffi.runtime.check_status(st_attn, "attn_batch")?
 
-    let block_stride_bytes: u64 = if m_tokens <= 8 { chunk_bytes } else { chunk_bytes / 2 }
+    let block_stride_bytes: u64 = if is_mb { chunk_bytes } else { chunk_bytes / 2 }
     let block_dst: u64 = if ip % cfg.attn_res_block_size == 0 {
-        let bd = pa.blocks + n_blocks.to_u64() * block_stride_bytes
+        let bd = blocks_ptr + n_blocks.to_u64() * block_stride_bytes
         n_blocks += 1
         bd
     } else {
         0
     }
-    if m_tokens <= 8 {
+    if is_mb {
         let st_wo = redquill_hip_ffi.runtime.HipRtRaw.launch_gemm_q8_0_postconv_mb(
             ctx,
             tref_ptr(wbase, layer.wo),
@@ -2766,11 +2878,52 @@ priv fn run_layer_batch(
             conv.attn_post_ptr,
             snap_ap,
             snap_stride_floats,
-            pa.inp_sa,
+            inp_sa_ptr,
             block_dst,
+            block_dup_stride_floats,
+            block_dup_count,
             pa.ffn_inp,
         )
         redquill_hip_ffi.runtime.check_status(st_wo, "gemm_mb_wo_postconv")?
+        if has_loop {
+            let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_mb(
+                ctx, blocks_ptr, n_blocks, pa.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, m_tokens, d_model, eps,
+                pa.moe_mix, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            )
+            redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_mb_ffn")?
+            let wd3 = loop_down_ptr(e, loop_idx, 3)
+            let wg3 = loop_gain_ptr(e, loop_idx, 3)
+            let wf3 = loop_forget_ptr(e, loop_idx, 3)
+            let fnw = tref_ptr(wbase, layer.ffn_norm)
+            let lc_out_f16: u64 = if layer.ffn_gate_up_exps.dtype == .Nvfp4 { pa.moe_in_f16 } else { 0 }
+            let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_batch(
+                ctx,
+                pa.moe_mix,
+                pa.loop_msgs + 3 * chunk_bytes,
+                wd3, wd3, wd3,
+                wg3, wg3, wg3,
+                wf3, wf3, wf3,
+                pa.loop_h,
+                fnw, fnw, fnw,
+                pa.moe_in, pa.moe_in, pa.moe_in,
+                lc_out_f16,
+                pa.mb_sync + 384,
+                1,
+                m_tokens,
+                d_model,
+                cfg.loop_gate_rank,
+                eps,
+                loop_is_bf16_u32(e),
+            )
+            redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_mb_ffn")?
+        } else {
+            let ffn_out_f16: u64 = if layer.ffn_gate_up_exps.dtype == .Nvfp4 { pa.moe_in_f16 } else { 0 }
+            let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_mb(
+                ctx, blocks_ptr, n_blocks, pa.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, m_tokens, d_model, eps,
+                pa.moe_in, 0, 0, ffn_out_f16, 0, tref_ptr(wbase, layer.ffn_norm), 0, 0, 0, 0,
+            )
+            redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_mb_ffn_norm")?
+        }
     } else {
         let st_wo = redquill_hip_ffi.runtime.HipRtRaw.launch_gemm_batch(ctx, layer.wo.dtype.ggml_id(), tref_ptr(wbase, layer.wo), pa.attn_o, m_tokens, d_model, q_dim, pa.wo_raw)
         redquill_hip_ffi.runtime.check_status(st_wo, "gemm_batch_wo")?
@@ -2784,53 +2937,57 @@ priv fn run_layer_batch(
             conv.attn_post_ptr,
             snap_ap,
             snap_stride_floats,
-            pa.inp_sa,
+            inp_sa_ptr,
             block_dst,
             pa.ffn_inp,
         )
         redquill_hip_ffi.runtime.check_status(st_pc, "shortconv_post_batch")?
-    }
 
-    if has_loop {
-        let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-            ctx, pa.blocks, n_blocks, pa.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, m_tokens, d_model, eps, pa.moe_mix, 0, 0, 0, 0,
-        )
-        redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_batch_ffn")?
-        let wd3 = loop_down_ptr(e, loop_idx, 3)
-        let wg3 = loop_gain_ptr(e, loop_idx, 3)
-        let wf3 = loop_forget_ptr(e, loop_idx, 3)
-        let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_batch(
-            ctx,
-            pa.moe_mix,
-            pa.loop_msgs + 3 * chunk_bytes,
-            wd3, wd3, wd3,
-            wg3, wg3, wg3,
-            wf3, wf3, wf3,
-            pa.loop_h,
-            1,
-            m_tokens,
-            d_model,
-            cfg.loop_gate_rank,
-            eps,
-            loop_is_bf16_u32(e),
-        )
-        redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_batch_ffn")?
-        let fnw = tref_ptr(wbase, layer.ffn_norm)
-        let st_fn = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_batch(
-            ctx, pa.moe_mix, pa.moe_mix, pa.moe_mix, fnw, fnw, fnw, m_tokens, 1, d_model, eps, pa.moe_in, pa.moe_in, pa.moe_in,
-        )
-        redquill_hip_ffi.runtime.check_status(st_fn, "rmsnorm_batch_ffn")?
-    } else {
-        let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-            ctx, pa.blocks, n_blocks, pa.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, m_tokens, d_model, eps, pa.moe_in, 0, tref_ptr(wbase, layer.ffn_norm), 0, 0,
-        )
-        redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_batch_ffn_norm")?
+        if has_loop {
+            let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
+                ctx, blocks_ptr, n_blocks, pa.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, m_tokens, d_model, eps, pa.moe_mix, 0, 0, 0, 0,
+            )
+            redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_batch_ffn")?
+            let wd3 = loop_down_ptr(e, loop_idx, 3)
+            let wg3 = loop_gain_ptr(e, loop_idx, 3)
+            let wf3 = loop_forget_ptr(e, loop_idx, 3)
+            let st_lc = redquill_hip_ffi.runtime.HipRtRaw.launch_loop_ctrl_batch(
+                ctx,
+                pa.moe_mix,
+                pa.loop_msgs + 3 * chunk_bytes,
+                wd3, wd3, wd3,
+                wg3, wg3, wg3,
+                wf3, wf3, wf3,
+                pa.loop_h,
+                0, 0, 0, 0, 0, 0, 0, 0,
+                1,
+                m_tokens,
+                d_model,
+                cfg.loop_gate_rank,
+                eps,
+                loop_is_bf16_u32(e),
+            )
+            redquill_hip_ffi.runtime.check_status(st_lc, "loop_ctrl_batch_ffn")?
+            let fnw = tref_ptr(wbase, layer.ffn_norm)
+            let st_fn = redquill_hip_ffi.runtime.HipRtRaw.launch_rmsnorm_weighted_batch(
+                ctx, pa.moe_mix, pa.moe_mix, pa.moe_mix, fnw, fnw, fnw, m_tokens, 1, d_model, eps, pa.moe_in, pa.moe_in, pa.moe_in,
+            )
+            redquill_hip_ffi.runtime.check_status(st_fn, "rmsnorm_batch_ffn")?
+        } else {
+            let st_fmix = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
+                ctx, blocks_ptr, n_blocks, pa.ffn_inp, tref_ptr(wbase, layer.ffn_res_query), 1, m_tokens, d_model, eps, pa.moe_in, 0, tref_ptr(wbase, layer.ffn_norm), 0, 0,
+            )
+            redquill_hip_ffi.runtime.check_status(st_fmix, "attn_res_mix_batch_ffn_norm")?
+        }
     }
 
     let n_exp_u64 = cfg.expert_count.to_u64()
     let gu_stride = (layer.ffn_gate_up_exps.end - layer.ffn_gate_up_exps.start) / n_exp_u64
     let down_stride = (layer.ffn_down_exps.end - layer.ffn_down_exps.start) / n_exp_u64
 
+    let moe_router_done: u64 = if is_mb { pa.mb_sync } else { 0 }
+    let moe_sync_ptr: u64 = if is_mb { pa.mb_sync + 256 } else { 0 }
+    let skip_f16: u32 = if is_mb { 1 } else { 0 }
     let st_moe = redquill_hip_ffi.runtime.HipRtRaw.launch_moe_batch(
         ctx,
         layer.ffn_gate_up_exps.dtype.ggml_id(),
@@ -2860,7 +3017,11 @@ priv fn run_layer_batch(
         snap_fp,
         snap_stride_floats,
         pa.ffn_inp,
-        pa.cur,
+        cur_out,
+        tap_dst,
+        moe_router_done,
+        moe_sync_ptr,
+        skip_f16,
         m_tokens,
         d_model,
         cfg.expert_feed_forward_length,
@@ -2944,121 +3105,252 @@ priv fn enqueue_cur_batch_body(
         v_logits = d.verify_logits
     }
     let tap_plane_bytes = PREFILL_MAX_BATCH.to_u64() * d_model.to_u64() * 4
-
-    let n_blocks: u32 = 0
-    for ip in 0..cfg.loop_start {
-        if taps_buf != 0 && ip == 5 {
-            let st_t0 = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, taps_buf, chunk_elems)
-            redquill_hip_ffi.runtime.check_status(st_t0, "copy_tap_0_batch")?
-        }
-        run_layer_batch(e, pa, ip, ip, pos0, full_pos0, m_tokens, mut n_blocks, false, 0, conv_snaps, snap_stride_floats, verify_params)?
-    }
-
-    let st_pc = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, pa.prelude, chunk_elems)
-    redquill_hip_ffi.runtime.check_status(st_pc, "copy_prelude_cur_batch")?
-    let block_chunk_elems = if m_tokens <= 8 { chunk_elems } else { chunk_elems / 2 }
-    let block_chunk_bytes = if m_tokens <= 8 { chunk_bytes } else { chunk_bytes / 2 }
-    if n_blocks > 0 {
-        let st_pb = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.blocks, pa.prelude_blocks, n_blocks * block_chunk_elems)
-        redquill_hip_ffi.runtime.check_status(st_pb, "copy_prelude_blocks_batch")?
-    }
-    let n_prelude_blocks = n_blocks
-    let core_len = cfg.loop_end - cfg.loop_start
-
-    for pass in 0..cfg.loop_count {
-        let n_bank: u32 = 0
-        if pass > 0 {
-            let start_idx = n_prelude_blocks + 1
-            if n_blocks > start_idx {
-                n_bank = n_blocks - start_idx
-                let st_bk = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(
-                    ctx,
-                    pa.blocks + start_idx.to_u64() * block_chunk_bytes,
-                    pa.bank,
-                    n_bank * block_chunk_elems,
-                )
-                redquill_hip_ffi.runtime.check_status(st_bk, "copy_bank_batch")?
-            }
-            let st_bo = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, pa.bank_out, chunk_elems)
-            redquill_hip_ffi.runtime.check_status(st_bo, "copy_bank_out_batch")?
-            let st_rc = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.prelude, pa.cur, chunk_elems)
-            redquill_hip_ffi.runtime.check_status(st_rc, "restore_prelude_cur_batch")?
-            if n_prelude_blocks > 0 {
-                let st_rb = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.prelude_blocks, pa.blocks, n_prelude_blocks * block_chunk_elems)
-                redquill_hip_ffi.runtime.check_status(st_rb, "restore_prelude_blocks_batch")?
-            }
-            n_blocks = n_prelude_blocks
-        }
-
-        for ip in cfg.loop_start..cfg.loop_end {
-            if taps_buf != 0 && pass == 1 && ip == 11 {
-                let st_t1 = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, taps_buf + tap_plane_bytes, chunk_elems)
-                redquill_hip_ffi.runtime.check_status(st_t1, "copy_tap_1_batch")?
-            }
-            if taps_buf != 0 && pass == 2 && ip == 17 {
-                let st_t2 = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, taps_buf + 2 * tap_plane_bytes, chunk_elems)
-                redquill_hip_ffi.runtime.check_status(st_t2, "copy_tap_2_batch")?
-            }
-            let slot = if pass == 0 {
-                ip
-            } else {
-                cfg.block_count + (pass - 1) * core_len + (ip - cfg.loop_start)
-            }
-            if pass == 0 {
-                run_layer_batch(e, pa, slot, ip, pos0, full_pos0, m_tokens, mut n_blocks, false, 0, conv_snaps, snap_stride_floats, verify_params)?
-            } else {
-                let lidx = (ip - cfg.loop_start).to_u64()
-                let st_msg = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-                    ctx,
-                    pa.bank,
-                    n_bank,
-                    pa.bank_out,
-                    tref_ptr(wbase, e.weights.loop_layers[lidx].msg_query),
-                    4,
-                    m_tokens,
-                    d_model,
-                    eps,
-                    pa.loop_msgs,
-                    0,
-                    0,
-                    0,
-                    0,
-                )
-                redquill_hip_ffi.runtime.check_status(st_msg, "attn_res_mix_batch_loop_msg")?
-                run_layer_batch(e, pa, slot, ip, pos0, full_pos0, m_tokens, mut n_blocks, true, lidx, conv_snaps, snap_stride_floats, verify_params)?
-            }
-        }
-    }
-
-    for ip in cfg.loop_end..cfg.block_count {
-        run_layer_batch(e, pa, ip, ip, pos0, full_pos0, m_tokens, mut n_blocks, false, 0, conv_snaps, snap_stride_floats, verify_params)?
-    }
-
     let need_all_out = taps_buf != 0 || head_mode is .AllArgmax || head_mode is .AllLogits
-    if head_mode is .None && !need_all_out {
-        return
-    }
-    if head_mode is .AllNormedToWoRaw {
-        let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-            ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps, pa.wo_raw, 0, tref_ptr(wbase, e.weights.output_norm), 0, 2,
-        )
-        redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_batch_output_norm_woraw")?
-        return
-    }
+    let need_out_norm = !(head_mode is .None) || need_all_out
+    let tap3_ptr: u64 = 0
+    let last_normed_ptr: u64 = 0
 
-    let tap3_ptr = taps_buf + 3 * tap_plane_bytes
-    let last_normed_ptr = if need_all_out {
-        let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-            ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps, tap3_ptr, 0, tref_ptr(wbase, e.weights.output_norm), 0, 2,
-        )
-        redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_batch_output_norm_all")?
-        tap3_ptr + (m_u64 - 1) * d_model.to_u64() * 4
+    if m_tokens <= 8 {
+        let max_blocks = (cfg.block_count / cfg.attn_res_block_size + 2).to_u64()
+        let cur_pass_stride = align_up_256(chunk_bytes)
+        let blocks_pass_stride = align_up_256(max_blocks * chunk_bytes)
+        let dup_stride_floats = blocks_pass_stride / 4
+        let n_pass_dup: u32 = if cfg.loop_count > 0 { cfg.loop_count } else { 1 }
+        let cur_p0 = pa.cur
+        let blocks_p0 = pa.blocks
+        let n_blocks: u32 = 0
+
+        for ip in 0..cfg.loop_start {
+            let is_last_pre = ip + 1 == cfg.loop_start
+            let cur_out = if is_last_pre { pa.prelude } else { cur_p0 }
+            let tap_dst: u64 = if taps_buf != 0 && ip == 4 { taps_buf } else { 0 }
+            run_layer_batch(
+                e, pa, ip, ip, pos0, full_pos0, m_tokens,
+                cur_p0, cur_out, blocks_p0, dup_stride_floats, n_pass_dup,
+                mut n_blocks, false, 0, 0, 0, 0, conv_snaps, snap_stride_floats, verify_params, tap_dst,
+            )?
+        }
+
+        let n_prelude_blocks = n_blocks
+        let core_len = cfg.loop_end - cfg.loop_start
+        let last_pass_idx = if cfg.loop_count > 0 { cfg.loop_count - 1 } else { 0 }
+
+        for pass in 0..cfg.loop_count {
+            let blocks_p = pa.blocks + pass.to_u64() * blocks_pass_stride
+            let cur_p = pa.cur + pass.to_u64() * cur_pass_stride
+            let bank_ptr: u64 = 0
+            let bank_cur_ptr: u64 = 0
+            let n_bank: u32 = 0
+            if pass > 0 {
+                let prev_blocks = pa.blocks + (pass - 1).to_u64() * blocks_pass_stride
+                let start_idx = n_prelude_blocks + 1
+                if n_blocks > start_idx {
+                    n_bank = n_blocks - start_idx
+                    bank_ptr = prev_blocks + start_idx.to_u64() * chunk_bytes
+                }
+                bank_cur_ptr = pa.cur + (pass - 1).to_u64() * cur_pass_stride
+                n_blocks = n_prelude_blocks
+            }
+
+            for ip in cfg.loop_start..cfg.loop_end {
+                let cur_in = if ip == cfg.loop_start { pa.prelude } else { cur_p }
+                let tap_dst: u64 = if taps_buf != 0 && pass == 1 && ip == 10 {
+                    taps_buf + tap_plane_bytes
+                } else if taps_buf != 0 && pass == 2 && ip == 16 {
+                    taps_buf + 2 * tap_plane_bytes
+                } else {
+                    0
+                }
+                let slot = if pass == 0 {
+                    ip
+                } else {
+                    cfg.block_count + (pass - 1) * core_len + (ip - cfg.loop_start)
+                }
+                if pass == 0 {
+                    run_layer_batch(
+                        e, pa, slot, ip, pos0, full_pos0, m_tokens,
+                        cur_in, cur_p, blocks_p, dup_stride_floats, 1,
+                        mut n_blocks, false, 0, 0, 0, 0, conv_snaps, snap_stride_floats, verify_params, tap_dst,
+                    )?
+                } else {
+                    let lidx = (ip - cfg.loop_start).to_u64()
+                    run_layer_batch(
+                        e, pa, slot, ip, pos0, full_pos0, m_tokens,
+                        cur_in, cur_p, blocks_p, dup_stride_floats, 1,
+                        mut n_blocks, true, lidx, bank_ptr, n_bank, bank_cur_ptr, conv_snaps, snap_stride_floats, verify_params, tap_dst,
+                    )?
+                }
+            }
+        }
+
+        let coda_blocks = pa.blocks + last_pass_idx.to_u64() * blocks_pass_stride
+        let coda_cur = pa.cur + last_pass_idx.to_u64() * cur_pass_stride
+        for ip in cfg.loop_end..cfg.block_count {
+            run_layer_batch(
+                e, pa, ip, ip, pos0, full_pos0, m_tokens,
+                coda_cur, coda_cur, coda_blocks, dup_stride_floats, 1,
+                mut n_blocks, false, 0, 0, 0, 0, conv_snaps, snap_stride_floats, verify_params, 0,
+            )?
+        }
+
+        if !need_out_norm {
+            return
+        }
+        if head_mode is .AllNormedToWoRaw {
+            let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_mb(
+                ctx, coda_blocks, n_blocks, coda_cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps,
+                pa.wo_raw, 0, 0, 0, 0, tref_ptr(wbase, e.weights.output_norm), 0, 0, 0, 2,
+            )
+            redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_mb_output_norm_woraw")?
+            return
+        }
+        tap3_ptr = taps_buf + 3 * tap_plane_bytes
+        last_normed_ptr = if need_all_out {
+            let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_mb(
+                ctx, coda_blocks, n_blocks, coda_cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps,
+                tap3_ptr, 0, 0, 0, 0, tref_ptr(wbase, e.weights.output_norm), 0, 0, 0, 2,
+            )
+            redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_mb_output_norm_all")?
+            tap3_ptr + (m_u64 - 1) * d_model.to_u64() * 4
+        } else {
+            let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_mb(
+                ctx, coda_blocks, n_blocks, coda_cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps,
+                s.out_normed, 0, 0, 0, 0, tref_ptr(wbase, e.weights.output_norm), 0, 0, 0, 1,
+            )
+            redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_mb_output_norm")?
+            s.out_normed
+        }
     } else {
-        let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
-            ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps, s.out_normed, 0, tref_ptr(wbase, e.weights.output_norm), 0, 1,
-        )
-        redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_batch_output_norm")?
-        s.out_normed
+        let n_blocks: u32 = 0
+        for ip in 0..cfg.loop_start {
+            if taps_buf != 0 && ip == 5 {
+                let st_t0 = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, taps_buf, chunk_elems)
+                redquill_hip_ffi.runtime.check_status(st_t0, "copy_tap_0_batch")?
+            }
+            run_layer_batch(
+                e, pa, ip, ip, pos0, full_pos0, m_tokens,
+                pa.cur, pa.cur, pa.blocks, 0, 1,
+                mut n_blocks, false, 0, 0, 0, 0, conv_snaps, snap_stride_floats, verify_params, 0,
+            )?
+        }
+
+        let st_pc = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, pa.prelude, chunk_elems)
+        redquill_hip_ffi.runtime.check_status(st_pc, "copy_prelude_cur_batch")?
+        let block_chunk_elems = chunk_elems / 2
+        let block_chunk_bytes = chunk_bytes / 2
+        if n_blocks > 0 {
+            let st_pb = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.blocks, pa.prelude_blocks, n_blocks * block_chunk_elems)
+            redquill_hip_ffi.runtime.check_status(st_pb, "copy_prelude_blocks_batch")?
+        }
+        let n_prelude_blocks = n_blocks
+        let core_len = cfg.loop_end - cfg.loop_start
+
+        for pass in 0..cfg.loop_count {
+            let n_bank: u32 = 0
+            if pass > 0 {
+                let start_idx = n_prelude_blocks + 1
+                if n_blocks > start_idx {
+                    n_bank = n_blocks - start_idx
+                    let st_bk = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(
+                        ctx,
+                        pa.blocks + start_idx.to_u64() * block_chunk_bytes,
+                        pa.bank,
+                        n_bank * block_chunk_elems,
+                    )
+                    redquill_hip_ffi.runtime.check_status(st_bk, "copy_bank_batch")?
+                }
+                let st_bo = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, pa.bank_out, chunk_elems)
+                redquill_hip_ffi.runtime.check_status(st_bo, "copy_bank_out_batch")?
+                let st_rc = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.prelude, pa.cur, chunk_elems)
+                redquill_hip_ffi.runtime.check_status(st_rc, "restore_prelude_cur_batch")?
+                if n_prelude_blocks > 0 {
+                    let st_rb = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.prelude_blocks, pa.blocks, n_prelude_blocks * block_chunk_elems)
+                    redquill_hip_ffi.runtime.check_status(st_rb, "restore_prelude_blocks_batch")?
+                }
+                n_blocks = n_prelude_blocks
+            }
+
+            for ip in cfg.loop_start..cfg.loop_end {
+                if taps_buf != 0 && pass == 1 && ip == 11 {
+                    let st_t1 = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, taps_buf + tap_plane_bytes, chunk_elems)
+                    redquill_hip_ffi.runtime.check_status(st_t1, "copy_tap_1_batch")?
+                }
+                if taps_buf != 0 && pass == 2 && ip == 17 {
+                    let st_t2 = redquill_hip_ffi.runtime.HipRtRaw.launch_copy_f32(ctx, pa.cur, taps_buf + 2 * tap_plane_bytes, chunk_elems)
+                    redquill_hip_ffi.runtime.check_status(st_t2, "copy_tap_2_batch")?
+                }
+                let slot = if pass == 0 {
+                    ip
+                } else {
+                    cfg.block_count + (pass - 1) * core_len + (ip - cfg.loop_start)
+                }
+                if pass == 0 {
+                    run_layer_batch(
+                        e, pa, slot, ip, pos0, full_pos0, m_tokens,
+                        pa.cur, pa.cur, pa.blocks, 0, 1,
+                        mut n_blocks, false, 0, 0, 0, 0, conv_snaps, snap_stride_floats, verify_params, 0,
+                    )?
+                } else {
+                    let lidx = (ip - cfg.loop_start).to_u64()
+                    let st_msg = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
+                        ctx,
+                        pa.bank,
+                        n_bank,
+                        pa.bank_out,
+                        tref_ptr(wbase, e.weights.loop_layers[lidx].msg_query),
+                        4,
+                        m_tokens,
+                        d_model,
+                        eps,
+                        pa.loop_msgs,
+                        0,
+                        0,
+                        0,
+                        0,
+                    )
+                    redquill_hip_ffi.runtime.check_status(st_msg, "attn_res_mix_batch_loop_msg")?
+                    run_layer_batch(
+                        e, pa, slot, ip, pos0, full_pos0, m_tokens,
+                        pa.cur, pa.cur, pa.blocks, 0, 1,
+                        mut n_blocks, true, lidx, 0, 0, 0, conv_snaps, snap_stride_floats, verify_params, 0,
+                    )?
+                }
+            }
+        }
+
+        for ip in cfg.loop_end..cfg.block_count {
+            run_layer_batch(
+                e, pa, ip, ip, pos0, full_pos0, m_tokens,
+                pa.cur, pa.cur, pa.blocks, 0, 1,
+                mut n_blocks, false, 0, 0, 0, 0, conv_snaps, snap_stride_floats, verify_params, 0,
+            )?
+        }
+
+        if head_mode is .None && !need_all_out {
+            return
+        }
+        if head_mode is .AllNormedToWoRaw {
+            let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
+                ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps, pa.wo_raw, 0, tref_ptr(wbase, e.weights.output_norm), 0, 2,
+            )
+            redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_batch_output_norm_woraw")?
+            return
+        }
+
+        tap3_ptr = taps_buf + 3 * tap_plane_bytes
+        last_normed_ptr = if need_all_out {
+            let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
+                ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps, tap3_ptr, 0, tref_ptr(wbase, e.weights.output_norm), 0, 2,
+            )
+            redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_batch_output_norm_all")?
+            tap3_ptr + (m_u64 - 1) * d_model.to_u64() * 4
+        } else {
+            let st_om = redquill_hip_ffi.runtime.HipRtRaw.launch_attn_res_mix_batch(
+                ctx, pa.blocks, n_blocks, pa.cur, tref_ptr(wbase, e.weights.output_res_query), 1, m_tokens, d_model, eps, s.out_normed, 0, tref_ptr(wbase, e.weights.output_norm), 0, 1,
+            )
+            redquill_hip_ffi.runtime.check_status(st_om, "attn_res_mix_batch_output_norm")?
+            s.out_normed
+        }
     }
 
     if auto_inject && taps_buf != 0 {
@@ -3187,6 +3479,107 @@ priv fn enqueue_verify_graph_body(
     )
     redquill_hip_ffi.runtime.check_status(st_emb, "embed_norm_q8_0_batch")?
     enqueue_cur_batch_body(e, pa, pos0, full_pos0, m_tokens, head_mode, true, true, false, pa.verify_params)?
+}
+
+priv fn enqueue_verify_batch_from_draft(
+    mut e: HipEngine,
+    anchor_id: u32,
+    draft_toks_dev: u64,
+    stoch_params_dev: u64,
+    m_tokens: u32,
+    head_mode: BatchHeadMode,
+    inv_temp_bits: u32,
+    min_p_bits: u32,
+    log_min_p_bits: u32,
+    v_seed0: u32,
+    v_seed1: u32,
+    u0: u32,
+    u1: u32,
+    u2: u32,
+    u3: u32,
+    u4: u32,
+) needs { redquill_hip_ffi.runtime.HipRtRaw } fails { redquill_hip_ffi.runtime.HipError } {
+    let m_u64 = m_tokens.to_u64()
+    let cfg = e.config
+    if anchor_id >= cfg.vocab_size {
+        fail redquill_hip_ffi.runtime.HipError.TokenOutOfRange { token_id: anchor_id, vocab_size: cfg.vocab_size }
+    }
+    if e.full_kv_len + m_tokens > e.max_ctx {
+        fail redquill_hip_ffi.runtime.HipError.ContextFull { pos: e.full_kv_len + m_tokens - 1, max_ctx: e.max_ctx }
+    }
+    ensure_prefill_arena(mut e)?
+    let .Some(pa) = e.prefill else { return }
+
+    let pos0 = e.pos
+    let full_pos0 = e.full_kv_len
+    e.last_spec_committed = 0
+
+    let st_vp = redquill_hip_ffi.runtime.HipRtRaw.launch_set_verify_params_from_draft(
+        e.ctx,
+        pa.verify_params,
+        pa.token_ids,
+        e.scratch.key_pos,
+        draft_toks_dev,
+        stoch_params_dev,
+        anchor_id,
+        pos0,
+        full_pos0,
+        m_tokens,
+        inv_temp_bits,
+        min_p_bits,
+        log_min_p_bits,
+        v_seed0,
+        v_seed1,
+        u0, u1, u2, u3, u4,
+    )
+    redquill_hip_ffi.runtime.check_status(st_vp, "set_verify_params_from_draft")?
+
+    let gi = m_u64 - 2
+    let existing = if head_mode is .AllArgmax { e.verify_graphs_argmax[gi] } else { e.verify_graphs_logits[gi] }
+    if existing != 0 {
+        let st_gl = redquill_hip_ffi.runtime.HipRtRaw.graph_launch(e.ctx, existing)
+        redquill_hip_ffi.runtime.check_status(st_gl, "verify_graph_launch")?
+    } else if !e.graph_failed {
+        let st_bc = redquill_hip_ffi.runtime.HipRtRaw.graph_begin_capture(e.ctx)
+        if st_bc == 0 {
+            let cap_res = try enqueue_verify_graph_body(e, pa, pos0, full_pos0, m_tokens, head_mode)
+            let exec: u64 = 0
+            let st_ec = redquill_hip_ffi.runtime.HipRtRaw.graph_end_capture(e.ctx, mut exec)
+            match move cap_res {
+                .Err(err) => {
+                    if exec != 0 {
+                        let _ = redquill_hip_ffi.runtime.HipRtRaw.graph_destroy(exec)
+                    }
+                    e.graph_failed = true
+                    fail err
+                }
+                .Ok(_) => {}
+            }
+            if st_ec == 0 && exec != 0 {
+                if head_mode is .AllArgmax {
+                    e.verify_graphs_argmax[gi] = exec
+                } else {
+                    e.verify_graphs_logits[gi] = exec
+                }
+                let st_gl = redquill_hip_ffi.runtime.HipRtRaw.graph_launch(e.ctx, exec)
+                redquill_hip_ffi.runtime.check_status(st_gl, "verify_graph_launch")?
+            } else {
+                e.graph_failed = true
+                enqueue_verify_graph_body(e, pa, pos0, full_pos0, m_tokens, head_mode)?
+            }
+        } else {
+            e.graph_failed = true
+            enqueue_verify_graph_body(e, pa, pos0, full_pos0, m_tokens, head_mode)?
+        }
+    } else {
+        enqueue_verify_graph_body(e, pa, pos0, full_pos0, m_tokens, head_mode)?
+    }
+
+    for ti in 0..m_tokens {
+        e.key_pos_host.push(pos0 + ti)
+    }
+    e.pos += m_tokens
+    e.full_kv_len += m_tokens
 }
 
 priv fn enqueue_verify_batch(
@@ -3682,6 +4075,7 @@ pub fn HipEngine.step_speculative(
 
     if !can_draft {
         let t0 = std.time.Timer.start()
+        let cur_depth = e.full_kv_len
         let next_tok: u32 = if sampler.is_greedy() {
             e.step_argmax(anchor_id)?
         } else {
@@ -3692,19 +4086,23 @@ pub fn HipEngine.step_speculative(
             let _ = e.step_logits(anchor_id, mut logits_scratch.slice_mut(0, nv))?
             redquill_core.sampler.sample_next_token(logits_scratch.view_of()[0..nv], sampler, mut rng)
         }
-        stats.direct_ns += t0.elapsed_ns()
+        let dt_ns = t0.elapsed_ns()
+        stats.direct_ns += dt_ns
         stats.direct_steps += 1
         stats.tokens_emitted += 1
-        ctrl.record_direct_token()
+        ctrl.record_direct_token(dt_ns.to_f64() / 1_000_000.0, cur_depth)
         return [next_tok]
     }
 
+    let t_step_all = std.time.Timer.start()
     let pos0 = e.pos
     let full_pos0 = e.full_kv_len
     let k = want_k
     let b = k + 1
     let b_u64 = b.to_u64()
     let greedy = sampler.is_greedy()
+    let use_gpu_greedy = greedy && k >= 1 && k <= 5
+    let use_gpu_stoch = !greedy && sampler.top_k == 0 && sampler.top_p == 1.0 && k >= 1 && k <= 5
 
     let t_fl = std.time.Timer.start()
     let d_opt0 = std.mem.replace(mut e.drafter, .None)
@@ -3721,6 +4119,183 @@ pub fn HipEngine.step_speculative(
         .None => {}
     }
     stats.inject_ns += t_fl.elapsed_ns()
+
+    if use_gpu_greedy || use_gpu_stoch {
+        let t_dr = std.time.Timer.start()
+        let d_opt1 = std.mem.replace(mut e.drafter, .None)
+        match move d_opt1 {
+            .Some(d) => {
+                let dr_res: Result<(), redquill_hip_ffi.runtime.HipError> = try {
+                    if use_gpu_greedy {
+                        d.draft_greedy_gpu_only(anchor_id, pos0, full_pos0, k)?
+                    } else {
+                        let dseed = draft_rng.next_u64()
+                        let s0 = (dseed & 0xFFFFFFFF).to_u32()
+                        let s1 = (dseed >> 32).to_u32()
+                        d.draft_gumbel_gpu_only(anchor_id, pos0, full_pos0, k, sampler.temperature, s0, s1)?
+                    }
+                }
+                let prev = std.mem.replace(mut e.drafter, .Some(d))
+                match move prev {
+                    .Some(d2) => d2.close()
+                    .None => {}
+                }
+                dr_res?
+            }
+            .None => {}
+        }
+        stats.draft_ns += t_dr.elapsed_ns()
+
+        let t_vf = std.time.Timer.start()
+        let d_toks_dev: u64 = 0
+        let d_base_logits: u64 = 0
+        let d_max: u64 = 0
+        let d_z: u64 = 0
+        let v_arg_out: u64 = 0
+        let v_logits: u64 = 0
+        let v_part_m: u64 = 0
+        let v_part_l: u64 = 0
+        let v_tmax: u64 = 0
+        let v_tz: u64 = 0
+        let v_rkeys: u64 = 0
+        let v_rids: u64 = 0
+        let v_fkeys: u64 = 0
+        let v_fids: u64 = 0
+        let v_sync: u64 = 0
+        let v_result: u64 = 0
+        let v_sparams: u64 = 0
+        let conv_snaps: u64 = 0
+        let conv_snap_stride: u64 = 0
+        let taps_buf: u64 = 0
+        if e.drafter is .Some(d) {
+            d_toks_dev = d.draft_toks_dev
+            d_base_logits = d.base_logits
+            d_max = d.draft_max
+            d_z = d.draft_z
+            v_arg_out = d.verify_argmax_out
+            v_logits = d.verify_logits
+            v_part_m = d.verify_part_m
+            v_part_l = d.verify_part_l
+            v_tmax = d.verify_target_max
+            v_tz = d.verify_target_z
+            v_rkeys = d.verify_res_keys
+            v_rids = d.verify_res_ids
+            v_fkeys = d.verify_fb_keys
+            v_fids = d.verify_fb_ids
+            v_sync = d.verify_sync
+            v_result = d.verify_result
+            v_sparams = d.verify_stoch_params
+            conv_snaps = d.conv_snaps
+            conv_snap_stride = d.conv_snap_stride_bytes
+            taps_buf = d.taps_buf
+        }
+
+        if use_gpu_greedy {
+            enqueue_verify_batch_from_draft(
+                mut e, anchor_id, d_toks_dev, 0, b, .AllArgmax,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            )?
+            let st_va = redquill_hip_ffi.runtime.HipRtRaw.launch_verify_greedy_accept(
+                e.ctx, d_toks_dev, v_arg_out, k, v_result,
+            )
+            redquill_hip_ffi.runtime.check_status(st_va, "verify_greedy_accept")?
+        } else {
+            let inv_temp: f32 = if sampler.temperature > 0.0 { 1.0 / sampler.temperature } else { 1.0 }
+            let min_p = sampler.min_p
+            let log_min_p: f32 = if min_p > 0.0 { std.f32.ln(min_p) } else { std.f32.NEG_INFINITY }
+            let vseed = rng.next_u64()
+            let vs0 = (vseed & 0xFFFFFFFF).to_u32()
+            let vs1 = (vseed >> 32).to_u32()
+            let u0 = std.f32.to_bits(rng.next_f32())
+            let u1 = if k > 1 { std.f32.to_bits(rng.next_f32()) } else { 0 }
+            let u2 = if k > 2 { std.f32.to_bits(rng.next_f32()) } else { 0 }
+            let u3 = if k > 3 { std.f32.to_bits(rng.next_f32()) } else { 0 }
+            let u4 = if k > 4 { std.f32.to_bits(rng.next_f32()) } else { 0 }
+            enqueue_verify_batch_from_draft(
+                mut e, anchor_id, d_toks_dev, v_sparams, b, .AllLogits,
+                std.f32.to_bits(inv_temp), std.f32.to_bits(min_p), std.f32.to_bits(log_min_p),
+                vs0, vs1, u0, u1, u2, u3, u4,
+            )?
+            let use_min_p_u32: u32 = if min_p > 0.0 { 1 } else { 0 }
+            let st_vs = redquill_hip_ffi.runtime.HipRtRaw.launch_verify_stochastic_gpu(
+                e.ctx,
+                v_logits,
+                d_base_logits,
+                d_toks_dev,
+                d_max,
+                d_z,
+                v_sparams,
+                k,
+                e.config.vocab_size_unpadded,
+                use_min_p_u32,
+                v_part_m,
+                v_part_l,
+                v_tmax,
+                v_tz,
+                v_rkeys,
+                v_rids,
+                v_fkeys,
+                v_fids,
+                v_sync,
+                v_result,
+            )
+            redquill_hip_ffi.runtime.check_status(st_vs, "verify_stochastic_gpu")?
+        }
+
+        let res_host: Vec<u32> = Vec.filled(b_u64 + 1, 0)
+        let st_d2h = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2h_u32_slice(e.ctx, v_result, mut res_host.slice_mut(0, b_u64 + 1))
+        redquill_hip_ffi.runtime.check_status(st_d2h, "verify_d2h_result")?
+
+        bump_checkpoints_hwm(mut e.checkpoints, pos0 + b)
+
+        let accepted = if res_host[0] > k { k } else { res_host[0] }
+        let emitted: Vec<u32> = Vec.with_capacity((accepted + 1).to_u64())
+        for j in 0..(accepted + 1).to_u64() {
+            emitted.push(res_host[1 + j])
+        }
+        for j in 0..accepted.to_u64() {
+            let tid = emitted[j]
+            let hit_eos = match eos_token_id {
+                .Some(eos) => tid == eos
+                .None => false
+            }
+            let hit_stop = match stop_before_token {
+                .Some(st) => tid == st
+                .None => false
+            }
+            if hit_eos || hit_stop {
+                accepted = j.to_u32()
+                emitted.truncate(j + 1)
+                break
+            }
+        }
+        if accepted < k {
+            let src_snap = conv_snaps + accepted.to_u64() * conv_snap_stride
+            let st_rw = redquill_hip_ffi.runtime.HipRtRaw.memcpy_d2d(e.ctx, e.conv_base, src_snap, e.conv_bytes)
+            redquill_hip_ffi.runtime.check_status(st_rw, "zero_replay_conv_rewind")?
+        }
+        e.pos = pos0 + accepted + 1
+        e.full_kv_len = full_pos0 + accepted + 1
+        e.key_pos_host.truncate(e.full_kv_len.to_u64())
+        e.last_spec_pos0 = pos0
+        e.last_spec_full_pos0 = full_pos0
+        e.last_spec_committed = accepted + 1
+        stats.verify_ns += t_vf.elapsed_ns()
+
+        let t_inj = std.time.Timer.start()
+        if e.drafter is .Some(d) {
+            d.inject_from_taps(taps_buf, PREFILL_MAX_BATCH, 0, 0, pos0, full_pos0, accepted + 1)?
+        }
+        stats.inject_ns += t_inj.elapsed_ns()
+
+        let step_ms = t_step_all.elapsed_ns().to_f64() / 1_000_000.0
+        stats.draft_steps += 1
+        stats.draft_total += k.to_u64()
+        stats.draft_accepted += accepted.to_u64()
+        stats.tokens_emitted += emitted.len()
+        ctrl.record_verify(k, accepted, step_ms, full_pos0)
+        return emitted
+    }
 
     let t_dr = std.time.Timer.start()
     let draft_toks: Vec<u32> = Vec.with_capacity(k.to_u64())
@@ -3759,6 +4334,7 @@ pub fn HipEngine.step_speculative(
         }
         if cut == 0 {
             let t0 = std.time.Timer.start()
+            let cur_depth = e.full_kv_len
             let next_tok: u32 = if greedy {
                 e.step_argmax(anchor_id)?
             } else {
@@ -3769,10 +4345,11 @@ pub fn HipEngine.step_speculative(
                 let _ = e.step_logits(anchor_id, mut logits_scratch.slice_mut(0, nv))?
                 redquill_core.sampler.sample_next_token(logits_scratch.view_of()[0..nv], sampler, mut rng)
             }
-            stats.direct_ns += t0.elapsed_ns()
+            let dt_ns = t0.elapsed_ns()
+            stats.direct_ns += dt_ns
             stats.direct_steps += 1
             stats.tokens_emitted += 1
-            ctrl.record_direct_token()
+            ctrl.record_direct_token(dt_ns.to_f64() / 1_000_000.0, cur_depth)
             return [next_tok]
         }
         if cut < draft_toks.len() {
@@ -3856,10 +4433,11 @@ pub fn HipEngine.step_speculative(
     }
     stats.inject_ns += t_inj.elapsed_ns()
 
+    let step_ms = t_step_all.elapsed_ns().to_f64() / 1_000_000.0
     stats.draft_steps += 1
     stats.draft_total += k.to_u64()
     stats.draft_accepted += accepted.to_u64()
     stats.tokens_emitted += emitted.len()
-    ctrl.record_verify(k, accepted)
+    ctrl.record_verify(k, accepted, step_ms, full_pos0)
     emitted
 }
